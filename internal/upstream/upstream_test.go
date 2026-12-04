@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -146,5 +147,14 @@ func TestServerSuppliedShortRetryAfterOverridesDefaultCooldown(t *testing.T) {
 	until := err.CooldownUntil(now)
 	if delta := until.Sub(now); delta < time.Second || delta > 3*time.Second {
 		t.Fatalf("Retry-After cooldown delta=%s, want about 2s", delta)
+	}
+}
+
+func TestUpstreamResetAtAcceptsNumericString(t *testing.T) {
+	reset := time.Now().Add(5 * time.Minute).Unix()
+	body := []byte(`{"error":{"reset_at":"` + strconv.FormatInt(reset, 10) + `"}}`)
+	parsed := findResetAt(body)
+	if parsed.Unix() != reset {
+		t.Fatalf("reset_at = %d, want %d", parsed.Unix(), reset)
 	}
 }

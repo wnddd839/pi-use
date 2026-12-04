@@ -139,6 +139,14 @@ func parseFlexibleTime(raw json.RawMessage) (time.Time, error) {
 		if parsed, err := time.Parse(time.RFC3339Nano, text); err == nil {
 			return parsed, nil
 		}
+		if seconds, err := strconv.ParseFloat(strings.TrimSpace(text), 64); err == nil {
+			if seconds > 1e12 {
+				seconds /= 1000
+			}
+			whole := int64(seconds)
+			nanos := int64((seconds - float64(whole)) * float64(time.Second))
+			return time.Unix(whole, nanos), nil
+		}
 		return time.Time{}, fmt.Errorf("quota: invalid reset_at timestamp %q", text)
 	}
 	var seconds float64

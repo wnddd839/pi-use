@@ -140,6 +140,12 @@ func parseResetValue(value any) time.Time {
 		if parsed, err := time.Parse(time.RFC3339Nano, typed); err == nil {
 			return parsed
 		}
+		if seconds, err := strconv.ParseFloat(strings.TrimSpace(typed), 64); err == nil && seconds > 0 {
+			if seconds > 1e12 {
+				seconds /= 1000
+			}
+			return time.Unix(int64(seconds), 0)
+		}
 	case float64:
 		if typed > 1e12 {
 			typed /= 1000

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -111,5 +112,16 @@ func TestRemainingPercentRules(t *testing.T) {
 	healthy := Snapshot{Allowed: true, PrimaryWindow: &RateWindow{UsedPercent: 30}, SecondaryWindow: &RateWindow{UsedPercent: 45}}
 	if got := healthy.ComputeRemainingPercent(); got != 55 {
 		t.Fatalf("remaining = %v, want 55", got)
+	}
+}
+
+func TestRateWindowAcceptsNumericStringResetAt(t *testing.T) {
+	reset := time.Now().Add(time.Hour).Unix()
+	var window RateWindow
+	if err := json.Unmarshal([]byte(`{"used_percent":10,"reset_at":"`+strconv.FormatInt(reset, 10)+`"}`), &window); err != nil {
+		t.Fatal(err)
+	}
+	if window.ResetAt.Unix() != reset {
+		t.Fatalf("numeric string reset_at = %d, want %d", window.ResetAt.Unix(), reset)
 	}
 }
