@@ -149,3 +149,23 @@ func TestImportDeduplicatesByEmail(t *testing.T) {
 		t.Fatalf("existing credentials were not updated: %+v", account)
 	}
 }
+
+func TestFailureMessagesRedactStoredCredentials(t *testing.T) {
+	p := openTestPool(t)
+	id := addTestAccount(t, p, "redact@example.com", time.Now().Add(time.Hour))
+	proxy := "http://user:proxy-password@example.com:8080"
+	webToken := "web-secret-token"
+	if err := p.Patch(id, PatchFields{Proxy: &proxy, WebSessionToken: &webToken}); err != nil {
+		t.Fatal(err)
+	}
+	p.RecordFailure(id, "transient", 503, 0, "access-redact@example.com refresh-redact@example.com web-secret-token proxy-password http://user:proxy-password@example.com:8080")
+	account, _ := p.Get(id)
+	for _, secret := range []string{"access-redact@example.com", "refresh-redact@example.com", "web-secret-token", "proxy-password"} {
+		if strings.Contains(account.Stats.LastError, secret) {
+			t.Fatalf("failure message leaked %q: %q", secret, account.Stats.LastError)
+		}
+	}
+	if !strings.Contains(account.Stats.LastError, "[redacted]") || !strings.Contains(account.Stats.LastError, "user:***@example.com") {
+		t.Fatalf("failure message was not redacted as expected: %q", account.Stats.LastError)
+	}
+}

@@ -566,6 +566,35 @@ func (p *Pool) RecordSuccess(id string, latency time.Duration) {
 	account.Stats.LastLatencyMS = latency.Milliseconds()
 }
 
+func redactAccountSecrets(account *Account, message string) string {
+	if message == "" || account == nil {
+		return message
+	}
+	secrets := []string{
+		account.AccessToken,
+		account.RefreshToken,
+		account.IDToken,
+		account.WebSessionToken,
+	}
+	if account.Proxy != "" {
+		secrets = append(secrets, account.Proxy)
+		if proxy, err := egress.Parse(account.Proxy); err == nil && proxy != nil && proxy.Pass != "" {
+			secrets = append(secrets, proxy.Pass)
+		}
+	}
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	for _, secret := range secrets {
+		if secret != "" {
+			if secret == account.Proxy {
+				message = strings.ReplaceAll(message, secret, egress.Mask(secret))
+			} else {
+				message = strings.ReplaceAll(message, secret, "[redacted]")
+			}
+		}
+	}
+	return message
+}
+
 // RecordFailure records a categorized failure without persisting every noisy
 // request statistic synchronously to disk.
 func (p *Pool) RecordFailure(id, category string, status int, latency time.Duration, message string) {
@@ -578,6 +607,7 @@ func (p *Pool) RecordFailure(id, category string, status int, latency time.Durat
 	account.Stats.Failures++
 	account.Stats.LastStatus = status
 	account.Stats.LastLatencyMS = latency.Milliseconds()
+	message = redactAccountSecrets(account, message)
 	if len(message) > 300 {
 		message = message[:300]
 	}
