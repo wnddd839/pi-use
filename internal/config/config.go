@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +30,7 @@ const (
 // Config is the complete service configuration. Secret fields are never
 // included in Public().
 type Config struct {
+	envFiles                 dotEnvFiles
 	ListenAddr               string
 	StatePath                string
 	APIKeys                  []string
@@ -56,10 +56,7 @@ type Config struct {
 // directory when a home directory is available so source checkouts do not
 // accidentally collect credentials.
 func Default() Config {
-	statePath := "pi-codex-state.json"
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		statePath = filepath.Join(home, ".pi-codex", "state.json")
-	}
+	statePath := defaultStatePath()
 	return Config{
 		ListenAddr:          DefaultListenAddr,
 		StatePath:           statePath,
@@ -80,8 +77,19 @@ func Default() Config {
 	}
 }
 
-// Load reads configuration from the process environment.
-func Load() (Config, error) { return LoadEnv(os.Getenv) }
+// Load reads process environment first and then unresolved values from dotenv files.
+func Load() (Config, error) {
+	files := currentDotEnvFiles()
+	getenv := func(key string) string {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			return value
+		}
+		return files.lookup(key)
+	}
+	cfg, err := LoadEnv(getenv)
+	cfg.envFiles = files
+	return cfg, err
+}
 
 // LoadEnv is Load with an injectable environment lookup for tests.
 func LoadEnv(getenv func(string) string) (Config, error) {
