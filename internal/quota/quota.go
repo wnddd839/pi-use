@@ -154,6 +154,53 @@ type Snapshot struct {
 	Raw                  map[string]any        `json:"-"`
 }
 
+// UnmarshalJSON accepts the production shape where limiter state is nested
+// under rate_limit, while also accepting the normalized flat shape used in
+// pi-codex state files and tests.
+func (s *Snapshot) UnmarshalJSON(data []byte) error {
+	type limiter struct {
+		Allowed         bool        `json:"allowed"`
+		LimitReached    bool        `json:"limit_reached"`
+		PrimaryWindow   *RateWindow `json:"primary_window"`
+		SecondaryWindow *RateWindow `json:"secondary_window"`
+	}
+	var wire struct {
+		PlanType             string                `json:"plan_type"`
+		Email                string                `json:"email"`
+		AccountID            string                `json:"account_id"`
+		Allowed              bool                  `json:"allowed"`
+		LimitReached         bool                  `json:"limit_reached"`
+		PrimaryWindow        *RateWindow           `json:"primary_window"`
+		SecondaryWindow      *RateWindow           `json:"secondary_window"`
+		RateLimit            *limiter              `json:"rate_limit"`
+		AdditionalRateLimits []AdditionalRateLimit `json:"additional_rate_limits"`
+		Credits              Credits               `json:"credits"`
+		RemainingPercent     float64               `json:"remaining_percent"`
+		FetchedAt            time.Time             `json:"fetched_at"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	s.PlanType = wire.PlanType
+	s.Email = wire.Email
+	s.AccountID = wire.AccountID
+	s.Allowed = wire.Allowed
+	s.LimitReached = wire.LimitReached
+	s.PrimaryWindow = wire.PrimaryWindow
+	s.SecondaryWindow = wire.SecondaryWindow
+	s.AdditionalRateLimits = wire.AdditionalRateLimits
+	s.Credits = wire.Credits
+	s.RemainingPercent = wire.RemainingPercent
+	s.FetchedAt = wire.FetchedAt
+	if wire.RateLimit != nil {
+		s.Allowed = wire.RateLimit.Allowed
+		s.LimitReached = wire.RateLimit.LimitReached
+		s.PrimaryWindow = wire.RateLimit.PrimaryWindow
+		s.SecondaryWindow = wire.RateLimit.SecondaryWindow
+	}
+	return nil
+}
+
 // MarshalJSON keeps remaining_percent synchronized with the normalized fields.
 func (s Snapshot) MarshalJSON() ([]byte, error) {
 	type alias Snapshot

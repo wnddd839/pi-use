@@ -1,0 +1,91 @@
+package quota
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestParseWebTokenInputRawAndSessionJSON(t *testing.T) {
+	raw := "aaa.bbb.ccc"
+	token, err := ParseWebTokenInput(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token.AccessToken != raw || token.AccountID != "" {
+		t.Fatalf("unexpected raw parse: %+v", token)
+	}
+	sessionJSON := `{"accessToken":"jwt.token.value","account":{"id":"acct-1"},"user":{"id":"user-1","email":"u@example.com"}}`
+	token, err = ParseWebTokenInput(sessionJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token.AccessToken != "jwt.token.value" || token.AccountID != "acct-1" || token.UserID != "user-1" || token.Email != "u@example.com" {
+		t.Fatalf("unexpected session parse: %+v", token)
+	}
+	if _, err := ParseWebTokenInput("not-a-jwt"); err == nil {
+		t.Fatal("expected malformed raw token error")
+	}
+}
+
+func TestFetchHeadersAndNestedUsageJSON(t *testing.T) {
+	reset := time.Now().Add(20 * time.Minute).UTC().Truncate(time.Second)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer web-token" {
+			t.Errorf("missing bearer token")
+		}
+		if r.Header.Get("ChatGPT-Account-Id") != "acct-1" {
+			t.Errorf("missing account header: %q", r.Header.Get("ChatGPT-Account-Id"))
+		}
+		if r.Header.Get("Referer") != "https://chatgpt.com/settings/usage" || r.Header.Get("Origin") != "https://chatgpt.com" {
+			t.Errorf("browser context headers missing")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"plan_type":  "plus",
+			"email":      "u@example.com",
+			"account_id": "acct-1",
+			"rate_limit": map[string]any{
+				"allowed": true, "limit_reached": false,
+				"primary_window":   map[string]any{"used_percent": 40, "limit_window_seconds": 10800, "reset_after_seconds": 1200, "reset_at": reset.Format(time.RFC3339)},
+				"secondary_window": map[string]any{"used_percent": 25, "limit_window_seconds": 604800, "reset_after_seconds": 2000, "reset_at": reset.Add(time.Hour).Format(time.RFC3339)},
+			},
+			"additional_rate_limits": []any{},
+			"credits":                map[string]any{"has_credits": true, "unlimited": false, "overage_limit_reached": false, "balance": 12.5},
+		})
+	}))
+	defer server.Close()
+	client := NewClient(server.URL)
+	client.ClientForProxy = func(proxy string) (*http.Client, error) { return http.DefaultClient, nil }
+	snapshot, err := client.Fetch(context.Background(), WebToken{AccessToken: "web-token", AccountID: "acct-1"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.PlanType != "plus" || !snapshot.Allowed || snapshot.RemainingPercent != 60 {
+		t.Fatalf("unexpected snapshot: %+v", snapshot)
+	}
+	if snapshot.Credits.Balance != 12.5 || !snapshot.Credits.HasCredits {
+		t.Fatalf("credits not parsed: %+v", snapshot.Credits)
+	}
+	if got, ok := snapshot.EarliestActiveReset(time.Now()); !ok || !got.Equal(reset) {
+		t.Fatalf("earliest reset = %s/%v, want %s", got, ok, reset)
+	}
+}
+
+func TestRemainingPercentRules(t *testing.T) {
+	limited := Snapshot{Allowed: false, LimitReached: false, PrimaryWindow: &RateWindow{UsedPercent: 5}}
+	if got := limited.ComputeRemainingPercent(); got != 0 {
+		t.Fatalf("disallowed should be zero, got %v", got)
+	}
+	over := Snapshot{Allowed: true, PrimaryWindow: &RateWindow{UsedPercent: 130}}
+	if got := over.ComputeRemainingPercent(); got != 0 {
+		t.Fatalf("overuse should clamp to zero, got %v", got)
+	}
+	healthy := Snapshot{Allowed: true, PrimaryWindow: &RateWindow{UsedPercent: 30}, SecondaryWindow: &RateWindow{UsedPercent: 45}}
+	if got := healthy.ComputeRemainingPercent(); got != 55 {
+		t.Fatalf("remaining = %v, want 55", got)
+	}
+}
