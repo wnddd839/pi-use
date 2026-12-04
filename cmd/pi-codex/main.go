@@ -45,7 +45,7 @@ func run() error {
 	oauthManager := oauth.NewManager(oauth.ManagerConfig{
 		AuthorizeURL: cfg.AuthorizeURL,
 		Resource:     cfg.OAuthResource,
-		RedirectURI:  oauth.RedirectURIForAddr(cfg.OAuthCallbackAddr),
+		RedirectURI:  cfg.OAuthRedirectURI,
 		AgentName:    cfg.AgentNameHint,
 		HostID:       accountPool.HostID(),
 		Tokens:       tokenClient,
@@ -121,9 +121,9 @@ func run() error {
 		}
 		errCh <- err
 	}()
+	var serveErr error
 	select {
-	case err := <-errCh:
-		return err
+	case serveErr = <-errCh:
 	case <-signals.Done():
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
@@ -143,12 +143,16 @@ func run() error {
 		shutdownErr <- httpServer.Shutdown(shutdownCtx)
 	}()
 	shutdownWG.Wait()
+	upstreamClient.CloseIdleConnections()
+	poolCloseErr := accountPool.Close()
+	if serveErr != nil {
+		return serveErr
+	}
 	if err := <-shutdownErr; err != nil {
 		return err
 	}
-	upstreamClient.CloseIdleConnections()
-	if err := accountPool.Close(); err != nil {
-		return err
+	if poolCloseErr != nil {
+		return poolCloseErr
 	}
 	return nil
 }
