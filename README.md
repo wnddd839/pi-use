@@ -41,6 +41,13 @@ The implementation uses only the Go 1.26 standard library. `go.mod` intentionall
 - Embedded single-file admin dashboard
   - no CDN, no fonts, no JavaScript dependencies
   - light/dark mode, OAuth flow, manual callback, quota, import/export
+  - hot API-key and admin-password generation/rotation persisted to `.env`
+- IP pool and proxy subscriptions
+  - persisted `proxies.json` candidate pool with single/batch import
+  - plain lines, `ip:port:user:pass`, Base64, JSON, and Clash/Mihomo YAML parsing
+  - subscription URL add/sync/delete with redacted diagnostics
+  - real exit-IP/latency probes, shared-IP warnings, and distinct-IP assignment
+  - per-account pool picker (`proxyId`) or custom validated proxy URL
 
 ## Build
 
@@ -58,27 +65,19 @@ go build -o bin/pi-codex ./cmd/pi-codex
 
 ## Run
 
-```sh
-export PI_CODEX_API_KEYS='choose-a-long-random-key'
-export PI_CODEX_ADMIN_PASSWORD='choose-another-long-random-secret'
-./bin/pi-codex
-```
+For normal use, no manual environment setup is required. Double-clicking `pi-codex.exe` (or running `./bin/pi-codex`) automatically:
 
-Windows PowerShell:
+1. loads `PI_CODEX_ENV_FILE`, `./.env`, `../.env`, the executable-adjacent `.env`, then `~/.pi-codex/pi-codex.env` without polluting the process environment;
+2. generates a random downstream API key on first run and atomically persists it to the resolved env file;
+3. binds the listener before opening the admin dashboard in the default browser on Windows double-click startup.
 
-```powershell
-$env:PI_CODEX_API_KEYS='choose-a-long-random-key'
-$env:PI_CODEX_ADMIN_PASSWORD='choose-another-long-random-secret'
-.\bin\pi-codex.exe
-```
-
-Open the admin UI at:
+Secrets are never printed to the console. Open the admin UI to copy the generated key:
 
 ```text
 http://127.0.0.1:8787/admin/
 ```
 
-If either credential variable is empty, pi-codex starts with a loud warning and the corresponding API is unauthenticated. This is only appropriate for a loopback-only development instance.
+The **Access & Security** card can add, rotate, show/hide, copy, and delete downstream API keys, and generate, set, or (loopback-only) disable the admin password. Changes are persisted to the env file and hot-applied without restart. Non-loopback listeners still fail closed unless an admin password is configured or `PI_CODEX_ALLOW_INSECURE_NON_LOOPBACK=true` is explicitly set.
 
 ## Configuration
 

@@ -108,3 +108,65 @@ func TestSubscriptionFetchProxyConflictAndInitialSyncError(t *testing.T) {
 		t.Fatalf("missing syncError: %s", res.Body.String())
 	}
 }
+
+func TestPhase2DashboardContainsRequiredControls(t *testing.T) {
+	html := string(indexHTML)
+	for _, needle := range []string{
+		`id="accessCard"`, `id="endpointList"`, `generateApiKey('add')`, `generateApiKey('replace')`,
+		`toggleKeyVisibility`, `copyApiKey`, `deleteApiKey`, `generateAdminPassword`, `setCustomAdminPassword`, `disableAdminPassword`, `envFilePath`,
+		`id="proxyCard"`, `subscriptionUrl`, `subscriptionFetchProxyId`, `proxyImportText`, `unsupportedNotice`,
+		`probeAllProxies`, `autoAssignProxies`, `assignOnlyUnassigned`, `assignAllowReuse`, `clearFailedProxies`,
+		`oauthProxyId`, `editProxyId`, `patch.proxyId`, `payload.proxyId`, `checkip`, `SHARED`,
+	} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("dashboard missing %q", needle)
+		}
+	}
+	if strings.Contains(html, "https://cdn") || strings.Contains(html, "http://cdn") {
+		t.Fatal("dashboard must remain zero-CDN")
+	}
+}
+
+func TestDeleteAPIKeyHotAppliesRemainingKeys(t *testing.T) {
+	h := newAdminHarness(t)
+	cfg := config.Default()
+	cfg.ListenAddr = "127.0.0.1:8787"
+	cfg.AdminPassword = "admin-secret"
+	t.Setenv("PI_CODEX_ENV_FILE", t.TempDir()+"/pi-codex.env")
+	if _, err := cfg.PersistAPIKeys([]string{"first-key", "second-key"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.APIKeys = []string{"first-key", "second-key"}
+	h.handler.Runtime = config.NewRuntime(cfg)
+	res := adminRequest(h.handler, http.MethodDelete, "/admin/api/client-config/keys", `{"key":"first-key"}`, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	keys := h.handler.Runtime.APIKeys()
+	if len(keys) != 1 || keys[0] != "second-key" {
+		t.Fatalf("runtime keys not hot-applied: %#v", keys)
+	}
+}
+
+func TestPublicAccountsMarkSharedProxyFromRawBindings(t *testing.T) {
+	h := newAdminHarness(t)
+	a1 := addPhase2Account(t, h, "shared-a@test")
+	a2 := addPhase2Account(t, h, "shared-b@test")
+	if _, err := h.pool.AssignProxies(map[string]string{a1: "http://u1:p1@shared.test:8080", a2: "http://u2:p2@shared.test:8080"}); err != nil {
+		t.Fatal(err)
+	}
+	res := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts", "", true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("status=%d", res.Code)
+	}
+	if strings.Count(res.Body.String(), `"sharedProxy":true`) != 0 {
+		t.Fatalf("different credentials must not be false-positive shared solely by mask: %s", res.Body.String())
+	}
+	if _, err := h.pool.AssignProxies(map[string]string{a1: "http://u:p@shared.test:8080", a2: "http://u:p@shared.test:8080"}); err != nil {
+		t.Fatal(err)
+	}
+	res = adminRequest(h.handler, http.MethodGet, "/admin/api/accounts", "", true)
+	if strings.Count(res.Body.String(), `"sharedProxy":true`) != 2 {
+		t.Fatalf("expected two shared markers: %s", res.Body.String())
+	}
+}

@@ -1254,6 +1254,7 @@ type PublicAccount struct {
 	TokenExpiresAt         time.Time       `json:"tokenExpiresAt,omitempty"`
 	CredentialGeneration   uint64          `json:"credentialGeneration,omitempty"`
 	Proxy                  string          `json:"proxy,omitempty"`
+	SharedProxy            bool            `json:"sharedProxy,omitempty"`
 	HasWebSessionToken     bool            `json:"hasWebSessionToken"`
 	WebTokenHint           string          `json:"webTokenHint,omitempty"`
 	WebAccountID           string          `json:"webAccountId,omitempty"`

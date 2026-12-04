@@ -21,6 +21,24 @@ Reference verified from installed official `@earendil-works/pi-ai`:
 
 ---
 
+## Phase 2 Runtime & IP Pool Architecture
+
+### Zero-config startup and secret lifecycle
+- `internal/config` loads, but does not export into the process environment, dotenv candidates in this order: `PI_CODEX_ENV_FILE`, `./.env`, `../.env`, executable-adjacent `.env`, then `~/.pi-codex/pi-codex.env`.
+- `UpsertEnvFile` preserves unrelated keys/comments and atomically writes secret-bearing env files with `0600` permissions. Persistence simulates post-write resolution and returns `ErrEnvConflict` instead of writing a value that would be shadowed on restart.
+- On first run `cmd/pi-codex` generates a `picx_` downstream API key, persists it, and never prints it. `config.Runtime` hot-swaps API keys/admin password under locks; the Admin UI rotates them without process restart.
+- Windows double-click startup binds the TCP listener first, then opens only the strictly constructed loopback/admin URL. Non-loopback listeners remain fail-closed without an admin password.
+
+### IP pool, probing, and subscriptions
+- `proxies.json` is atomically persisted with candidate entries and subscriptions. Public admin views always mask proxy userinfo and subscription query values.
+- The pure-stdlib parser accepts line-oriented proxy URLs, schemeless `host:port[:user:pass]`, Base64-wrapped payloads, JSON arrays/wrappers, and Clash/Mihomo inline or block-style `proxies:` entries. Unsupported node types are tallied and skipped rather than silently converted.
+- Subscription fetches are bounded to 4 MiB, use a credential-bearing-proxy-aware transport with no direct fallback, restrict redirects, strip cross-host credentials, and redact URLs/query secrets from errors.
+- Exit-IP probing uses a transient transport and never falls back to direct egress when a proxy is configured. Probe results are persisted per candidate.
+- `Pool.AssignProxies` validates all assignments, verifies account existence, performs the durable state write first, and only then commits in-memory proxy bindings. Admin distinct assignment prefers unused candidate IPs and never silently reuses them unless `allowReuse` is true.
+- OAuth account creation and account patching accept either `proxyId` or a custom `proxy`, never both; masked display strings are rejected as live credentials.
+
+---
+
 ## 2. Protocol Specifications
 
 ### 2.1 Official OAuth 2.0 + PKCE + Dynamic Registration (`internal/oauth`)

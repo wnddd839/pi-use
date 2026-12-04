@@ -210,9 +210,17 @@ func (h *Handler) decodeBody(w http.ResponseWriter, r *http.Request, dst any) er
 
 func publicAccounts(accountPool *pool.Pool) []pool.PublicAccount {
 	accounts := accountPool.List()
+	proxyCounts := make(map[string]int)
+	for _, account := range accounts {
+		if account.Proxy != "" {
+			proxyCounts[account.Proxy]++
+		}
+	}
 	out := make([]pool.PublicAccount, 0, len(accounts))
 	for _, account := range accounts {
-		out = append(out, pool.Public(account, egress.Mask(account.Proxy)))
+		public := pool.Public(account, egress.Mask(account.Proxy))
+		public.SharedProxy = account.Proxy != "" && proxyCounts[account.Proxy] > 1
+		out = append(out, public)
 	}
 	return out
 }

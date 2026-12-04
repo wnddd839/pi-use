@@ -268,15 +268,13 @@ function accountName(a){return a.label||a.email||a.name||a.id}
 function renderAccounts(){
   const tbody=$('accounts');
   if(!state.accounts.length){tbody.innerHTML='<tr><td colspan="7" class="small">No accounts yet. Start OAuth sign-in or import a backup.</td></tr>';return}
-  const proxyCounts={};
-  for(const account of state.accounts){if(account.proxy)proxyCounts[account.proxy]=(proxyCounts[account.proxy]||0)+1}
   tbody.innerHTML=state.accounts.map(a=>`<tr>
     <td><b>${esc(accountName(a))}</b><div class="small">${esc(a.email||'')}</div><div class="small mono">${esc(a.id)}</div></td>
     <td>${statusHtml(a)}<div class="small">expires ${fmtTime(a.tokenExpiresAt)}</div></td>
     <td>${quotaHtml(a)}</td>
     <td>${cooldownHtml(a)}</td>
     <td>${statsHtml(a)}</td>
-    <td><span class="small mono">${esc(a.proxy||'direct')}</span>${a.proxy&&proxyCounts[a.proxy]>1?' <span class="badge warn">SHARED</span>':''}</td>
+    <td><span class="small mono">${esc(a.proxy||'direct')}</span>${a.sharedProxy?' <span class="badge warn">SHARED</span>':''}</td>
     <td><div class="actions">
       <button data-action="toggle" data-id="${esc(a.id)}">${a.enabled?'Disable':'Enable'}</button>
       <button data-action="edit" data-id="${esc(a.id)}">Edit</button>

@@ -260,7 +260,9 @@ func addLineProxy(line string, out *ParseResult, opts ParseOptions) {
 		}
 		line = strings.TrimSpace(line[:index])
 	}
-	if scheme, rest, ok := strings.Cut(strings.ToLower(line), "://"); ok {
+	if schemeEnd := strings.Index(line, "://"); schemeEnd > 0 {
+		scheme := strings.ToLower(line[:schemeEnd])
+		rest := line[schemeEnd+3:]
 		if unsupportedSchemes[scheme] {
 			out.unsupported(scheme)
 			return

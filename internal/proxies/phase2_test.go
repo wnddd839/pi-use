@@ -113,3 +113,12 @@ func TestFetchSubscriptionSizeCap(t *testing.T) {
 		t.Fatalf("expected cap error, got %v", err)
 	}
 }
+
+func TestParsePreservesCredentialCase(t *testing.T) {
+	got, err := ParsePayload("HTTP://MiXeDUser:CaseSensitivePass@Example.COM:8080
+", ParseOptions{})
+	if err != nil { t.Fatal(err) }
+	if len(got.Proxies) != 1 || !strings.Contains(got.Proxies[0].URL, "MiXeDUser:CaseSensitivePass") {
+		t.Fatalf("credential case not preserved: %#v", got.Proxies)
+	}
+}

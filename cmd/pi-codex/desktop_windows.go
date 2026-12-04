@@ -15,9 +15,9 @@ import (
 func launchedByDoubleClick() bool {
 	kernel32 := syscall.NewLazyDLL("kernel32.dll")
 	proc := kernel32.NewProc("GetConsoleProcessList")
-	var count uint32
-	ret, _, _ := proc.Call(1, uintptr(unsafe.Pointer(&count)))
-	return ret != 0 && count == 1
+	var processes [2]uint32
+	ret, _, _ := proc.Call(uintptr(len(processes)), uintptr(unsafe.Pointer(&processes[0])))
+	return ret == 1
 }
 
 func openAdminBrowser(listenAddr string) {
