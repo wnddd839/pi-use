@@ -86,6 +86,10 @@ func TestAdminAuthRequiredAndAccountsAreSanitized(t *testing.T) {
 	if got := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts", "", true).Code; got != http.StatusOK {
 		t.Fatalf("authenticated status = %d", got)
 	}
+	overview := adminRequest(h.handler, http.MethodGet, "/admin/api/overview", "", true)
+	if overview.Code != http.StatusOK || !strings.Contains(overview.Body.String(), `"stats"`) {
+		t.Fatalf("overview missing global stats: %d %s", overview.Code, overview.Body.String())
+	}
 	id, err := h.pool.UpsertOAuth(oauth.Completion{Label: "secret account", ClientID: "oaiapp", Token: oauth.TokenSet{
 		AccessToken: "raw-access-secret", RefreshToken: "raw-refresh-secret", IDToken: "id", Scope: oauth.Scope, ExpiresAt: time.Now().Add(time.Hour), Email: "secret@example.com", Subject: "sub-secret",
 	}})

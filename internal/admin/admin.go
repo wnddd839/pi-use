@@ -160,6 +160,7 @@ func (h *Handler) overview(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pool":              h.Pool.Summary(),
+		"stats":             h.Pool.GlobalStats(),
 		"accounts":          publicAccounts(h.Pool),
 		"config":            h.ConfigInfo,
 		"hostId":            h.Pool.HostID(),

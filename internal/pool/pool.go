@@ -472,6 +472,33 @@ func (p *Pool) Summary() Summary {
 	return out
 }
 
+// GlobalStats aggregates operational counters across every account. The most
+// recent non-empty error and usage timestamp are retained for operator context.
+func (p *Pool) GlobalStats() Stats {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var out Stats
+	for _, account := range p.accounts {
+		stats := account.Stats
+		out.Requests += stats.Requests
+		out.Successes += stats.Successes
+		out.Failures += stats.Failures
+		out.AuthFailures += stats.AuthFailures
+		out.QuotaFailures += stats.QuotaFailures
+		out.TransientFailures += stats.TransientFailures
+		out.ClientFailures += stats.ClientFailures
+		out.InputTokens += stats.InputTokens
+		out.OutputTokens += stats.OutputTokens
+		if stats.LastUsedAt.After(out.LastUsedAt) {
+			out.LastUsedAt = stats.LastUsedAt
+			out.LastStatus = stats.LastStatus
+			out.LastError = stats.LastError
+			out.LastLatencyMS = stats.LastLatencyMS
+		}
+	}
+	return out
+}
+
 // ErrNoAvailableAccounts means no enabled account is currently outside cooldown.
 var ErrNoAvailableAccounts = errors.New("pool: no enabled healthy accounts are available")
 
