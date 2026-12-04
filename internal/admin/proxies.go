@@ -402,6 +402,7 @@ func (h *Handler) syncSubscription(ctx context.Context, sub proxies.Subscription
 	if err == nil {
 		summary, _, err2 := h.Proxies.UpsertBatch(parsed.Proxies, "sub:"+sub.ID, sub.ReplaceOnSync)
 		report.Added, report.Updated, report.Total, report.Skipped = summary.Added, summary.Updated, len(parsed.Proxies), parsed.Skipped+summary.Skipped
+		report.UnsupportedSchemes = parsed.UnsupportedSchemes
 		err = err2
 	}
 	if err != nil {

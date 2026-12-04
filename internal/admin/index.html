@@ -113,13 +113,65 @@ tr:last-child td{border-bottom:0}
     <div class="card span3 stat"><div class="label">Cooling down</div><div id="statCooling" class="value">0</div></div>
   </section>
 
+
+  <section class="grid" style="margin-bottom:16px">
+    <div id="accessCard" class="card span6 stack">
+      <h2>Access &amp; Security</h2>
+      <div class="small">Use these OpenAI-compatible endpoints with any downstream API key.</div>
+      <div id="endpointList" class="stack"></div>
+      <div class="inline">
+        <button onclick="generateApiKey('add')">Add new key</button>
+        <button class="primary" onclick="generateApiKey('replace')">Rotate primary key</button>
+      </div>
+      <div id="apiKeyList" class="stack"></div>
+      <h2>Admin password</h2>
+      <div class="inline"><span id="adminPasswordState" class="badge">unknown</span><button onclick="generateAdminPassword()">Generate &amp; enable random password</button></div>
+      <div id="generatedPasswordBox" class="notice hidden"></div>
+      <label>Set custom password<input id="customAdminPassword" type="password" autocomplete="new-password" placeholder="New admin password"></label>
+      <div class="inline"><button onclick="setCustomAdminPassword()">Set password</button><button id="disableAdminPassword" class="danger" onclick="disableAdminPassword()">Disable password (loopback only)</button></div>
+      <div class="small mono" id="envFilePath"></div>
+    </div>
+
+    <div id="proxyCard" class="card span6 stack">
+      <h2>IP Pool &amp; Proxy Subscriptions</h2>
+      <div id="proxySummary" class="inline"></div>
+      <div class="notice hidden" id="proxyNotice"></div>
+      <h2>Subscriptions</h2>
+      <div class="formrow">
+        <label>Name<input id="subscriptionName" placeholder="My provider"></label>
+        <label>Default scheme<select id="subscriptionScheme"><option value="http">http</option><option value="socks5h">socks5h</option></select></label>
+      </div>
+      <label>Subscription URL<input id="subscriptionUrl" placeholder="https://provider.example/subscription?token=..."></label>
+      <div class="formrow">
+        <label>Fetch through pool IP (optional)<select id="subscriptionFetchProxyId"><option value="">direct / custom only</option></select></label>
+        <label>Custom fetch proxy (optional)<input id="subscriptionFetchProxy" placeholder="http://user:pass@host:8080"></label>
+      </div>
+      <label class="inline"><input id="subscriptionReplace" type="checkbox" style="width:auto"><span>Replace this subscription's nodes on every sync</span></label>
+      <div class="inline"><button onclick="addSubscription()">Add &amp; sync subscription</button></div>
+      <div id="subscriptionList" class="stack"></div>
+      <h2>Batch import</h2>
+      <label>Proxy text — plain URLs, ip:port:user:pass, Base64, JSON, or Clash YAML<textarea id="proxyImportText" placeholder="http://user:pass@host:8080&#10;1.2.3.4:8080:user:pass&#10;proxies:&#10;  - {name: US, type: socks5, server: 1.2.3.4, port: 1080}"></textarea></label>
+      <div class="inline"><select id="proxyImportScheme" style="width:auto"><option value="http">http</option><option value="https">https</option><option value="socks5h">socks5h</option></select><button onclick="importProxyBatch()">Import</button></div>
+      <div class="inline">
+        <button onclick="probeAllProxies()">Probe All</button>
+        <button class="primary" onclick="autoAssignProxies()">Auto-assign Distinct IPs</button>
+        <button class="danger" onclick="clearFailedProxies()">Clear Failed</button>
+        <label class="inline"><input id="assignOnlyUnassigned" type="checkbox" checked style="width:auto"><span>Only unassigned</span></label>
+        <label class="inline"><input id="assignAllowReuse" type="checkbox" style="width:auto"><span>Allow reuse if pool smaller</span></label>
+      </div>
+      <div class="tablewrap"><table style="min-width:920px"><thead><tr><th>Label</th><th>Masked URL</th><th>Source</th><th>Exit IP / latency</th><th>Bound accounts</th><th>Actions</th></tr></thead><tbody id="proxyRows"></tbody></table></div>
+    </div>
+  </section>
+
   <section class="grid" style="margin-bottom:16px">
     <div class="card span5 stack">
       <h2>Add account with Sign in with ChatGPT</h2>
       <div class="formrow">
         <label>Label<input id="oauthLabel" placeholder="Personal Plus"></label>
-        <label>Proxy (optional)<input id="oauthProxy" placeholder="socks5h://127.0.0.1:1080"></label>
+        <label>IP Pool (optional)<select id="oauthProxyId"><option value="">direct or custom</option></select></label>
       </div>
+      <label>Custom proxy (optional)<input id="oauthProxy" placeholder="socks5h://127.0.0.1:1080"></label>
+      <div class="small">Choose either an IP Pool entry or a custom proxy. A pool selection takes precedence.</div>
       <div class="inline">
         <button class="primary" onclick="startOAuth()">Start OAuth sign-in</button>
         <span id="callbackState" class="badge">callback listener unknown</span>
@@ -157,7 +209,8 @@ tr:last-child td{border-bottom:0}
     <div class="inline" style="justify-content:space-between"><h2>Edit account</h2><button class="ghost" onclick="closeDrawer()">Close</button></div>
     <input id="editId" type="hidden">
     <label>Label<input id="editLabel"></label>
-    <label>Proxy<input id="editProxy" placeholder="http://user:pass@host:8080 or socks5h://host:1080"></label>
+    <label>IP Pool<select id="editProxyId"><option value="">no pool entry / custom</option></select></label>
+    <label>Custom proxy<input id="editProxy" placeholder="http://user:pass@host:8080 or socks5h://host:1080"></label>
     <label class="inline"><input id="clearProxy" type="checkbox" style="width:auto"><span>Clear configured proxy</span></label>
     <label>ChatGPT web session token or /api/auth/session JSON<textarea id="editWebToken" placeholder="Paste raw accessToken JWT or the full session JSON"></textarea></label>
     <label>Web account ID (optional)<input id="editWebAccountId" placeholder="usually extracted automatically"></label>
@@ -169,7 +222,7 @@ tr:last-child td{border-bottom:0}
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
-const state={accounts:[],oauthTimer:null,sessionId:null};
+const state={accounts:[],proxies:{entries:[],subscriptions:[]},apiKeys:[],keyVisible:{},generatedSecret:'',oauthTimer:null,sessionId:null};
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function toast(text){const node=document.createElement('div');node.textContent=text;$('toast').appendChild(node);setTimeout(()=>node.remove(),4200)}
 function showError(err){$('error').style.display='block';$('error').textContent=String(err&&err.message||err||'Unknown error')}
@@ -215,18 +268,21 @@ function accountName(a){return a.label||a.email||a.name||a.id}
 function renderAccounts(){
   const tbody=$('accounts');
   if(!state.accounts.length){tbody.innerHTML='<tr><td colspan="7" class="small">No accounts yet. Start OAuth sign-in or import a backup.</td></tr>';return}
+  const proxyCounts={};
+  for(const account of state.accounts){if(account.proxy)proxyCounts[account.proxy]=(proxyCounts[account.proxy]||0)+1}
   tbody.innerHTML=state.accounts.map(a=>`<tr>
     <td><b>${esc(accountName(a))}</b><div class="small">${esc(a.email||'')}</div><div class="small mono">${esc(a.id)}</div></td>
     <td>${statusHtml(a)}<div class="small">expires ${fmtTime(a.tokenExpiresAt)}</div></td>
     <td>${quotaHtml(a)}</td>
     <td>${cooldownHtml(a)}</td>
     <td>${statsHtml(a)}</td>
-    <td><span class="small mono">${esc(a.proxy||'direct')}</span></td>
+    <td><span class="small mono">${esc(a.proxy||'direct')}</span>${a.proxy&&proxyCounts[a.proxy]>1?' <span class="badge warn">SHARED</span>':''}</td>
     <td><div class="actions">
       <button data-action="toggle" data-id="${esc(a.id)}">${a.enabled?'Disable':'Enable'}</button>
       <button data-action="edit" data-id="${esc(a.id)}">Edit</button>
       <button data-action="quota" data-id="${esc(a.id)}">Quota</button>
       <button data-action="test" data-id="${esc(a.id)}">Test</button>
+      <button data-action="checkip" data-id="${esc(a.id)}">Check IP</button>
       <button class="danger" data-action="delete" data-id="${esc(a.id)}">Delete</button>
     </div></td>
   </tr>`).join('');
@@ -249,7 +305,10 @@ async function loadAccounts(){try{const data=await api('/admin/api/accounts');st
 async function startOAuth(){
   clearError();
   try{
-    const data=await api('/admin/api/oauth/start',{method:'POST',body:JSON.stringify({label:$('oauthLabel').value,proxy:$('oauthProxy').value})});
+    const payload={label:$('oauthLabel').value};
+    if($('oauthProxyId').value)payload.proxyId=$('oauthProxyId').value;
+    else if($('oauthProxy').value.trim())payload.proxy=$('oauthProxy').value.trim();
+    const data=await api('/admin/api/oauth/start',{method:'POST',body:JSON.stringify(payload)});
     state.sessionId=data.sessionId;
     $('oauthBox').classList.remove('hidden');
     $('authorizeUrl').textContent=data.authorizeUrl;
@@ -292,6 +351,10 @@ async function accountAction(action,id){
       await api(`/admin/api/accounts/${encodeURIComponent(id)}/quota`,{method:'POST',body:'{}'});toast('Quota refreshed')
     }else if(action==='test'){
       await api(`/admin/api/accounts/${encodeURIComponent(id)}/test`,{method:'POST',body:'{}'});toast('Connectivity test passed')
+    }else if(action==='checkip'){
+      const result=await api('/admin/api/proxies/probe',{method:'POST',body:JSON.stringify({accountId:id})});
+      const probe=result.result||{};
+      toast(probe.ok?('Exit IP '+probe.ip+' · '+probe.elapsedMs+'ms'):('IP check failed: '+(probe.error||'unknown error')))
     }else if(action==='delete'){
       if(!confirm('Remove this account and its stored credentials?'))return;
       await api(`/admin/api/accounts/${encodeURIComponent(id)}`,{method:'DELETE'});toast('Account deleted')
@@ -305,6 +368,8 @@ function openEdit(id){
   const account=state.accounts.find(a=>a.id===id);if(!account)return;
   $('editId').value=id;$('editLabel').value=account.label||'';
   $('editProxy').value='';$('editProxy').placeholder=account.proxy?('Configured: '+account.proxy+' — paste a full replacement or use clear'):'Direct egress — paste a proxy URL to configure one';
+  $('editProxyId').value='';
+  for(const entry of state.proxies.entries||[]){if(entry.url===account.proxy)$('editProxyId').value=entry.id}
   $('clearProxy').checked=false;
   $('editWebToken').value='';$('editWebToken').placeholder=account.hasWebSessionToken?('Existing token '+ (account.webTokenHint||'***')+' — paste to replace'):'Paste raw accessToken JWT or full session JSON';
   $('editWebAccountId').value=account.webAccountId||'';
@@ -315,6 +380,7 @@ function closeDrawer(){$('drawer').classList.remove('open')}
 async function saveAccountPatch(){
   const patch={label:$('editLabel').value};
   if($('clearProxy').checked)patch.proxy='';
+  else if($('editProxyId').value)patch.proxyId=$('editProxyId').value;
   else if($('editProxy').value.trim())patch.proxy=$('editProxy').value.trim();
   const newToken=$('editWebToken').value.trim();
   const accountId=$('editWebAccountId').value.trim();
@@ -343,13 +409,137 @@ async function exportAccounts(full){
     a.href=url;a.download=full?'pi-codex-accounts-full-backup.json':'pi-codex-accounts-sanitized.json';a.click();URL.revokeObjectURL(url);
   }catch(err){showError(err)}
 }
+
+$('oauthProxyId')?.addEventListener('change',()=>{if($('oauthProxyId').value)$('oauthProxy').value=''});
+$('oauthProxy')?.addEventListener('input',()=>{if($('oauthProxy').value.trim())$('oauthProxyId').value=''});
+$('editProxyId')?.addEventListener('change',()=>{if($('editProxyId').value)$('editProxy').value=''});
+$('editProxy')?.addEventListener('input',()=>{if($('editProxy').value.trim())$('editProxyId').value=''});
 $('accounts').addEventListener('click',event=>{
   const button=event.target.closest('button[data-action]');if(!button)return;
   accountAction(button.dataset.action,button.dataset.id);
 });
 $('password')?.addEventListener('keydown',event=>{if(event.key==='Enter')savePassword()});
 document.documentElement.dataset.theme=localStorage.getItem('piCodexTheme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');
-function boot(){showApp();refreshAll()}
+
+function copyText(text){if(navigator.clipboard)navigator.clipboard.writeText(text);toast('Copied')}
+function endpointRow(label,url){return `<div class="inline"><code>${esc(url)}</code><button onclick="copyText('${esc(url)}')">Copy</button><span class="small">${esc(label)}</span></div>`}
+async function loadAccess(){
+  try{
+    const data=await api('/admin/api/client-config');
+    $('endpointList').innerHTML=endpointRow('OpenAI base URL',data.baseUrl)+endpointRow('Responses',data.responsesUrl)+endpointRow('Chat Completions',data.chatCompletionsUrl);
+    const keys=data.apiKeys||[];
+    state.apiKeys=keys;
+    $('apiKeyList').innerHTML=keys.map(k=>{
+      const shown=state.keyVisible[k.id]?k.key:k.preview;
+      return `<div class="inline mono small"><span>${esc(shown)}</span><button onclick="toggleKeyVisibility('${esc(k.id)}')">${state.keyVisible[k.id]?'Hide':'Show'}</button><button onclick="copyApiKey('${esc(k.id)}')">Copy</button><button class="danger" ${keys.length<2?'disabled':''} onclick="deleteApiKey('${esc(k.id)}')">Delete</button></div>`;
+    }).join('')||'<div class="small">No downstream API key is configured.</div>';
+    $('adminPasswordState').textContent=data.adminPasswordEnabled?'admin password enabled':'admin password disabled';
+    $('adminPasswordState').className='badge '+(data.adminPasswordEnabled?'ok':'warn');
+    $('disableAdminPassword').disabled=!data.allowClearAdminPassword;
+    $('envFilePath').textContent='Config env file: '+(data.envFile||'');
+  }catch(err){showError(err)}
+}
+function toggleKeyVisibility(id){state.keyVisible[id]=!state.keyVisible[id];loadAccess()}
+function copyApiKey(id){const item=(state.apiKeys||[]).find(k=>k.id===id);if(item)copyText(item.key)}
+function copyGeneratedSecret(){if(state.generatedSecret)copyText(state.generatedSecret)}
+function showGeneratedSecret(label,value){
+  state.generatedSecret=value;
+  $('generatedPasswordBox').classList.remove('hidden');
+  $('generatedPasswordBox').innerHTML=esc(label)+': <code>'+esc(value)+'</code> <button onclick="copyGeneratedSecret()">Copy</button><div class="small">This secret is shown once in this notice. Save it now.</div>';
+}
+async function generateApiKey(mode){
+  try{
+    const result=await api('/admin/api/client-config/keys/generate',{method:'POST',body:JSON.stringify({mode})});
+    if(result.generatedKey)showGeneratedSecret(mode==='replace'?'Rotated primary API key':'New API key',result.generatedKey);
+    toast('API key updated');await loadAccess();
+  }catch(err){showError(err)}
+}
+async function deleteApiKey(id){
+  if(!confirm('Delete this downstream API key?'))return;
+  try{await api('/admin/api/client-config/keys',{method:'DELETE',body:JSON.stringify({id})});toast('API key deleted');await loadAccess()}catch(err){showError(err)}
+}
+async function generateAdminPassword(){
+  try{
+    const result=await api('/admin/api/admin-password',{method:'POST',body:JSON.stringify({generate:true})});
+    if(result.password){sessionStorage.setItem('piCodexAdminPassword',result.password);showGeneratedSecret('Generated admin password',result.password)}
+    toast('Admin password enabled');await loadAccess();
+  }catch(err){showError(err)}
+}
+async function setCustomAdminPassword(){
+  const password=$('customAdminPassword').value;
+  if(!password){showError('Enter a custom password first');return}
+  try{await api('/admin/api/admin-password',{method:'POST',body:JSON.stringify({password})});sessionStorage.setItem('piCodexAdminPassword',password);$('customAdminPassword').value='';toast('Admin password updated');await loadAccess()}catch(err){showError(err)}
+}
+async function disableAdminPassword(){
+  if(!confirm('Disable admin password? This is allowed only for loopback listeners.'))return;
+  try{await api('/admin/api/admin-password',{method:'POST',body:JSON.stringify({password:''})});sessionStorage.removeItem('piCodexAdminPassword');toast('Admin password disabled');await loadAccess()}catch(err){showError(err)}
+}
+
+function proxyOptions(selected){
+  return '<option value="">direct / custom only</option>'+((state.proxies.entries||[]).map(e=>`<option value="${esc(e.id)}" ${e.id===selected?'selected':''}>${esc(e.label||e.id)} · ${esc(e.url)}${e.accountCount?` · ${e.accountCount} bound`:''}</option>`).join(''));
+}
+function renderProxySelectors(){
+  const oauthSelected=$('oauthProxyId').value, editSelected=$('editProxyId').value, subSelected=$('subscriptionFetchProxyId').value;
+  $('oauthProxyId').innerHTML=proxyOptions(oauthSelected).replace('direct / custom only','direct or custom');
+  $('editProxyId').innerHTML=proxyOptions(editSelected).replace('direct / custom only','no pool entry / custom');
+  $('subscriptionFetchProxyId').innerHTML=proxyOptions(subSelected);
+}
+function unsupportedNotice(map){
+  const entries=Object.entries(map||{}).filter(([,count])=>count>0);
+  if(!entries.length)return '';
+  return 'Unsupported node types skipped: '+entries.map(([type,count])=>esc(type)+' × '+count).join(', ');
+}
+async function loadProxies(){
+  try{
+    const data=await api('/admin/api/proxies');
+    state.proxies=data;
+    $('proxySummary').innerHTML=`<span class="badge">Total IPs ${(data.entries||[]).length}</span><span class="badge ok">healthy ${(data.entries||[]).filter(e=>e.lastProbeOk).length}</span><span class="badge warn">shared ${data.sharedProxyCount||0}</span><span class="badge">direct accounts ${data.directCount||0}</span>`;
+    $('subscriptionList').innerHTML=(data.subscriptions||[]).map(sub=>`<div class="card" style="padding:10px;box-shadow:none"><div class="inline"><b>${esc(sub.name||sub.id)}</b><span class="small mono">${esc(sub.url)}</span><span class="badge ${sub.lastError?'bad':'ok'}">${sub.lastError?'error':'saved'}</span></div><div class="small">added ${sub.lastAdded||0}, updated ${sub.lastUpdated||0}, total ${sub.lastTotal||0}, skipped/unsupported ${sub.lastSkipped||0}${sub.lastError?' · '+esc(sub.lastError):''}</div>${unsupportedNotice(sub.lastUnsupportedSchemes)?'<div class="small" style="color:var(--warn)">'+unsupportedNotice(sub.lastUnsupportedSchemes)+'</div>':''}<div class="inline"><button onclick="syncSubscription('${esc(sub.id)}')">Sync</button><button class="danger" onclick="deleteSubscription('${esc(sub.id)}')">Delete</button></div></div>`).join('')||'<div class="small">No subscriptions saved.</div>';
+    $('proxyRows').innerHTML=(data.entries||[]).map(e=>{
+      const probe=e.lastProbeOk?`<span class="badge ok">${esc(e.lastExitIP||'ok')} · ${e.lastLatencyMS||e.lastLatencyMs||0}ms</span>`:(e.lastError?`<span class="badge bad" title="${esc(e.lastError)}">failed</span>`:'<span class="badge">unprobed</span>');
+      const accounts=(e.accounts||[]).map(a=>esc(a.label||a.email||a.id)).join(', ')||'—';
+      return `<tr><td><b>${esc(e.label||e.id)}</b><div class="small mono">${esc(e.id)}</div></td><td class="small mono">${esc(e.url)}</td><td>${esc(e.source||'manual')}</td><td>${probe}</td><td>${accounts}${(e.accountCount||0)>1?' <span class="badge warn">SHARED</span>':''}</td><td><div class="actions"><button onclick="probeProxy('${esc(e.id)}')">Probe</button><button class="danger" onclick="deleteProxy('${esc(e.id)}')">Delete</button></div></td></tr>`;
+    }).join('')||'<tr><td colspan="6" class="small">No candidate IPs yet. Import proxies or add a subscription.</td></tr>';
+    renderProxySelectors();
+    renderAccounts();
+  }catch(err){showError(err)}
+}
+async function addSubscription(){
+  const url=$('subscriptionUrl').value.trim();
+  if(!url){showError('Enter a subscription URL first');return}
+  const payload={name:$('subscriptionName').value,url,defaultScheme:$('subscriptionScheme').value,replaceOnSync:$('subscriptionReplace').checked,syncNow:true};
+  if($('subscriptionFetchProxyId').value)payload.fetchProxyId=$('subscriptionFetchProxyId').value;
+  if($('subscriptionFetchProxy').value.trim())payload.fetchProxy=$('subscriptionFetchProxy').value.trim();
+  try{
+    const result=await api('/admin/api/proxies/subscriptions',{method:'POST',body:JSON.stringify(payload)});
+    if(result.syncError)showError('Subscription saved, but initial sync failed: '+result.syncError);else toast('Subscription synced');
+    $('subscriptionUrl').value='';await loadProxies();
+  }catch(err){showError(err)}
+}
+async function syncSubscription(id){try{const result=await api('/admin/api/proxies/subscriptions/'+encodeURIComponent(id)+'/sync',{method:'POST',body:'{}'});toast(result.error?('Sync failed: '+result.error):'Subscription synced');await loadProxies()}catch(err){showError(err)}}
+async function deleteSubscription(id){if(!confirm('Delete this subscription? Pool entries are kept unless removed separately.'))return;try{await api('/admin/api/proxies/subscriptions/'+encodeURIComponent(id),{method:'DELETE'});toast('Subscription deleted');await loadProxies()}catch(err){showError(err)}}
+async function importProxyBatch(){
+  const text=$('proxyImportText').value.trim();
+  if(!text){showError('Paste proxy data first');return}
+  try{
+    const result=await api('/admin/api/proxies/import',{method:'POST',body:JSON.stringify({text,defaultScheme:$('proxyImportScheme').value})});
+    const notice=unsupportedNotice(result.unsupportedSchemes);
+    $('proxyNotice').classList.toggle('hidden',!notice);$('proxyNotice').innerHTML=notice;
+    toast(`Import: ${result.added} added, ${result.updated} updated, ${result.skipped} skipped`);$('proxyImportText').value='';await loadProxies();
+  }catch(err){showError(err)}
+}
+async function probeProxy(id){try{await api('/admin/api/proxies/probe',{method:'POST',body:JSON.stringify({id,compare:true})});toast('Probe complete');await loadProxies()}catch(err){showError(err)}}
+async function probeAllProxies(){try{const result=await api('/admin/api/proxies/probe',{method:'POST',body:JSON.stringify({all:true})});toast(`Probe complete: ${result.healthy} healthy, ${result.failed} failed`);await loadProxies()}catch(err){showError(err)}}
+async function deleteProxy(id){if(!confirm('Delete this candidate IP? Accounts already bound to it keep their configured proxy.'))return;try{await api('/admin/api/proxies/'+encodeURIComponent(id),{method:'DELETE'});toast('Proxy deleted');await loadProxies()}catch(err){showError(err)}}
+async function clearFailedProxies(){try{const result=await api('/admin/api/proxies/clear',{method:'POST',body:JSON.stringify({onlyFailed:true})});toast('Removed '+result.removed+' failed proxies');await loadProxies()}catch(err){showError(err)}}
+async function autoAssignProxies(){
+  try{
+    const result=await api('/admin/api/proxies/assign',{method:'POST',body:JSON.stringify({mode:'distinct',onlyUnassigned:$('assignOnlyUnassigned').checked,allowReuse:$('assignAllowReuse').checked})});
+    toast('Assigned '+result.assigned+' accounts'+(result.warning?'; '+result.warning:''));await refreshAll();await loadProxies();
+  }catch(err){showError(err)}
+}
+
+function boot(){showApp();refreshAll();loadAccess();loadProxies()}
 boot();
 </script>
 </body>

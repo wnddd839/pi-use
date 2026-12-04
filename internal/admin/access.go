@@ -228,7 +228,7 @@ func (h *Handler) deleteAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.Runtime != nil {
-		h.Runtime.SetAPIKeys(keys)
+		h.Runtime.SetAPIKeys(kept)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "envFile": cfg.EnvFilePath()})
 }

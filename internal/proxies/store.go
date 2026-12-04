@@ -116,19 +116,20 @@ type Entry struct {
 }
 
 type Subscription struct {
-	ID            string    `json:"id"`
-	Name          string    `json:"name,omitempty"`
-	URL           string    `json:"url"`
-	FetchProxy    string    `json:"fetchProxy,omitempty"`
-	DefaultScheme string    `json:"defaultScheme,omitempty"`
-	ReplaceOnSync bool      `json:"replaceOnSync"`
-	CreatedAt     time.Time `json:"createdAt"`
-	LastSyncAt    time.Time `json:"lastSyncAt,omitempty"`
-	LastAdded     int       `json:"lastAdded,omitempty"`
-	LastUpdated   int       `json:"lastUpdated,omitempty"`
-	LastTotal     int       `json:"lastTotal,omitempty"`
-	LastSkipped   int       `json:"lastSkipped,omitempty"`
-	LastError     string    `json:"lastError,omitempty"`
+	ID                     string         `json:"id"`
+	Name                   string         `json:"name,omitempty"`
+	URL                    string         `json:"url"`
+	FetchProxy             string         `json:"fetchProxy,omitempty"`
+	DefaultScheme          string         `json:"defaultScheme,omitempty"`
+	ReplaceOnSync          bool           `json:"replaceOnSync"`
+	CreatedAt              time.Time      `json:"createdAt"`
+	LastSyncAt             time.Time      `json:"lastSyncAt,omitempty"`
+	LastAdded              int            `json:"lastAdded,omitempty"`
+	LastUpdated            int            `json:"lastUpdated,omitempty"`
+	LastTotal              int            `json:"lastTotal,omitempty"`
+	LastSkipped            int            `json:"lastSkipped,omitempty"`
+	LastError              string         `json:"lastError,omitempty"`
+	LastUnsupportedSchemes map[string]int `json:"lastUnsupportedSchemes,omitempty"`
 }
 
 type PublicEntry struct {
@@ -158,6 +159,7 @@ type BatchSummary struct {
 type SyncResult struct {
 	Added, Updated, Total, Skipped int
 	Error                          string
+	UnsupportedSchemes             map[string]int
 	At                             time.Time
 }
 
@@ -474,6 +476,7 @@ func (f *File) UpdateSubscriptionSync(id string, report SyncResult) (Subscriptio
 			}
 			store.Subscriptions[i].LastSyncAt, store.Subscriptions[i].LastAdded, store.Subscriptions[i].LastUpdated = report.At.UTC(), report.Added, report.Updated
 			store.Subscriptions[i].LastTotal, store.Subscriptions[i].LastSkipped, store.Subscriptions[i].LastError = report.Total, report.Skipped, report.Error
+			store.Subscriptions[i].LastUnsupportedSchemes = report.UnsupportedSchemes
 			sub := store.Subscriptions[i]
 			err = f.writeLocked(store)
 			return sub, store, err
