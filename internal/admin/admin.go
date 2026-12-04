@@ -14,12 +14,15 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
+	"pi-codex/internal/config"
 	"pi-codex/internal/egress"
 	"pi-codex/internal/gateway"
 	"pi-codex/internal/oauth"
 	"pi-codex/internal/pool"
+	"pi-codex/internal/proxies"
 	"pi-codex/internal/quota"
 	"pi-codex/internal/upstream"
 )
@@ -37,6 +40,10 @@ type Handler struct {
 	ConfigInfo        map[string]any
 	CallbackListening func() bool
 	MaxBodyBytes      int64
+	Runtime           *config.Runtime
+	Proxies           *proxies.File
+	ProbeEndpoint     string
+	envMu             sync.Mutex
 }
 
 func (h *Handler) maxBodyBytes() int64 {
@@ -78,7 +85,7 @@ func (h *Handler) authorized(r *http.Request) bool {
 	}
 	allowed := 0
 	for _, candidate := range candidates {
-		if constantTimeEqual(h.AdminPassword, candidate) {
+		if constantTimeEqual(h.adminPassword(), candidate) {
 			allowed = 1
 		}
 	}
@@ -123,7 +130,7 @@ func (h *Handler) loopbackBrowserRequestAllowed(r *http.Request) bool {
 // without that password.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if h.AdminPassword == "" && !h.loopbackBrowserRequestAllowed(r) {
+	if h.adminPassword() == "" && !h.loopbackBrowserRequestAllowed(r) {
 		writeError(w, http.StatusForbidden, "loopback host and same-origin browser context required when admin authentication is disabled")
 		return
 	}
@@ -153,6 +160,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.exportAccounts(w, r)
 	case path == "/accounts/quota-refresh" && r.Method == http.MethodPost:
 		h.refreshAllQuota(w, r)
+	case path == "/client-config" && r.Method == http.MethodGet:
+		h.clientConfig(w, r)
+	case path == "/client-config/keys/generate" && r.Method == http.MethodPost:
+		h.generateAPIKey(w, r)
+	case path == "/client-config/keys" && r.Method == http.MethodDelete:
+		h.deleteAPIKey(w, r)
+	case path == "/admin-password" && r.Method == http.MethodGet:
+		h.adminPasswordStatus(w, r)
+	case path == "/admin-password" && r.Method == http.MethodPost:
+		h.setAdminPassword(w, r)
+	case strings.HasPrefix(path, "/proxies"):
+		h.proxyAction(w, r, path)
 	case strings.HasPrefix(path, "/accounts/"):
 		h.accountAction(w, r, strings.TrimPrefix(path, "/accounts/"))
 	default:
@@ -206,7 +225,7 @@ func (h *Handler) overview(w http.ResponseWriter, _ *http.Request) {
 		"pool":              h.Pool.Summary(),
 		"stats":             h.Pool.GlobalStats(),
 		"accounts":          publicAccounts(h.Pool),
-		"config":            h.ConfigInfo,
+		"config":            h.configPublic(),
 		"hostId":            h.Pool.HostID(),
 		"callbackListening": callbackListening,
 		"time":              time.Now().Format(time.RFC3339Nano),
@@ -220,6 +239,7 @@ func (h *Handler) accounts(w http.ResponseWriter, _ *http.Request) {
 type oauthStartRequest struct {
 	Label                string `json:"label"`
 	Proxy                string `json:"proxy"`
+	ProxyID              string `json:"proxyId"`
 	AccountID            string `json:"accountId"`
 	AllowIdentityReplace bool   `json:"allowIdentityReplace"`
 }
@@ -230,11 +250,11 @@ func (h *Handler) oauthStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid OAuth start JSON: "+err.Error())
 		return
 	}
-	if _, err := egress.Parse(input.Proxy); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	resolvedProxy, ok := h.resolveProxyInput(w, input.Proxy, input.ProxyID)
+	if !ok {
 		return
 	}
-	resolvedProxy := strings.TrimSpace(input.Proxy)
+
 	if resolvedProxy == "" && input.AccountID != "" {
 		if existing, ok := h.Pool.Get(input.AccountID); ok {
 			resolvedProxy = existing.Proxy
@@ -371,6 +391,15 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 		return
 	}
 	var patch pool.PatchFields
+	proxyIDValue := ""
+	if raw, present := fields["proxyId"]; present {
+		value, err := decodeOptionalString(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "proxyId must be a string")
+			return
+		}
+		proxyIDValue = strings.TrimSpace(*value)
+	}
 	if raw, present := fields["label"]; present {
 		value, err := decodeOptionalString(raw)
 		if err != nil {
@@ -385,11 +414,31 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 			writeError(w, http.StatusBadRequest, "proxy must be a string")
 			return
 		}
+		if strings.TrimSpace(*value) != "" && proxyIDValue != "" {
+			writeError(w, http.StatusBadRequest, "proxy and proxyId are mutually exclusive")
+			return
+		}
+		if egress.IsMaskedProxy(*value) {
+			writeError(w, http.StatusBadRequest, "masked proxy display strings are not live credentials")
+			return
+		}
 		if _, err := egress.Parse(*value); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		patch.Proxy = value
+	} else if proxyIDValue != "" {
+		if h.Proxies == nil {
+			writeError(w, http.StatusBadRequest, "proxy pool is unavailable")
+			return
+		}
+		entry, found, err := h.Proxies.Find(proxyIDValue)
+		if err != nil || !found {
+			writeError(w, http.StatusNotFound, "proxy entry not found")
+			return
+		}
+		proxy := entry.URL
+		patch.Proxy = &proxy
 	}
 	if raw, present := fields["webSessionToken"]; present {
 		value, err := decodeOptionalString(raw)

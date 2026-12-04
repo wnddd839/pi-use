@@ -1560,3 +1560,41 @@ func (p *Pool) mergeImportedLocked(imported Account, presence map[string]any, ta
 	p.accounts[committed.ID] = &committed
 	return updated, nil
 }
+
+// AssignProxies atomically validates and persists proxy assignments before mutating memory.
+func (p *Pool) AssignProxies(assignments map[string]string) (int, error) {
+	if len(assignments) == 0 {
+		return 0, nil
+	}
+	for _, raw := range assignments {
+		if raw == "" {
+			continue
+		}
+		if egress.IsMaskedProxy(raw) {
+			return 0, fmt.Errorf("pool: masked proxy display strings are not live credentials")
+		}
+		if _, err := egress.Parse(raw); err != nil {
+			return 0, err
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	overrides := make(map[string]*Account, len(assignments))
+	for id, raw := range assignments {
+		account, ok := p.accounts[id]
+		if !ok {
+			return 0, os.ErrNotExist
+		}
+		copy := *account
+		copy.Proxy = raw
+		copy.UpdatedAt = time.Now().UTC()
+		overrides[id] = &copy
+	}
+	if err := p.saveLockedWithOverrides(overrides, nil); err != nil {
+		return 0, err
+	}
+	for id, account := range overrides {
+		p.accounts[id] = account
+	}
+	return len(overrides), nil
+}

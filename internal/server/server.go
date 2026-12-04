@@ -18,13 +18,20 @@ import (
 // Server combines dependencies for the external HTTP surface.
 type Server struct {
 	Config  config.Config
+	Runtime *config.Runtime
 	Gateway *gateway.Service
 	Admin   *admin.Handler
 }
 
 // NewHandler constructs the root HTTP handler.
 func NewHandler(cfg config.Config, gatewayService *gateway.Service, adminHandler *admin.Handler) http.Handler {
-	s := &Server{Config: cfg, Gateway: gatewayService, Admin: adminHandler}
+	return NewHandlerWithRuntime(config.NewRuntime(cfg), gatewayService, adminHandler)
+}
+
+// NewHandlerWithRuntime constructs the root handler using hot-reloadable API keys.
+func NewHandlerWithRuntime(runtime *config.Runtime, gatewayService *gateway.Service, adminHandler *admin.Handler) http.Handler {
+	cfg := runtime.Snapshot()
+	s := &Server{Config: cfg, Runtime: runtime, Gateway: gatewayService, Admin: adminHandler}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.health)
 	mux.HandleFunc("/readyz", s.readyz)
@@ -86,7 +93,11 @@ func constantTimeSecret(secret, candidate string) bool {
 }
 
 func (s *Server) apiAuthorized(r *http.Request) bool {
-	if len(s.Config.APIKeys) == 0 {
+	keys := s.Config.APIKeys
+	if s.Runtime != nil {
+		keys = s.Runtime.APIKeys()
+	}
+	if len(keys) == 0 {
 		return true
 	}
 	candidates := make([]string, 0, 2)
@@ -97,7 +108,7 @@ func (s *Server) apiAuthorized(r *http.Request) bool {
 		candidates = append(candidates, key)
 	}
 	allowed := 0
-	for _, key := range s.Config.APIKeys {
+	for _, key := range keys {
 		for _, candidate := range candidates {
 			if constantTimeSecret(key, candidate) {
 				allowed = 1
