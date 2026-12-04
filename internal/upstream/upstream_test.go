@@ -1,0 +1,141 @@
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSanitizeResponsesPayload(t *testing.T) {
+	input := []byte(`{
+		"model":"gpt-5","stream":false,"store":true,"temperature":0.2,"max_output_tokens":100,
+		"prompt_cache_retention":"24h","prompt_cache_options":{},"instructions":"keep",
+		"input":[{"type":"message","role":"user"},{"type":"configuration_update"},{"type":"message","role":"assistant"}]
+	}`)
+	out, err := SanitizeResponsesPayload(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(out, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["stream"] != true || payload["store"] != false {
+		t.Fatalf("stream/store not forced: %+v", payload)
+	}
+	for _, field := range []string{"temperature", "max_output_tokens", "prompt_cache_retention", "prompt_cache_options"} {
+		if _, present := payload[field]; present {
+			t.Fatalf("unsupported field %q survived", field)
+		}
+	}
+	if payload["instructions"] != "keep" {
+		t.Fatal("supported instructions field was not preserved")
+	}
+	items := payload["input"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("configuration_update was not stripped: %+v", items)
+	}
+}
+
+func TestResponsesHeadersAndBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/responses" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer access-token" {
+			t.Errorf("authorization header missing")
+		}
+		if r.Header.Get("Accept") != "text/event-stream" || r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("responses headers incorrect: %+v", r.Header)
+		}
+		if r.Header.Get("OpenAI-Organization") != "" || r.Header.Get("OpenAI-Project") != "" {
+			t.Errorf("forbidden organization/project headers sent")
+		}
+		if r.Header.Get("session-id") != "session-1" || r.Header.Get("x-client-request-id") != "request-1" {
+			t.Errorf("session affinity headers missing")
+		}
+		body, _ := io.ReadAll(r.Body)
+		var payload map[string]any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Errorf("invalid upstream JSON: %v", err)
+		}
+		if payload["stream"] != true || payload["store"] != false {
+			t.Errorf("payload not sanitized: %+v", payload)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n"))
+	}))
+	defer server.Close()
+	client := NewClient(server.URL)
+	response, err := client.Responses(context.Background(), Request{
+		AccessToken: "access-token", SessionID: "session-1", ClientRequestID: "request-1", Payload: []byte(`{"model":"gpt-5","input":"hello","store":true}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+}
+
+func TestClassifyHTTPAndCooldowns(t *testing.T) {
+	quotaBody := []byte(`{"error":{"code":"subscription_sharing_usage_limit_exceeded","reset_at":"` + time.Now().Add(20*time.Minute).UTC().Format(time.RFC3339) + `"}}`)
+	quotaErr := ClassifyHTTP(http.StatusTooManyRequests, quotaBody, http.Header{"Retry-After": []string{"900"}})
+	if quotaErr.Kind != KindQuota {
+		t.Fatalf("quota classification = %s", quotaErr.Kind)
+	}
+	if quotaErr.RetryAfter < 14*time.Minute {
+		t.Fatalf("Retry-After was not parsed: %s", quotaErr.RetryAfter)
+	}
+	if got := quotaErr.CooldownUntil(time.Now()); time.Until(got) < 14*time.Minute {
+		t.Fatalf("quota cooldown too short: %s", got)
+	}
+	if got := ClassifyHTTP(401, nil, nil).Kind; got != KindAuth {
+		t.Fatalf("401 classification = %s", got)
+	}
+	if got := ClassifyHTTP(503, []byte(`{"error":{"code":"subscription_sharing_usage_unavailable"}}`), nil).Kind; got != KindTransient {
+		t.Fatalf("unavailable classification = %s", got)
+	}
+	if got := ClassifyHTTP(400, []byte(`{"error":"bad request"}`), nil).Kind; got != KindClient {
+		t.Fatalf("400 classification = %s", got)
+	}
+	if transport := TransportError(io.ErrUnexpectedEOF); transport.Kind != KindTransient {
+		t.Fatalf("transport classification = %s", transport.Kind)
+	}
+}
+
+func TestSSEScannerHandlesHugeLinesMultilineAndEOF(t *testing.T) {
+	huge := strings.Repeat("x", 128*1024)
+	stream := "event: response.output_text.delta\ndata: {\"delta\":\"" + huge + "\"}\n\n" +
+		"event: response.output_text.done\ndata: {\"part1\":\ndata: \"part2\"}\n\n" +
+		"event: response.completed\ndata: {\"done\":true}"
+	scanner := NewSSEScanner(strings.NewReader(stream))
+	first, err := scanner.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Name != "response.output_text.delta" || len(first.Data) < 128*1024 {
+		t.Fatalf("huge event not intact: name=%q len=%d", first.Name, len(first.Data))
+	}
+	second, err := scanner.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Data != "{\"part1\":\n\"part2\"}" {
+		t.Fatalf("multiline data incorrect: %q", second.Data)
+	}
+	third, err := scanner.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.Name != "response.completed" {
+		t.Fatalf("final event missing: %+v", third)
+	}
+	if _, err := scanner.Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+}
