@@ -14,39 +14,51 @@ import (
 )
 
 func TestNonStreamSSEErrorFailsOverBeforeCommitForChatAndResponses(t *testing.T) {
-	var hits atomic.Int32
-	service, pool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		if hits.Add(1) == 1 {
-			_, _ = w.Write([]byte(errorSSE("temporary upstream failure")))
-			return
-		}
-		_, _ = w.Write([]byte(finalSSE(simpleResponse("resp_error_failover", "ok"))))
-	})
-	addGatewayAccount(t, pool, "sse-error-a@example.com", "sse-error-a")
-	addGatewayAccount(t, pool, "sse-error-b@example.com", "sse-error-b")
-	for _, chat := range []bool{true, false} {
-		recorder := httptest.NewRecorder()
-		if chat {
-			service.ProxyChatCompletions(context.Background(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`)})
-		} else {
-			service.ProxyResponses(context.Background(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello"}`)})
-		}
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("chat=%v status=%d body=%s", chat, recorder.Code, recorder.Body.String())
-		}
-	}
-	if hits.Load() < 3 {
-		t.Fatalf("hits=%d, want retryable SSE error failover", hits.Load())
-	}
-	failures := int64(0)
-	cooled := false
-	for _, account := range pool.List() {
-		failures += account.Stats.Failures
-		cooled = cooled || !account.UpstreamCooldownUntil.IsZero()
-	}
-	if failures == 0 || !cooled {
-		t.Fatal("retryable in-band SSE error was not recorded/cooled")
+	for name, chat := range map[string]bool{"chat": true, "responses": false} {
+		t.Run(name, func(t *testing.T) {
+			var hits atomic.Int32
+			service, pool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				if hits.Add(1) == 1 {
+					_, _ = w.Write([]byte(errorSSE("temporary upstream failure")))
+					return
+				}
+				_, _ = w.Write([]byte(finalSSE(simpleResponse("resp_error_failover", "ok"))))
+			})
+			idA := addGatewayAccount(t, pool, "sse-error-a@example.com", "sse-error-a")
+			idB := addGatewayAccount(t, pool, "sse-error-b@example.com", "sse-error-b")
+			firstID, secondID := idA, idB
+			if secondID < firstID {
+				firstID, secondID = secondID, firstID
+			}
+
+			recorder := httptest.NewRecorder()
+			if chat {
+				service.ProxyChatCompletions(context.Background(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`)})
+			} else {
+				service.ProxyResponses(context.Background(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello"}`)})
+			}
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+			}
+			if hits.Load() != 2 {
+				t.Fatalf("hits=%d, want exactly injected error plus failover success", hits.Load())
+			}
+			first, ok := pool.Get(firstID)
+			if !ok {
+				t.Fatal("first attempt account missing")
+			}
+			if first.Stats.Failures == 0 || first.UpstreamCooldownUntil.IsZero() {
+				t.Fatalf("first attempt account was not failed/cooled: stats=%+v cooldown=%v", first.Stats, first.UpstreamCooldownUntil)
+			}
+			second, ok := pool.Get(secondID)
+			if !ok {
+				t.Fatal("failover account missing")
+			}
+			if second.Stats.Successes == 0 {
+				t.Fatalf("failover account did not succeed: %+v", second.Stats)
+			}
+		})
 	}
 }
 
