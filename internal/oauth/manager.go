@@ -232,6 +232,11 @@ func (m *Manager) CompleteCallbackURL(ctx context.Context, sessionID, rawCallbac
 	if err != nil {
 		return SessionSnapshot{}, fmt.Errorf("oauth: callback URL is malformed: %w", err)
 	}
+	if expected, expectedErr := url.Parse(m.redirectURI); expectedErr == nil && expected.Scheme != "" && expected.Host != "" {
+		if !strings.EqualFold(parsed.Scheme, expected.Scheme) || !strings.EqualFold(parsed.Host, expected.Host) || parsed.Path != expected.Path {
+			return SessionSnapshot{}, fmt.Errorf("oauth: callback URL must start with %s", m.redirectURI)
+		}
+	}
 	query := parsed.Query()
 	if callbackError := query.Get("error"); callbackError != "" {
 		description := query.Get("error_description")

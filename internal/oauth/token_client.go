@@ -51,7 +51,7 @@ func (c *HTTPTokenClient) Refresh(ctx context.Context, req RefreshRequest) (Toke
 	return c.do(ctx, req.Proxy, form, false)
 }
 
-func (c *HTTPTokenClient) do(ctx context.Context, proxy string, form url.Values, requireDirectScope bool) (TokenSet, error) {
+func (c *HTTPTokenClient) do(ctx context.Context, proxy string, form url.Values, requireIDToken bool) (TokenSet, error) {
 	if strings.TrimSpace(c.TokenURL) == "" {
 		return TokenSet{}, fmt.Errorf("oauth: token URL is empty")
 	}
@@ -105,13 +105,16 @@ func (c *HTTPTokenClient) do(ctx context.Context, proxy string, form url.Values,
 		Scope:        decoded.Scope,
 		ExpiresIn:    decoded.ExpiresIn,
 	}
-	if set.AccessToken == "" || set.RefreshToken == "" || set.IDToken == "" {
-		return TokenSet{}, fmt.Errorf("oauth: token endpoint response is missing access_token, refresh_token, or id_token")
+	if set.AccessToken == "" || set.RefreshToken == "" {
+		return TokenSet{}, fmt.Errorf("oauth: token endpoint response is missing access_token or refresh_token")
+	}
+	if requireIDToken && set.IDToken == "" {
+		return TokenSet{}, fmt.Errorf("oauth: token endpoint response is missing id_token")
 	}
 	if set.ExpiresIn <= 0 {
 		return TokenSet{}, fmt.Errorf("oauth: token endpoint response has non-positive expires_in")
 	}
-	if requireDirectScope && !scopeIncludes(set.Scope, "chatgpt.tokens.use.direct") {
+	if !scopeIncludes(set.Scope, "chatgpt.tokens.use.direct") {
 		return TokenSet{}, fmt.Errorf("oauth: token scope does not include chatgpt.tokens.use.direct")
 	}
 	set.ExpiresAt = c.now().Add(time.Duration(set.ExpiresIn) * time.Second)

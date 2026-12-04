@@ -199,6 +199,56 @@ func TestCompleteCallbackIsSingleUseUnderConcurrency(t *testing.T) {
 	}
 }
 
+func TestRefreshAllowsOmittedIDTokenButRequiresDirectScope(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"access-no-id","refresh_token":"refresh-rotated","token_type":"Bearer","expires_in":3600,"scope":"` + Scope + `"}`))
+	}))
+	defer server.Close()
+	client := NewHTTPTokenClient(server.URL)
+	client.ClientForProxy = testHTTPClient
+	set, err := client.Refresh(context.Background(), RefreshRequest{ClientID: "oaiapp", RefreshToken: "refresh-old", Resource: "https://api.openai.com/v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if set.IDToken != "" || set.AccessToken != "access-no-id" || set.RefreshToken != "refresh-rotated" {
+		t.Fatalf("unexpected refresh token set: %+v", set)
+	}
+
+	server.Close()
+	missingScope := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"access","refresh_token":"refresh","expires_in":3600,"scope":"openid profile"}`))
+	}))
+	defer missingScope.Close()
+	client.TokenURL = missingScope.URL
+	if _, err := client.Refresh(context.Background(), RefreshRequest{ClientID: "oaiapp", RefreshToken: "refresh-old", Resource: "https://api.openai.com/v1"}); err == nil || !strings.Contains(err.Error(), "chatgpt.tokens.use.direct") {
+		t.Fatalf("expected refresh direct-scope validation error, got %v", err)
+	}
+}
+
+func TestManualCallbackRejectsWrongOriginWithoutConsumingState(t *testing.T) {
+	manager := NewManager(ManagerConfig{
+		AuthorizeURL: "https://auth.test/authorize",
+		Resource:     "resource",
+		RedirectURI:  "http://127.0.0.1:1455/auth/callback",
+		AgentName:    "Pi",
+		HostID:       "host",
+	})
+	session, _, err := manager.Start("", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := "https://evil.example/auth/callback?code=code&state=" + url.QueryEscape(session.State) + "&client_id=oaiapp_x"
+	if _, err := manager.CompleteCallbackURL(context.Background(), session.ID, wrong); err == nil || !strings.Contains(err.Error(), "must start with") {
+		t.Fatalf("expected callback origin error, got %v", err)
+	}
+	status, _ := manager.Status(session.ID)
+	if status.Status != SessionStatusPending {
+		t.Fatalf("wrong-origin callback consumed session: %+v", status)
+	}
+}
+
 func TestCallbackErrorMarksSessionFailed(t *testing.T) {
 	manager := NewManager(ManagerConfig{
 		AuthorizeURL: "https://auth.test/authorize",
