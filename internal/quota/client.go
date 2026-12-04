@@ -38,6 +38,12 @@ func (c *Client) now() time.Time {
 	return time.Now()
 }
 
+func applyResetAfterFallback(window *RateWindow, fetchedAt time.Time) {
+	if window != nil && window.ResetAt.IsZero() && window.ResetAfterSeconds > 0 {
+		window.ResetAt = fetchedAt.Add(time.Duration(window.ResetAfterSeconds) * time.Second)
+	}
+}
+
 // Fetch queries wham/usage with browser-compatible but non-cookie headers.
 func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snapshot, error) {
 	if token.AccessToken == "" {
@@ -88,6 +94,12 @@ func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snaps
 		snapshot.Email = token.Email
 	}
 	snapshot.FetchedAt = c.now()
+	applyResetAfterFallback(snapshot.PrimaryWindow, snapshot.FetchedAt)
+	applyResetAfterFallback(snapshot.SecondaryWindow, snapshot.FetchedAt)
+	for i := range snapshot.AdditionalRateLimits {
+		applyResetAfterFallback(snapshot.AdditionalRateLimits[i].PrimaryWindow, snapshot.FetchedAt)
+		applyResetAfterFallback(snapshot.AdditionalRateLimits[i].SecondaryWindow, snapshot.FetchedAt)
+	}
 	snapshot.RemainingPercent = snapshot.ComputeRemainingPercent()
 	return snapshot, nil
 }

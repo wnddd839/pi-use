@@ -75,6 +75,30 @@ func TestFetchHeadersAndNestedUsageJSON(t *testing.T) {
 	}
 }
 
+func TestFetchAcceptsStringCreditsAndDerivesResetAfter(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"plan_type":"plus","rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":"100","limit_window_seconds":"18000","reset_after_seconds":"120"}},"credits":{"has_credits":true,"balance":"$4.20"}}`))
+	}))
+	defer server.Close()
+	client := NewClient(server.URL)
+	client.ClientForProxy = func(proxy string) (*http.Client, error) { return http.DefaultClient, nil }
+	before := time.Now()
+	snapshot, err := client.Fetch(context.Background(), WebToken{AccessToken: "web-token"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Credits.Balance != 4.20 {
+		t.Fatalf("currency balance was not parsed: %+v", snapshot.Credits)
+	}
+	if snapshot.PrimaryWindow == nil || snapshot.PrimaryWindow.ResetAt.Before(before.Add(119*time.Second)) || snapshot.PrimaryWindow.ResetAt.After(time.Now().Add(121*time.Second)) {
+		t.Fatalf("reset_after fallback missing/incorrect: %+v", snapshot.PrimaryWindow)
+	}
+	if reset, ok := snapshot.EarliestActiveReset(time.Now()); !ok || time.Until(reset) > 121*time.Second {
+		t.Fatalf("derived reset is not active: %s/%v", reset, ok)
+	}
+}
+
 func TestRemainingPercentRules(t *testing.T) {
 	limited := Snapshot{Allowed: false, LimitReached: false, PrimaryWindow: &RateWindow{UsedPercent: 5}}
 	if got := limited.ComputeRemainingPercent(); got != 0 {

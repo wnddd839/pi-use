@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -76,18 +77,28 @@ type RateWindow struct {
 // UnmarshalJSON accepts ISO timestamps and Unix seconds/milliseconds for reset_at.
 func (w *RateWindow) UnmarshalJSON(data []byte) error {
 	type wireWindow struct {
-		UsedPercent        float64         `json:"used_percent"`
-		LimitWindowSeconds int64           `json:"limit_window_seconds"`
-		ResetAfterSeconds  int64           `json:"reset_after_seconds"`
+		UsedPercent        json.RawMessage `json:"used_percent"`
+		LimitWindowSeconds json.RawMessage `json:"limit_window_seconds"`
+		ResetAfterSeconds  json.RawMessage `json:"reset_after_seconds"`
 		ResetAt            json.RawMessage `json:"reset_at"`
 	}
 	var wire wireWindow
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	w.UsedPercent = wire.UsedPercent
-	w.LimitWindowSeconds = wire.LimitWindowSeconds
-	w.ResetAfterSeconds = wire.ResetAfterSeconds
+	var err error
+	if w.UsedPercent, err = parseFlexibleNumber(wire.UsedPercent); err != nil {
+		return fmt.Errorf("quota: invalid used_percent: %w", err)
+	}
+	var limitWindow, resetAfter float64
+	if limitWindow, err = parseFlexibleNumber(wire.LimitWindowSeconds); err != nil {
+		return fmt.Errorf("quota: invalid limit_window_seconds: %w", err)
+	}
+	if resetAfter, err = parseFlexibleNumber(wire.ResetAfterSeconds); err != nil {
+		return fmt.Errorf("quota: invalid reset_after_seconds: %w", err)
+	}
+	w.LimitWindowSeconds = int64(limitWindow)
+	w.ResetAfterSeconds = int64(resetAfter)
 	if len(wire.ResetAt) > 0 && string(wire.ResetAt) != "null" {
 		reset, err := parseFlexibleTime(wire.ResetAt)
 		if err != nil {
@@ -96,6 +107,27 @@ func (w *RateWindow) UnmarshalJSON(data []byte) error {
 		w.ResetAt = reset
 	}
 	return nil
+}
+
+func parseFlexibleNumber(raw json.RawMessage) (float64, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, nil
+	}
+	var number float64
+	if err := json.Unmarshal(raw, &number); err == nil {
+		return number, nil
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return 0, errors.New("not a number or numeric string")
+	}
+	text = strings.TrimSpace(text)
+	text = strings.TrimPrefix(text, "$")
+	text = strings.TrimSpace(strings.ReplaceAll(text, ",", ""))
+	if text == "" {
+		return 0, nil
+	}
+	return strconv.ParseFloat(text, 64)
 }
 
 func parseFlexibleTime(raw json.RawMessage) (time.Time, error) {
@@ -136,6 +168,30 @@ type Credits struct {
 	Unlimited           bool    `json:"unlimited"`
 	OverageLimitReached bool    `json:"overage_limit_reached"`
 	Balance             float64 `json:"balance"`
+}
+
+// UnmarshalJSON accepts both numeric balances and the currency strings emitted
+// by some ChatGPT backend responses.
+func (c *Credits) UnmarshalJSON(data []byte) error {
+	type wireCredits struct {
+		HasCredits          bool            `json:"has_credits"`
+		Unlimited           bool            `json:"unlimited"`
+		OverageLimitReached bool            `json:"overage_limit_reached"`
+		Balance             json.RawMessage `json:"balance"`
+	}
+	var wire wireCredits
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	balance, err := parseFlexibleNumber(wire.Balance)
+	if err != nil {
+		return fmt.Errorf("quota: invalid credit balance: %w", err)
+	}
+	c.HasCredits = wire.HasCredits
+	c.Unlimited = wire.Unlimited
+	c.OverageLimitReached = wire.OverageLimitReached
+	c.Balance = balance
+	return nil
 }
 
 // Snapshot is the normalized usage response.
