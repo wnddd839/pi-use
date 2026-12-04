@@ -1,0 +1,155 @@
+# pi-codex — Architecture & Implementation Spec
+
+> Minimalist, pure-Go (zero external dependencies) OpenAI ChatGPT Plus/Pro subscription account pool & OpenAI-compatible gateway using OpenAI's official **"Sign in with ChatGPT" (Agent / Plan Usage)** route — NOT unofficial Codex backend reverse-proxying.
+
+## 1. Research Findings: Official Agent Route vs. Codex Reverse Proxy
+
+| Dimension | Unofficial Codex Proxy (CPA / Sub2API) | Official Agent Route (`earendil-works/pi` SIWC) |
+| :--- | :--- | :--- |
+| Upstream Endpoint | `https://chatgpt.com/backend-api/codex/responses` (internal) | **`https://api.openai.com/v1/responses`** & **`/v1/models`** (official public API) |
+| OAuth Client | Borrowed Codex CLI client ID | **Dynamic Client Registration**: `client_id=dynamic_agent_client` → OpenAI issues per-account `oaiapp_...` |
+| OAuth Endpoints | Internal Codex flow | `https://auth.openai.com/api/accounts/authorize` & `/api/accounts/oauth/token` |
+| OAuth Scope & Resource | Internal chatgpt scopes | `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct` with `resource=https://api.openai.com/v1` |
+| Host Identity | None | Persistent `ext_agent_host_id=urn:uuid:<lowercase-uuidv4>` + `agent_name_hint=Pi` |
+| Upstream Auth | Bearer + `ChatGPT-Account-Id` + forged Codex headers | Standard **`Authorization: Bearer <access_token>`** (no `OpenAI-Organization` / `OpenAI-Project`) |
+| Quota Inspection | Coupled to Codex token | Separate optional ChatGPT Web Session Token (`chatgpt.com/api/auth/session` → `GET https://chatgpt.com/backend-api/wham/usage`, corresponding to `https://chatgpt.com/settings/usage`) |
+
+Reference verified from installed official `@earendil-works/pi-ai`:
+- `auth/oauth/openai-chatgpt.js`
+- `providers/openai.js`
+- `api/openai-responses.js`
+
+---
+
+## 2. Protocol Specifications
+
+### 2.1 Official OAuth 2.0 + PKCE + Dynamic Registration (`internal/oauth`)
+- **Authorize URL**: `https://auth.openai.com/api/accounts/authorize`
+- **Token URL**: `https://auth.openai.com/api/accounts/oauth/token`
+- **Resource**: `https://api.openai.com/v1`
+- **Redirect URI**: `http://127.0.0.1:1455/auth/callback` (default; listener address configurable via `PI_CODEX_OAUTH_CALLBACK_ADDR`, default `127.0.0.1:1455`)
+- **Scopes**: `openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`
+- **Authorize Query Parameters**:
+  - `client_id=dynamic_agent_client`
+  - `agent_name_hint=Pi` (configurable via `PI_CODEX_AGENT_NAME_HINT`)
+  - `ext_agent_host_id=urn:uuid:<lowercase-uuidv4>` (generated once, persisted in pool state file)
+  - `response_type=code`
+  - `redirect_uri=http://127.0.0.1:1455/auth/callback`
+  - `resource=https://api.openai.com/v1`
+  - `scope=openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`
+  - `state=<32 random bytes base64url raw>`
+  - `code_challenge=<BASE64URL_RAW(SHA256(code_verifier))>`
+  - `code_challenge_method=S256`
+  - `nonce=<32 random bytes base64url raw>`
+- **Callback Handling**:
+  - Support BOTH automatic loopback HTTP listener on `127.0.0.1:1455/auth/callback` AND manual pasted callback URL submission via Admin API (`POST /admin/api/oauth/complete`).
+  - Look up pending session by `state` (constant-time check & single-use delete) to prevent race conditions or stale keep-alive connection mismatches.
+  - If port `1455` is already occupied, log a warning and continue serving gracefully (user can paste the final redirect URL manually).
+  - Validate callback query has non-empty `code`, matching `state`, non-empty `client_id` (the issued `oaiapp_...`), and no `error`.
+- **Authorization Code Exchange** (`POST https://auth.openai.com/api/accounts/oauth/token`, `application/x-www-form-urlencoded`):
+  - `grant_type=authorization_code`
+  - `client_id=<issued client_id from callback>`
+  - `code=<code>`
+  - `code_verifier=<verifier>`
+  - `redirect_uri=http://127.0.0.1:1455/auth/callback`
+  - `resource=https://api.openai.com/v1`
+  - Validate JSON response: non-empty `access_token`, `refresh_token`, `id_token`, `expires_in > 0`, and space-delimited `scope` includes `chatgpt.tokens.use.direct`.
+  - Decode unverified JWT payload of `id_token` (and fallback `access_token`) to extract `email`, `sub`, `name`, and `https://api.openai.com/auth` -> `chatgpt_account_id` for UI display & deduplication.
+- **Token Refresh** (`POST https://auth.openai.com/api/accounts/oauth/token`, `application/x-www-form-urlencoded`):
+  - `grant_type=refresh_token`
+  - `client_id=<stored issued client_id>`
+  - `refresh_token=<stored refresh_token>`
+  - `resource=https://api.openai.com/v1`
+  - Proactively refresh when `now >= tokenExpiresAt - 3*time.Minute`.
+  - **CRITICAL**: Serialize refreshes per account using a per-account mutex / singleflight so concurrent requests never double-spend a rotated `refresh_token`. Immediately persist rotated credentials synchronously to disk (`fsync` + rename, `0600`).
+
+### 2.2 Official Upstream API (`internal/upstream`)
+- **Base URL**: `https://api.openai.com/v1`
+- **Endpoints**:
+  - `POST /v1/responses`
+  - `GET /v1/models`
+- **Headers**:
+  - `Authorization: Bearer <access_token>`
+  - `Content-Type: application/json`
+  - `Accept: text/event-stream` (on `/v1/responses`)
+  - `User-Agent: pi-codex/0.1.0`
+  - Optional session affinity headers when session ID exists: `session-id`, `x-client-request-id`
+  - **Never** send `OpenAI-Organization` or `OpenAI-Project`.
+- **Mandatory SIWC Payload Sanitization** (verified from `@earendil-works/pi-ai` `openai-responses.js`):
+  - Force `"stream": true` and `"store": false` on every upstream `/v1/responses` request.
+  - Delete unsupported fields rejected by Sign in with ChatGPT tokens:
+    - `prompt_cache_retention`
+    - `prompt_cache_options`
+    - `max_output_tokens`
+    - `temperature`
+  - Strip any `input` array elements whose `"type" == "configuration_update"`.
+  - Preserve all other Responses API fields (`model`, `input`, `instructions`, `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning`, `include`, `text`, `prompt_cache_key`, `service_tier`, etc.).
+- **Error Classification**:
+  - `401` → AuthError (force refresh once on same account, then failover)
+  - `429` or body containing `subscription_sharing_usage_limit_exceeded` / `subscription_sharing_workplace_individual_usage_limit_exceeded` → QuotaLimitError (unpin session, cooldown account honoring `Retry-After` or quota `resetAt` or default 10m, failover)
+  - `502`, `503`, `504`, transport error, or body containing `subscription_sharing_usage_unavailable` / `subscription_sharing_user_unavailable` → TransientUpstreamError (short cooldown 60s, failover within transport retry budget)
+  - Other `4xx` (e.g. `400`, `404`, `422`) → ClientError (return verbatim to downstream, do NOT failover)
+
+### 2.3 Web Token Quota Query (`internal/quota`)
+- Corresponding ChatGPT page: `https://chatgpt.com/settings/usage`
+- Session helper page: `https://chatgpt.com/api/auth/session`
+- Quota API endpoint: `GET https://chatgpt.com/backend-api/wham/usage`
+- Input acceptance (`ParseWebTokenInput`):
+  - Accept EITHER raw JWT `accessToken` string OR full JSON copied from `https://chatgpt.com/api/auth/session` (extracting `accessToken` and `account.id` / `user.id` if present).
+- Request headers:
+  - `Authorization: Bearer <web_access_token>`
+  - `ChatGPT-Account-Id: <web_account_id>` (if available)
+  - `Accept: application/json`
+  - `Referer: https://chatgpt.com/settings/usage`
+  - `Origin: https://chatgpt.com`
+  - Standard browser `User-Agent`
+- Parse JSON response:
+  - `plan_type`, `email`, `account_id`
+  - `rate_limit`: `allowed`, `limit_reached`, `primary_window` (`used_percent`, `limit_window_seconds`, `reset_after_seconds`, `reset_at`), `secondary_window` (optional, same fields)
+  - `additional_rate_limits` (optional slice)
+  - `credits`: `has_credits`, `unlimited`, `overage_limit_reached`, `balance`
+- Compute `RemainingPercent` (`0..100`):
+  - If `!allowed || limit_reached`: `0`
+  - Else `100 - max(primary.used_percent, secondary.used_percent)` clamped to `[0, 100]`
+  - Update account quota cooldown automatically (`cooldownSource = "quota"`, `cooldownUntil = earliest active reset_at`); if `allowed && !limit_reached`, clear prior `"quota"` cooldown (never clear `"upstream"` cooldown!).
+
+---
+
+## 3. Downstream HTTP API (`internal/server`)
+
+- `GET /health` — liveness probe (`{"status":"ok"}`)
+- `GET /readyz` — readiness probe (reports enabled/healthy account counts)
+- `GET /v1/models` (and alias `GET /models`) — OpenAI model list (fetched from upstream via an active account, 60s cache + singleflight, fallback to curated OpenAI models)
+- `POST /v1/responses` (and alias `POST /responses`) — **Primary OpenAI Responses API**:
+  - `stream: true`: pass through named SSE events with immediate flush + keep-alive pings (`: keep-alive\n\n`).
+  - `stream: false` (or omitted): call upstream with `stream: true`, aggregate until `response.completed` / `response.incomplete` / `response.failed`, and return standard OpenAI `response` JSON object.
+- `POST /v1/chat/completions` (and alias `POST /chat/completions`) — **OpenAI Chat Completions compatibility**:
+  - Translate Chat Completions request → Responses API payload (supporting system/developer/user/assistant/tool messages, multimodal `image_url`, function `tools`, `tool_choice`, `reasoning_effort`, `response_format`).
+  - Translate Responses SSE stream → standard Chat Completions SSE chunks (`content`, `reasoning_content`, `tool_calls`, final usage chunk, `[DONE]`) or non-stream `chat.completion` JSON.
+- `GET /admin/` (and `/admin`, `/direct-admin`, `/direct-admin/`, `/`) — Embedded single-file Admin UI (`//go:embed`).
+- `/admin/api/*` — JSON management endpoints:
+  - `GET /admin/api/overview` — pool summary, global stats, server config info (masked), host ID, callback status
+  - `GET /admin/api/accounts` — list accounts (NEVER expose raw `accessToken`, `refreshToken`, or `webSessionToken`; only masked hints / booleans / metadata / quota / stats)
+  - `POST /admin/api/oauth/start` — start SIWC OAuth session (`label`, optional `proxy`, optional `accountId` for reconnect); returns `{sessionId, authorizeUrl, callbackListening, redirectUri}`
+  - `GET /admin/api/oauth/status?id=<sessionId>` — poll session status (`pending` / `completed` / `failed`, account ID, error)
+  - `POST /admin/api/oauth/complete` — manually submit pasted callback URL `{sessionId, callbackUrl}`
+  - `POST /admin/api/accounts/{id}/enable` & `/disable` — toggle account
+  - `PATCH /admin/api/accounts/{id}` — update label / proxy / webSessionToken (accepts raw token or `/api/auth/session` JSON)
+  - `DELETE /admin/api/accounts/{id}` — remove account
+  - `POST /admin/api/accounts/{id}/quota` — refresh web quota for one account
+  - `POST /admin/api/accounts/quota-refresh` — batch refresh web quota for all accounts with web token
+  - `POST /admin/api/accounts/{id}/test` — quick live connectivity probe (`GET /v1/models` or tiny `/v1/responses`)
+  - `POST /admin/api/accounts/import` — batch import accounts JSON (dedup by `sub`/`email`/`id`)
+  - `GET /admin/api/accounts/export` — export sanitized or full backup (admin-auth gated)
+
+---
+
+## 4. Non-Functional & Quality Requirements (Blocking Review Criteria)
+
+1. **Zero external Go dependencies**: `go.mod` must have NO `require` block. Go 1.26 standard library only.
+2. **Thread safety & zero data races**: `go test -race ./...` MUST pass cleanly.
+3. **Refresh token safety**: Per-account refresh serialization lock; rotated `refresh_token` persisted synchronously via `atomicwrite.Write` (`temp + fsync + rename`, `0600`).
+4. **No secret leakage**: Tokens and API keys never returned raw in account listings or logs; constant-time comparison (`crypto/subtle`) for API key & admin password; request bodies capped (`MaxBytesReader`, default 32MB).
+5. **Streaming correctness**: Context cancellation propagates upstream; never retry/switch accounts after downstream SSE headers/bytes are already committed; flush every SSE event immediately; handle `bufio.Scanner` large lines (increase buffer or use `bufio.Reader.ReadBytes('\n')` so huge base64/tool responses never hit 64KB token limit!).
+6. **Pure-stdlib Proxy Support**: Per-account `http`, `https`, `socks5`, `socks5h` proxy via `internal/egress` (RFC 1928/1929), never silently falling back to direct if a configured proxy fails.
+7. **Clean minimalist Admin UI**: Single embedded HTML/CSS/JS file, light/dark clean engineering dashboard aesthetic inspired by `codebuddy-proxy`, zero external CDN/fonts, works offline, clear UX for OAuth sign-in + manual URL fallback + Web Token paste & quota visualization.

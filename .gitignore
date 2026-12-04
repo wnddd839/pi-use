@@ -1,0 +1,18 @@
+# Binaries & build artifacts
+/bin/
+*.exe
+*.out
+*.test
+
+# Local runtime secrets & data
+.env
+data/
+accounts.json
+pool.json
+*.tmp
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
