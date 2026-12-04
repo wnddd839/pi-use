@@ -368,13 +368,13 @@ func (h *Handler) assignProxies(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		poolList := unused
-		if len(poolList) == 0 {
+		if len(poolList) == 0 && input.AllowReuse {
 			poolList = candidates
 		}
 		limit := len(targets)
 		if len(poolList) < len(targets) && !input.AllowReuse {
 			limit = len(poolList)
-			warning = "proxy pool is smaller than target accounts; some accounts were left unassigned"
+			warning = "not enough unused distinct proxies; some accounts were left unassigned"
 		}
 		for i := 0; i < limit; i++ {
 			assignments[targets[i]] = poolList[i%len(poolList)].URL
@@ -425,6 +425,10 @@ func (h *Handler) addSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fetchProxy := strings.TrimSpace(input.FetchProxy)
+	if fetchProxy != "" && strings.TrimSpace(input.FetchProxyID) != "" {
+		writeError(w, http.StatusBadRequest, "fetchProxy and fetchProxyId are mutually exclusive")
+		return
+	}
 	if input.FetchProxyID != "" {
 		entry, found, err := h.Proxies.Find(input.FetchProxyID)
 		if err != nil || !found {
@@ -439,10 +443,15 @@ func (h *Handler) addSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	syncNow := input.SyncNow == nil || *input.SyncNow
+	syncError := ""
 	if syncNow {
-		sub, _ = h.syncSubscription(r.Context(), sub)
+		var err error
+		sub, err = h.syncSubscription(r.Context(), sub)
+		if err != nil {
+			syncError = proxies.RedactSecrets(err.Error(), sub.URL, sub.FetchProxy)
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"subscription": proxies.PublicSubscriptions([]proxies.Subscription{sub})[0]})
+	writeJSON(w, http.StatusOK, map[string]any{"subscription": proxies.PublicSubscriptions([]proxies.Subscription{sub})[0], "syncError": syncError})
 }
 
 func (h *Handler) subscriptionAction(w http.ResponseWriter, r *http.Request, remainder string) {

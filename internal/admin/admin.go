@@ -44,6 +44,7 @@ type Handler struct {
 	Proxies           *proxies.File
 	ProbeEndpoint     string
 	envMu             sync.Mutex
+	passwordMu        sync.RWMutex
 }
 
 func (h *Handler) maxBodyBytes() int64 {
@@ -70,7 +71,7 @@ func constantTimeEqual(secret, candidate string) bool {
 }
 
 func (h *Handler) authorized(r *http.Request) bool {
-	if h.AdminPassword == "" {
+	if h.adminPassword() == "" {
 		return true
 	}
 	candidates := make([]string, 0, 3)
@@ -575,7 +576,7 @@ func (h *Handler) importAccounts(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
 	full := r.URL.Query().Get("full") == "true" || r.URL.Query().Get("full") == "1"
-	if full && h.AdminPassword == "" {
+	if full && h.adminPassword() == "" {
 		writeError(w, http.StatusForbidden, "full credential backup export requires a configured admin password")
 		return
 	}

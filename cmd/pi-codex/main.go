@@ -135,6 +135,11 @@ func run() error {
 	}
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
+		if callbackListener != nil {
+			closeCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			_ = callbackListener.Close(closeCtx)
+			cancel()
+		}
 		_ = accountPool.Close()
 		return fmt.Errorf("bind %s: %w", cfg.ListenAddr, err)
 	}
