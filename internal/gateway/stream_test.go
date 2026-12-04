@@ -1,11 +1,14 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -98,9 +101,42 @@ func TestStreamChatCompletionTranslatesTextReasoningToolsUsageAndDone(t *testing
 	}
 }
 
+type lockedRecorder struct {
+	mu     sync.Mutex
+	header http.Header
+	body   bytes.Buffer
+	code   int
+}
+
+func newLockedRecorder() *lockedRecorder {
+	return &lockedRecorder{header: make(http.Header), code: 200}
+}
+
+func (r *lockedRecorder) Header() http.Header { return r.header }
+
+func (r *lockedRecorder) WriteHeader(code int) {
+	r.mu.Lock()
+	r.code = code
+	r.mu.Unlock()
+}
+
+func (r *lockedRecorder) Write(data []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.body.Write(data)
+}
+
+func (r *lockedRecorder) Flush() {}
+
+func (r *lockedRecorder) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.body.String()
+}
+
 func TestStreamResponsesPassThroughFlushesNamedEventsAndKeepsAlive(t *testing.T) {
 	reader, writer := io.Pipe()
-	recorder := httptest.NewRecorder()
+	recorder := newLockedRecorder()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -108,12 +144,12 @@ func TestStreamResponsesPassThroughFlushesNamedEventsAndKeepsAlive(t *testing.T)
 	}()
 	_, _ = writer.Write([]byte(sseFrame(t, "response.created", map[string]any{"type": "response.created", "response": map[string]any{}})))
 	deadline := time.Now().Add(time.Second)
-	for !strings.Contains(recorder.Body.String(), ": keep-alive") && time.Now().Before(deadline) {
+	for !strings.Contains(recorder.String(), ": keep-alive") && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
 	}
-	if !strings.Contains(recorder.Body.String(), ": keep-alive\n\n") {
+	if !strings.Contains(recorder.String(), ": keep-alive\n\n") {
 		cancel()
-		t.Fatalf("keep-alive comment missing: %q", recorder.Body.String())
+		t.Fatalf("keep-alive comment missing: %q", recorder.String())
 	}
 	_, _ = writer.Write([]byte(sseFrame(t, "response.completed", map[string]any{"type": "response.completed", "response": map[string]any{}})))
 	_ = writer.Close()
@@ -126,7 +162,7 @@ func TestStreamResponsesPassThroughFlushesNamedEventsAndKeepsAlive(t *testing.T)
 		cancel()
 		t.Fatal("pass-through did not terminate")
 	}
-	body := recorder.Body.String()
+	body := recorder.String()
 	if !strings.Contains(body, "event: response.created\n") || !strings.Contains(body, "event: response.completed\n") {
 		t.Fatalf("named events were not passed through:\n%s", body)
 	}
