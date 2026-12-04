@@ -200,10 +200,7 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 				return StreamOutcome{}, result.err
 			}
 			idle.Reset(upstreamIdle)
-			if _, err := w.Write(result.event.Format()); err != nil {
-				return StreamOutcome{}, err
-			}
-			if err := flushWriter(w); err != nil {
+			if err := writeWithDeadline(w, result.event.Format()); err != nil {
 				return StreamOutcome{}, err
 			}
 			if terminalResponseEvent(result.event) {

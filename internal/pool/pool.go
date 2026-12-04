@@ -284,7 +284,21 @@ func (p *Pool) Path() string { return p.path }
 func (p *Pool) Close() error {
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
-		p.closeErr = p.saveLocked()
+		overrides := make(map[string]*Account)
+		for id, account := range p.accounts {
+			if account.pendingRotation == nil {
+				continue
+			}
+			staged := applyRotation(account, account.pendingRotation, p.now())
+			overrides[id] = &staged
+		}
+		p.closeErr = p.saveLockedWithOverrides(overrides, nil)
+		if p.closeErr == nil {
+			for id, staged := range overrides {
+				committed := *staged
+				p.accounts[id] = &committed
+			}
+		}
 		p.mu.Unlock()
 		if err := p.fileLock.Close(); p.closeErr == nil {
 			p.closeErr = err
@@ -490,6 +504,8 @@ func (p *Pool) upsertOAuthLocked(completion oauth.Completion, targetID, prospect
 		staged.WebAccountID = ""
 		staged.WebTokenVersion++
 		staged.Quota = nil
+		staged.QuotaCooldownUntil = time.Time{}
+		staged.QuotaCooldownReason = ""
 		for key, pin := range p.sessions {
 			if pin.AccountID == staged.ID {
 				delete(p.sessions, key)
@@ -775,17 +791,13 @@ func (p *Pool) sweepSessionsLocked(now time.Time) {
 	p.lastSweep = now
 }
 
-func (p *Pool) evictOldestSessionLocked() {
-	var oldestKey string
-	var oldest time.Time
-	for key, pin := range p.sessions {
-		if oldestKey == "" || pin.ExpiresAt.Before(oldest) {
-			oldestKey = key
-			oldest = pin.ExpiresAt
-		}
-	}
-	if oldestKey != "" {
-		delete(p.sessions, oldestKey)
+func (p *Pool) evictOneSessionLocked() {
+	// Map iteration is intentionally used as an O(1) bounded victim selection.
+	// Session affinity is an optimization, not correctness state; scanning all
+	// pins for an exact oldest victim on every capped insert is too expensive.
+	for key := range p.sessions {
+		delete(p.sessions, key)
+		return
 	}
 }
 
@@ -795,7 +807,7 @@ func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
-	if len(p.sessions) >= maxSessionPins || now.Sub(p.lastSweep) >= sessionPinSweepInterval {
+	if now.Sub(p.lastSweep) >= sessionPinSweepInterval {
 		p.sweepSessionsLocked(now)
 	}
 	var chosen *Account
@@ -844,10 +856,7 @@ func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
 	chosen.Stats.LastUsedAt = now
 	if sessionKey != "" {
 		if _, exists := p.sessions[sessionKey]; !exists && len(p.sessions) >= maxSessionPins {
-			p.sweepSessionsLocked(now)
-			if len(p.sessions) >= maxSessionPins {
-				p.evictOldestSessionLocked()
-			}
+			p.evictOneSessionLocked()
 		}
 		p.sessions[sessionKey] = SessionPin{AccountID: chosen.ID, ExpiresAt: now.Add(p.sessionTTL)}
 	}
@@ -1119,13 +1128,7 @@ func grantFromToken(token oauth.TokenSet, generation uint64, now time.Time) *pen
 	}
 }
 
-func (p *Pool) exposeRotation(id string, grant *pendingCredentialGrant) (string, error) {
-	p.mu.Lock()
-	account, ok := p.accounts[id]
-	if !ok {
-		p.mu.Unlock()
-		return "", os.ErrNotExist
-	}
+func applyRotation(account *Account, grant *pendingCredentialGrant, now time.Time) Account {
 	staged := *account
 	staged.Quota = cloneQuota(account.Quota)
 	staged.AccessToken = grant.AccessToken
@@ -1150,8 +1153,19 @@ func (p *Pool) exposeRotation(id string, grant *pendingCredentialGrant) (string,
 		staged.ChatGPTAccountID = grant.ChatGPTAccountID
 	}
 	staged.CredentialGeneration = grant.Generation
-	staged.UpdatedAt = p.now()
+	staged.UpdatedAt = now
 	staged.pendingRotation = nil
+	return staged
+}
+
+func (p *Pool) exposeRotation(id string, grant *pendingCredentialGrant) (string, error) {
+	p.mu.Lock()
+	account, ok := p.accounts[id]
+	if !ok {
+		p.mu.Unlock()
+		return "", os.ErrNotExist
+	}
+	staged := applyRotation(account, grant, p.now())
 	if err := p.saveLockedWithOverrides(map[string]*Account{id: &staged}, nil); err != nil {
 		account.pendingRotation = grant
 		p.mu.Unlock()

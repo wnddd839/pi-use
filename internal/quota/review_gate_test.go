@@ -9,10 +9,13 @@ import (
 
 func TestLiveUsageRejectsNullMissingRateLimitAndNonFiniteNumbers(t *testing.T) {
 	for name, body := range map[string]string{
-		"null":    `null`,
-		"missing": `{"plan_type":"plus"}`,
-		"nan":     `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":"NaN"}}}`,
-		"inf":     `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":"+Inf"}}}`,
+		"null":         `null`,
+		"missing":      `{"plan_type":"plus"}`,
+		"empty":        `{"rate_limit":{}}`,
+		"nan":          `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":"NaN"}}}`,
+		"inf":          `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":"+Inf"}}}`,
+		"nan reset_at": `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":1,"reset_at":"NaN"}}}`,
+		"inf reset_at": `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":1,"reset_at":"+Inf"}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

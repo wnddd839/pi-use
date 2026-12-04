@@ -320,8 +320,8 @@ async function saveAccountPatch(){
   const accountId=$('editWebAccountId').value.trim();
   if(newToken){
     patch.webSessionToken=newToken;
-    if(accountId&&accountId!==state.editOriginalWebAccountId)patch.webAccountId=accountId;
-  }else if(accountId)patch.webAccountId=accountId;
+    if(accountId!==state.editOriginalWebAccountId)patch.webAccountId=accountId;
+  }else if(accountId!==state.editOriginalWebAccountId)patch.webAccountId=accountId;
   try{await api('/admin/api/accounts/'+encodeURIComponent($('editId').value),{method:'PATCH',body:JSON.stringify(patch)});closeDrawer();toast('Account saved');await refreshAll()}catch(err){showError(err)}
 }
 async function refreshQuotaOne(){

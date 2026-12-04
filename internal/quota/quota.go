@@ -184,6 +184,23 @@ func parseFlexibleNumber(raw json.RawMessage) (float64, error) {
 	return value, err
 }
 
+const maxUnixResetAtSeconds = 253402300799 // 9999-12-31T23:59:59Z
+
+func unixTimeFromFlexibleSeconds(seconds float64) (time.Time, error) {
+	if math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return time.Time{}, errors.New("quota: reset_at is not finite")
+	}
+	if seconds > 1e12 {
+		seconds /= 1000
+	}
+	if seconds < 0 || seconds > maxUnixResetAtSeconds {
+		return time.Time{}, errors.New("quota: reset_at is outside sane range")
+	}
+	whole := int64(seconds)
+	nanos := int64((seconds - float64(whole)) * float64(time.Second))
+	return time.Unix(whole, nanos), nil
+}
+
 func parseFlexibleTime(raw json.RawMessage) (time.Time, error) {
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
@@ -194,12 +211,7 @@ func parseFlexibleTime(raw json.RawMessage) (time.Time, error) {
 			return parsed, nil
 		}
 		if seconds, err := strconv.ParseFloat(strings.TrimSpace(text), 64); err == nil {
-			if seconds > 1e12 {
-				seconds /= 1000
-			}
-			whole := int64(seconds)
-			nanos := int64((seconds - float64(whole)) * float64(time.Second))
-			return time.Unix(whole, nanos), nil
+			return unixTimeFromFlexibleSeconds(seconds)
 		}
 		return time.Time{}, fmt.Errorf("quota: invalid reset_at timestamp %q", text)
 	}
@@ -207,12 +219,7 @@ func parseFlexibleTime(raw json.RawMessage) (time.Time, error) {
 	if err := json.Unmarshal(raw, &seconds); err != nil {
 		return time.Time{}, fmt.Errorf("quota: invalid reset_at value")
 	}
-	if seconds > 1e12 {
-		seconds /= 1000
-	}
-	whole := int64(seconds)
-	nanos := int64((seconds - float64(whole)) * float64(time.Second))
-	return time.Unix(whole, nanos), nil
+	return unixTimeFromFlexibleSeconds(seconds)
 }
 
 // AdditionalRateLimit preserves the useful shape of extra limiter entries.

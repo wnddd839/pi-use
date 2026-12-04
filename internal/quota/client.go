@@ -69,6 +69,19 @@ func decodeLiveUsage(body []byte) (Snapshot, map[string]any, error) {
 	if !present || rateRaw == nil {
 		return Snapshot{}, nil, fmt.Errorf("quota: usage response is missing rate_limit")
 	}
+	rateObject, ok := rateRaw.(map[string]any)
+	if !ok {
+		return Snapshot{}, nil, fmt.Errorf("quota: usage response rate_limit must be a non-null object")
+	}
+	for _, field := range []string{"allowed", "limit_reached"} {
+		value, present := rateObject[field]
+		if !present {
+			return Snapshot{}, nil, fmt.Errorf("quota: usage response rate_limit is missing %s", field)
+		}
+		if _, ok := value.(bool); !ok {
+			return Snapshot{}, nil, fmt.Errorf("quota: usage response rate_limit %s must be boolean", field)
+		}
+	}
 	var wire liveUsageResponse
 	if err := json.Unmarshal(body, &wire); err != nil {
 		return Snapshot{}, nil, fmt.Errorf("quota: usage endpoint returned invalid usage JSON: %w", err)

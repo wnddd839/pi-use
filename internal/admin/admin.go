@@ -21,6 +21,7 @@ import (
 	"pi-codex/internal/oauth"
 	"pi-codex/internal/pool"
 	"pi-codex/internal/quota"
+	"pi-codex/internal/upstream"
 )
 
 //go:embed index.html
@@ -98,17 +99,19 @@ func (h *Handler) loopbackBrowserRequestAllowed(r *http.Request) bool {
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		originURL, err := url.Parse(origin)
-		if err != nil {
+		if err != nil || originURL.Scheme == "" || originURL.Host == "" {
 			return false
 		}
-		originHost := originURL.Hostname()
-		originHost = strings.Trim(strings.ToLower(originHost), "[]")
-		if originHost != "localhost" && originHost != "127.0.0.1" && originHost != "::1" {
+		requestScheme := "http"
+		if r.TLS != nil {
+			requestScheme = "https"
+		}
+		if !strings.EqualFold(originURL.Scheme, requestScheme) || !strings.EqualFold(originURL.Host, r.Host) {
 			return false
 		}
 	}
 	switch strings.ToLower(r.Header.Get("Sec-Fetch-Site")) {
-	case "", "same-origin", "same-site", "none":
+	case "", "same-origin":
 		return true
 	default:
 		return false
@@ -486,13 +489,21 @@ func (h *Handler) refreshAllQuota(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"refreshed": refreshed, "results": results})
 }
 
+func adminDiagnostic(err error) string {
+	var upstreamErr *upstream.Error
+	if errors.As(err, &upstreamErr) {
+		return upstreamErr.Diagnostic()
+	}
+	return err.Error()
+}
+
 func (h *Handler) testAccount(w http.ResponseWriter, r *http.Request, id string) {
 	if _, ok := h.Pool.Get(id); !ok {
 		writeError(w, http.StatusNotFound, "account not found")
 		return
 	}
 	if err := h.Gateway.TestAccount(r.Context(), id); err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeError(w, http.StatusBadGateway, adminDiagnostic(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accountId": id})

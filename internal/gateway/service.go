@@ -423,6 +423,9 @@ func (s *Service) TestAccount(ctx context.Context, accountID string) error {
 		_, err = s.Upstream.Models(ctx, upstream.Request{AccessToken: token, Proxy: account.Proxy})
 	}
 	if err != nil {
+		if callerCancellation(ctx, err) {
+			return err
+		}
 		upstreamErr := classifyUnexpected(err)
 		s.Pool.RecordFailure(account.ID, string(upstreamErr.Kind), upstreamErr.StatusCode, time.Since(started), upstreamErr.Diagnostic())
 		return err
@@ -495,8 +498,13 @@ func (s *Service) loadModels(ctx context.Context) ([]byte, error) {
 					s.Pool.RecordSuccess(account.ID, time.Since(started))
 					return body, nil
 				} else {
+					if callerCancellation(ctx, retryErr) {
+						return nil, retryErr
+					}
 					upstreamErr = classifyUnexpected(retryErr)
 				}
+			} else if callerCancellation(ctx, refreshErr) {
+				return nil, refreshErr
 			}
 		}
 		if upstreamErr.Kind != upstream.KindClient {
