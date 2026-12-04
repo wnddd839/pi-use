@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -65,11 +66,17 @@ func MaskSubscriptionURL(raw string) string {
 		}
 	}
 	q := u.Query()
+	keys := make([]string, 0, len(q))
 	for key := range q {
-		q[key] = []string{"***"}
+		keys = append(keys, key)
 	}
-	u.RawQuery = q.Encode()
-	return u.String()
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, url.QueryEscape(key)+"=***")
+	}
+	u.RawQuery = strings.Join(parts, "&")
+	return strings.ReplaceAll(u.String(), "%2A%2A%2A", "***")
 }
 
 func RedactSecrets(message string, secrets ...string) string {
@@ -214,10 +221,8 @@ func (f *File) writeLocked(store Store) error {
 func PublicEntries(entries []Entry) []PublicEntry {
 	out := make([]PublicEntry, 0, len(entries))
 	for _, entry := range entries {
-		copy := entry
-		copy.URL = egress.Mask(copy.URL)
-		out = append(out, PublicEntry{Entry: entry, URL: egress.Mask(entry.URL)})
-		_ = copy
+		entry.URL = egress.Mask(entry.URL)
+		out = append(out, PublicEntry{Entry: entry, URL: entry.URL})
 	}
 	return out
 }

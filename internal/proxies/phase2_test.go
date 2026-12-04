@@ -56,7 +56,7 @@ func TestParseUnsupportedAndDeduplicate(t *testing.T) {
 
 func TestMaskAndRedact(t *testing.T) {
 	masked := MaskSubscriptionURL("https://user:pass@example.com/sub?token=secret&flag=1")
-	if strings.Contains(masked, "pass") || strings.Contains(masked, "secret") || !strings.Contains(masked, "token=%2A%2A%2A") {
+	if strings.Contains(masked, "pass") || strings.Contains(masked, "secret") || !strings.Contains(masked, "token=***") {
 		t.Fatalf("bad mask %q", masked)
 	}
 	msg := RedactSecrets("fetch https://x:y@example.com/a?token=secret failed secret", "https://x:y@example.com/a?token=secret")
@@ -121,5 +121,17 @@ func TestParsePreservesCredentialCase(t *testing.T) {
 	}
 	if len(got.Proxies) != 1 || !strings.Contains(got.Proxies[0].URL, "MiXeDUser:CaseSensitivePass") {
 		t.Fatalf("credential case not preserved: %#v", got.Proxies)
+	}
+}
+
+func TestParseBase64WithWhitespace(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("http://1.1.1.1:8080\n"))
+	wrapped := encoded[:8] + "\n" + encoded[8:]
+	got, err := ParsePayload(wrapped, ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Proxies) != 1 {
+		t.Fatalf("wrapped base64 not parsed: %#v", got)
 	}
 }

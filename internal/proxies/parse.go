@@ -84,12 +84,21 @@ func ParsePayload(input string, opts ParseOptions) (ParseResult, error) {
 }
 
 func decodeBase64Payload(input string) (string, bool) {
-	if strings.ContainsAny(input, " \t\r\n") || strings.HasPrefix(input, "{") || strings.HasPrefix(input, "[") || strings.Contains(input, "://") || strings.HasPrefix(strings.ToLower(input), "proxies:") {
+	if strings.HasPrefix(input, "{") || strings.HasPrefix(input, "[") || strings.Contains(input, "://") || strings.HasPrefix(strings.ToLower(input), "proxies:") {
+		return "", false
+	}
+	compact := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, input)
+	if compact == "" {
 		return "", false
 	}
 	encodings := []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding}
 	for _, encoding := range encodings {
-		decoded, err := encoding.DecodeString(input)
+		decoded, err := encoding.DecodeString(compact)
 		if err != nil || !utf8.Valid(decoded) {
 			continue
 		}
