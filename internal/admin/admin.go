@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -83,10 +84,46 @@ func (h *Handler) authorized(r *http.Request) bool {
 	return allowed == 1
 }
 
+func (h *Handler) loopbackBrowserRequestAllowed(r *http.Request) bool {
+	host := r.Host
+	if splitHost, _, err := net.SplitHostPort(host); err == nil {
+		host = splitHost
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return false
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return true
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		originURL, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		originHost := originURL.Hostname()
+		originHost = strings.Trim(strings.ToLower(originHost), "[]")
+		if originHost != "localhost" && originHost != "127.0.0.1" && originHost != "::1" {
+			return false
+		}
+	}
+	switch strings.ToLower(r.Header.Get("Sec-Fetch-Site")) {
+	case "", "same-origin", "same-site", "none":
+		return true
+	default:
+		return false
+	}
+}
+
 // ServeHTTP handles the API subtree. Authentication is mandatory whenever an
 // admin password is configured; the embedded UI itself is public but inert
 // without that password.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.AdminPassword == "" && !h.loopbackBrowserRequestAllowed(r) {
+		writeError(w, http.StatusForbidden, "loopback host and same-origin browser context required when admin authentication is disabled")
+		return
+	}
 	if !h.authorized(r) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="pi-codex-admin"`)
 		writeError(w, http.StatusUnauthorized, "admin authentication required")
@@ -127,6 +164,7 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = w.Write(encoded)
 }
@@ -140,6 +178,9 @@ func (h *Handler) decodeBody(w http.ResponseWriter, r *http.Request, dst any) er
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, h.maxBodyBytes()))
 	if err := decoder.Decode(dst); err != nil {
 		return err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("request body must contain exactly one JSON value")
 	}
 	return nil
 }
@@ -174,9 +215,10 @@ func (h *Handler) accounts(w http.ResponseWriter, _ *http.Request) {
 }
 
 type oauthStartRequest struct {
-	Label     string `json:"label"`
-	Proxy     string `json:"proxy"`
-	AccountID string `json:"accountId"`
+	Label                string `json:"label"`
+	Proxy                string `json:"proxy"`
+	AccountID            string `json:"accountId"`
+	AllowIdentityReplace bool   `json:"allowIdentityReplace"`
 }
 
 func (h *Handler) oauthStart(w http.ResponseWriter, r *http.Request) {
@@ -189,7 +231,13 @@ func (h *Handler) oauthStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	session, authorizeURL, err := h.OAuth.Start(input.Label, input.Proxy, input.AccountID)
+	resolvedProxy := strings.TrimSpace(input.Proxy)
+	if resolvedProxy == "" && input.AccountID != "" {
+		if existing, ok := h.Pool.Get(input.AccountID); ok {
+			resolvedProxy = existing.Proxy
+		}
+	}
+	session, authorizeURL, err := h.OAuth.Start(input.Label, resolvedProxy, input.AccountID, input.AllowIdentityReplace)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -357,9 +405,8 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 				return
 			}
 			patch.WebSessionToken = &parsed.AccessToken
-			if parsed.AccountID != "" {
-				patch.WebAccountID = &parsed.AccountID
-			}
+			parsedAccountID := parsed.AccountID
+			patch.WebAccountID = &parsedAccountID
 		}
 	}
 	for _, key := range []string{"webAccountId", "webAccountID", "web_account_id"} {
@@ -401,7 +448,7 @@ func (h *Handler) refreshQuotaForAccount(ctxAccount pool.AccountSnapshot, r *htt
 	if err != nil {
 		return err
 	}
-	return h.Pool.UpdateQuota(ctxAccount.ID, snapshot)
+	return h.Pool.UpdateQuotaIfVersion(ctxAccount.ID, ctxAccount.WebTokenVersion, snapshot)
 }
 
 func (h *Handler) refreshOneQuota(w http.ResponseWriter, r *http.Request, id string) {
@@ -468,6 +515,10 @@ func (h *Handler) importAccounts(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
 	full := r.URL.Query().Get("full") == "true" || r.URL.Query().Get("full") == "1"
+	if full && h.AdminPassword == "" {
+		writeError(w, http.StatusForbidden, "full credential backup export requires a configured admin password")
+		return
+	}
 	body, err := h.Pool.Export(full)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -478,6 +529,7 @@ func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
 		filename = "pi-codex-accounts-full-backup.json"
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)

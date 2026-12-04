@@ -66,6 +66,9 @@ func TranslateChatCompletionsRequest(body []byte) ([]byte, error) {
 				"role":    role,
 				"content": contentItems,
 			}
+			if role == "assistant" {
+				item["status"] = "completed"
+			}
 			if name, ok := message["name"].(string); ok && name != "" {
 				item["name"] = name
 			}
@@ -161,6 +164,9 @@ func translateContent(role string, content any) []any {
 		if text == "" {
 			return nil
 		}
+		if role == "assistant" {
+			return []any{map[string]any{"type": textType, "text": text, "annotations": []any{}}}
+		}
 		return []any{map[string]any{"type": textType, "text": text}}
 	}
 	parts, ok := content.([]any)
@@ -178,7 +184,11 @@ func translateContent(role string, content any) []any {
 		case "text", "input_text", "output_text":
 			text, _ := part["text"].(string)
 			if text != "" {
-				out = append(out, map[string]any{"type": textType, "text": text})
+				partOut := map[string]any{"type": textType, "text": text}
+				if role == "assistant" && textType == "output_text" {
+					partOut["annotations"] = []any{}
+				}
+				out = append(out, partOut)
 			}
 		case "image_url":
 			image := map[string]any{"type": "input_image"}

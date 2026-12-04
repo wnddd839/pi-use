@@ -3,9 +3,11 @@
 package quota
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +24,51 @@ type WebToken struct {
 	Email       string
 }
 
+func accountIDFromJWT(token string) string {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+	for _, key := range []string{"chatgpt_account_id", "account_id", "accountId"} {
+		if value, ok := claims[key].(string); ok && validAccountID(value) {
+			return value
+		}
+	}
+	for _, nested := range claims {
+		object, ok := nested.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"chatgpt_account_id", "account_id", "accountId"} {
+			if value, ok := object[key].(string); ok && validAccountID(value) {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+func validAccountID(value string) bool {
+	if len(value) == 0 || len(value) > 128 {
+		return false
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // ParseWebTokenInput accepts a raw JWT access token or the complete
 // /api/auth/session JSON object.
 func ParseWebTokenInput(input string) (WebToken, error) {
@@ -33,7 +80,7 @@ func ParseWebTokenInput(input string) (WebToken, error) {
 		if len(strings.Split(input, ".")) != 3 {
 			return WebToken{}, errors.New("quota: raw web token is not a JWT")
 		}
-		return WebToken{AccessToken: input}, nil
+		return WebToken{AccessToken: input, AccountID: accountIDFromJWT(input)}, nil
 	}
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(input), &raw); err != nil {
@@ -43,7 +90,7 @@ func ParseWebTokenInput(input string) (WebToken, error) {
 	if token == "" {
 		return WebToken{}, errors.New("quota: session JSON does not contain accessToken")
 	}
-	result := WebToken{AccessToken: token}
+	result := WebToken{AccessToken: token, AccountID: accountIDFromJWT(token)}
 	if account, ok := raw["account"].(map[string]any); ok {
 		result.AccountID = stringValue(account, "id", "account_id", "accountId")
 	}
@@ -115,6 +162,9 @@ func parseFlexibleNumber(raw json.RawMessage) (float64, error) {
 	}
 	var number float64
 	if err := json.Unmarshal(raw, &number); err == nil {
+		if math.IsNaN(number) || math.IsInf(number, 0) {
+			return 0, errors.New("number is not finite")
+		}
 		return number, nil
 	}
 	var text string
@@ -127,7 +177,11 @@ func parseFlexibleNumber(raw json.RawMessage) (float64, error) {
 	if text == "" {
 		return 0, nil
 	}
-	return strconv.ParseFloat(text, 64)
+	value, err := strconv.ParseFloat(text, 64)
+	if err == nil && (math.IsNaN(value) || math.IsInf(value, 0)) {
+		return 0, errors.New("number is not finite")
+	}
+	return value, err
 }
 
 func parseFlexibleTime(raw json.RawMessage) (time.Time, error) {

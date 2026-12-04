@@ -47,6 +47,7 @@ func newAdminHarness(t *testing.T) adminHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = accountPool.Close() })
 	tokens := &fakeTokenClient{}
 	manager := oauth.NewManager(oauth.ManagerConfig{
 		AuthorizeURL: "https://auth.test/authorize", Resource: "resource", RedirectURI: "http://127.0.0.1:1455/auth/callback",
@@ -224,7 +225,14 @@ func TestExportsRequireAuthAndOnlyFullContainsSecrets(t *testing.T) {
 		t.Fatal("sanitized export leaked refresh token")
 	}
 	full := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts/export?full=true", "", true)
+	if full.Code != http.StatusOK || full.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("verified full export status/cache=%d %q", full.Code, full.Header().Get("Cache-Control"))
+	}
 	if !strings.Contains(full.Body.String(), "export-refresh-secret") {
 		t.Fatal("full backup did not contain refresh token")
+	}
+	h.handler.AdminPassword = ""
+	if response := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts/export?full=1", "", true); response.Code != http.StatusForbidden {
+		t.Fatalf("full export without configured password status=%d, want 403", response.Code)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -24,10 +25,15 @@ import (
 	"pi-codex/internal/quota"
 )
 
-const stateVersion = 1
+const (
+	stateVersion            = 1
+	maxSessionPins          = 10_000
+	sessionPinSweepInterval = time.Minute
+	refreshServiceTimeout   = 30 * time.Second
+)
 
 // Stats are operational counters. They are safe to expose because they never
-// contain credential material; LastError is truncated before storage.
+// contain credential material; LastError is sanitized before storage.
 type Stats struct {
 	Requests          int64     `json:"requests"`
 	Successes         int64     `json:"successes"`
@@ -44,34 +50,63 @@ type Stats struct {
 	LastUsedAt        time.Time `json:"lastUsedAt,omitempty"`
 }
 
+type pendingCredentialGrant struct {
+	AccessToken      string
+	RefreshToken     string
+	IDToken          string
+	Scope            string
+	ExpiresAt        time.Time
+	Email            string
+	Subject          string
+	Name             string
+	ChatGPTAccountID string
+	Generation       uint64
+}
+
 // Account is the persisted credential and metadata record. Secret fields are
-// never emitted by PublicAccount.
+// never emitted by PublicAccount. The two cooldown slots are independent:
+// upstream failures must never be cleared by a healthy web-quota refresh.
 type Account struct {
-	ID               string          `json:"id"`
-	Label            string          `json:"label"`
-	Email            string          `json:"email,omitempty"`
-	Subject          string          `json:"sub,omitempty"`
-	Name             string          `json:"name,omitempty"`
-	ChatGPTAccountID string          `json:"chatgptAccountId,omitempty"`
-	ClientID         string          `json:"clientId,omitempty"`
-	AccessToken      string          `json:"accessToken,omitempty"`
-	RefreshToken     string          `json:"refreshToken,omitempty"`
-	IDToken          string          `json:"idToken,omitempty"`
-	Scope            string          `json:"scope,omitempty"`
-	TokenExpiresAt   time.Time       `json:"tokenExpiresAt,omitempty"`
-	TokenVersion     int64           `json:"tokenVersion,omitempty"`
-	Proxy            string          `json:"proxy,omitempty"`
-	WebSessionToken  string          `json:"webSessionToken,omitempty"`
-	WebAccountID     string          `json:"webAccountId,omitempty"`
-	Enabled          bool            `json:"enabled"`
-	CreatedAt        time.Time       `json:"createdAt"`
-	UpdatedAt        time.Time       `json:"updatedAt"`
-	LastUsedAt       time.Time       `json:"lastUsedAt,omitempty"`
-	CooldownUntil    time.Time       `json:"cooldownUntil,omitempty"`
-	CooldownSource   string          `json:"cooldownSource,omitempty"`
-	CooldownReason   string          `json:"cooldownReason,omitempty"`
-	Quota            *quota.Snapshot `json:"quota,omitempty"`
-	Stats            Stats           `json:"stats"`
+	ID                   string    `json:"id"`
+	Label                string    `json:"label"`
+	Email                string    `json:"email,omitempty"`
+	Subject              string    `json:"sub,omitempty"`
+	Name                 string    `json:"name,omitempty"`
+	ChatGPTAccountID     string    `json:"chatgptAccountId,omitempty"`
+	ClientID             string    `json:"clientId,omitempty"`
+	AccessToken          string    `json:"accessToken,omitempty"`
+	RefreshToken         string    `json:"refreshToken,omitempty"`
+	IDToken              string    `json:"idToken,omitempty"`
+	Scope                string    `json:"scope,omitempty"`
+	TokenExpiresAt       time.Time `json:"tokenExpiresAt,omitempty"`
+	CredentialGeneration uint64    `json:"credentialGeneration,omitempty"`
+	Proxy                string    `json:"proxy,omitempty"`
+	WebSessionToken      string    `json:"webSessionToken,omitempty"`
+	WebAccountID         string    `json:"webAccountId,omitempty"`
+	WebTokenVersion      uint64    `json:"webTokenVersion,omitempty"`
+	Enabled              bool      `json:"enabled"`
+	CreatedAt            time.Time `json:"createdAt"`
+	UpdatedAt            time.Time `json:"updatedAt"`
+	LastUsedAt           time.Time `json:"lastUsedAt,omitempty"`
+
+	UpstreamCooldownUntil  time.Time `json:"upstreamCooldownUntil,omitempty"`
+	UpstreamCooldownReason string    `json:"upstreamCooldownReason,omitempty"`
+	QuotaCooldownUntil     time.Time `json:"quotaCooldownUntil,omitempty"`
+	QuotaCooldownReason    string    `json:"quotaCooldownReason,omitempty"`
+
+	// Legacy derived fields are retained for older state files and admin/API
+	// compatibility. Selection logic uses the independent slots above.
+	CooldownUntil  time.Time `json:"cooldownUntil,omitempty"`
+	CooldownSource string    `json:"cooldownSource,omitempty"`
+	CooldownReason string    `json:"cooldownReason,omitempty"`
+
+	Quota *quota.Snapshot `json:"quota,omitempty"`
+	Stats Stats           `json:"stats"`
+
+	// pendingRotation is intentionally unexported and therefore never present
+	// in JSON, exports, or fast-path AccountSnapshot credential fields. It is
+	// exposed only after the rotated grant has been atomically persisted.
+	pendingRotation *pendingCredentialGrant
 }
 
 // AccountSnapshot is a deep copy safe to use without holding pool locks.
@@ -86,9 +121,10 @@ type SessionPin struct {
 }
 
 type stateFile struct {
-	Version  int       `json:"version"`
-	HostID   string    `json:"hostId"`
-	Accounts []Account `json:"accounts"`
+	Version              int       `json:"version"`
+	HostID               string    `json:"hostId"`
+	CredentialGeneration uint64    `json:"credentialGeneration,omitempty"`
+	Accounts             []Account `json:"accounts"`
 }
 
 // Pool is safe for concurrent use.
@@ -96,12 +132,17 @@ type Pool struct {
 	mu          sync.RWMutex
 	path        string
 	hostID      string
+	credGen     uint64
 	accounts    map[string]*Account
 	sessionTTL  time.Duration
 	sessions    map[string]SessionPin
+	lastSweep   time.Time
 	refreshMu   sync.Mutex
 	refreshLock map[string]*sync.Mutex
 	now         func() time.Time
+	fileLock    *stateFileLock
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // Open loads or initializes the state file. Missing parent directories are
@@ -124,6 +165,10 @@ func OpenWithClock(path string, sessionTTL time.Duration, now func() time.Time) 
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	fileLock, err := acquireStateFileLock(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
 	p := &Pool{
 		path:        path,
 		accounts:    make(map[string]*Account),
@@ -131,53 +176,79 @@ func OpenWithClock(path string, sessionTTL time.Duration, now func() time.Time) 
 		sessions:    make(map[string]SessionPin),
 		refreshLock: make(map[string]*sync.Mutex),
 		now:         now,
+		fileLock:    fileLock,
+	}
+	closeOnError := func(err error) (*Pool, error) {
+		_ = fileLock.Close()
+		return nil, err
 	}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		hostID, err := randomUUID()
 		if err != nil {
-			return nil, err
+			return closeOnError(err)
 		}
 		p.hostID = hostID
 		p.mu.Lock()
 		err = p.saveLocked()
 		p.mu.Unlock()
 		if err != nil {
-			return nil, err
+			return closeOnError(err)
 		}
 		return p, nil
 	}
 	if err != nil {
-		return nil, err
+		return closeOnError(err)
 	}
 	var state stateFile
 	if err := json.Unmarshal(raw, &state); err != nil {
-		return nil, fmt.Errorf("pool: state file is invalid JSON: %w", err)
+		return closeOnError(fmt.Errorf("pool: state file is invalid JSON: %w", err))
 	}
 	p.hostID = strings.ToLower(strings.TrimPrefix(state.HostID, "urn:uuid:"))
 	if p.hostID == "" {
 		p.hostID, err = randomUUID()
 		if err != nil {
-			return nil, err
+			return closeOnError(err)
 		}
 	}
+	p.credGen = state.CredentialGeneration
 	for i := range state.Accounts {
 		account := state.Accounts[i]
 		if account.ID == "" {
 			account.ID, err = randomID("acct")
 			if err != nil {
-				return nil, err
+				return closeOnError(err)
 			}
+		}
+		migrateLegacyCooldown(&account)
+		syncLegacyCooldown(&account)
+		if account.CredentialGeneration > p.credGen {
+			p.credGen = account.CredentialGeneration
 		}
 		copy := account
 		p.accounts[account.ID] = &copy
 	}
-	if state.Version == 0 || len(state.Accounts) != len(p.accounts) {
+	if state.Version == 0 || len(state.Accounts) != len(p.accounts) || state.CredentialGeneration != p.credGen {
 		p.mu.Lock()
 		_ = p.saveLocked()
 		p.mu.Unlock()
 	}
 	return p, nil
+}
+
+func migrateLegacyCooldown(account *Account) {
+	if account == nil || account.CooldownUntil.IsZero() {
+		return
+	}
+	if account.UpstreamCooldownUntil.IsZero() && account.QuotaCooldownUntil.IsZero() {
+		if account.CooldownSource == "quota" {
+			account.QuotaCooldownUntil = account.CooldownUntil
+			account.QuotaCooldownReason = account.CooldownReason
+		} else {
+			account.UpstreamCooldownUntil = account.CooldownUntil
+			account.UpstreamCooldownReason = account.CooldownReason
+		}
+	}
 }
 
 func randomUUID() (string, error) {
@@ -208,6 +279,19 @@ func (p *Pool) HostID() string {
 
 // Path returns the state file path.
 func (p *Pool) Path() string { return p.path }
+
+// Close flushes control-plane state and releases the single-owner state lock.
+func (p *Pool) Close() error {
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		p.closeErr = p.saveLocked()
+		p.mu.Unlock()
+		if err := p.fileLock.Close(); p.closeErr == nil {
+			p.closeErr = err
+		}
+	})
+	return p.closeErr
+}
 
 func cloneQuota(input *quota.Snapshot) *quota.Snapshot {
 	if input == nil {
@@ -244,12 +328,29 @@ func copyAccount(account *Account) AccountSnapshot {
 	return AccountSnapshot{Account: copy}
 }
 
+func copyAccountForState(account *Account) Account {
+	copy := *account
+	copy.Quota = cloneQuota(account.Quota)
+	return copy
+}
+
 func (p *Pool) saveLocked() error {
-	accounts := make([]Account, 0, len(p.accounts))
-	for _, account := range p.accounts {
-		copy := *account
-		copy.Quota = cloneQuota(account.Quota)
-		accounts = append(accounts, copy)
+	return p.saveLockedWithOverrides(nil, nil)
+}
+
+func (p *Pool) saveLockedWithOverrides(overrides map[string]*Account, additions []*Account) error {
+	accounts := make([]Account, 0, len(p.accounts)+len(additions))
+	for id, account := range p.accounts {
+		source := account
+		if override, ok := overrides[id]; ok && override != nil {
+			source = override
+		}
+		accounts = append(accounts, copyAccountForState(source))
+	}
+	for _, account := range additions {
+		if account != nil {
+			accounts = append(accounts, copyAccountForState(account))
+		}
 	}
 	sort.Slice(accounts, func(i, j int) bool {
 		if accounts[i].CreatedAt.Equal(accounts[j].CreatedAt) {
@@ -257,7 +358,7 @@ func (p *Pool) saveLocked() error {
 		}
 		return accounts[i].CreatedAt.Before(accounts[j].CreatedAt)
 	})
-	state := stateFile{Version: stateVersion, HostID: p.hostID, Accounts: accounts}
+	state := stateFile{Version: stateVersion, HostID: p.hostID, CredentialGeneration: p.credGen, Accounts: accounts}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -266,81 +367,174 @@ func (p *Pool) saveLocked() error {
 	return atomicwrite.Write(p.path, data, 0o600)
 }
 
+func (p *Pool) nextCredentialGenerationLocked() uint64 {
+	p.credGen++
+	if p.credGen == 0 {
+		p.credGen = 1
+	}
+	return p.credGen
+}
+
+func (p *Pool) findOAuthTargetIDLocked(completion oauth.Completion) string {
+	if completion.AccountID != "" {
+		if _, ok := p.accounts[completion.AccountID]; ok {
+			return completion.AccountID
+		}
+	}
+	if completion.Token.Subject != "" {
+		ids := sortedAccountIDs(p.accounts)
+		for _, id := range ids {
+			account := p.accounts[id]
+			if account.Subject != "" && account.Subject == completion.Token.Subject {
+				return id
+			}
+		}
+	}
+	if completion.Token.ChatGPTAccountID != "" {
+		ids := sortedAccountIDs(p.accounts)
+		for _, id := range ids {
+			account := p.accounts[id]
+			if account.ChatGPTAccountID != "" && account.ChatGPTAccountID == completion.Token.ChatGPTAccountID {
+				return id
+			}
+		}
+	}
+	if completion.Token.Email != "" {
+		ids := sortedAccountIDs(p.accounts)
+		for _, id := range ids {
+			account := p.accounts[id]
+			if account.Email != "" && strings.EqualFold(account.Email, completion.Token.Email) {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func sortedAccountIDs(accounts map[string]*Account) []string {
+	ids := make([]string, 0, len(accounts))
+	for id := range accounts {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func identityConflict(account *Account, token oauth.TokenSet) bool {
+	if account == nil {
+		return false
+	}
+	if account.Subject != "" && token.Subject != "" && account.Subject != token.Subject {
+		return true
+	}
+	return account.ChatGPTAccountID != "" && token.ChatGPTAccountID != "" && account.ChatGPTAccountID != token.ChatGPTAccountID
+}
+
 // UpsertOAuth persists a newly completed OAuth account, deduplicating by the
 // reconnect account ID, OpenAI subject, ChatGPT account ID, then email.
 func (p *Pool) UpsertOAuth(completion oauth.Completion) (string, error) {
 	if completion.Token.AccessToken == "" || completion.Token.RefreshToken == "" {
 		return "", errors.New("pool: OAuth completion is missing access or refresh token")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	var target *Account
-	if completion.AccountID != "" {
-		target = p.accounts[completion.AccountID]
-	}
-	if target == nil && completion.Token.Subject != "" {
-		for _, account := range p.accounts {
-			if account.Subject != "" && account.Subject == completion.Token.Subject {
-				target = account
-				break
+	for {
+		p.mu.RLock()
+		targetID := p.findOAuthTargetIDLocked(completion)
+		p.mu.RUnlock()
+		prospectiveID := targetID
+		if prospectiveID == "" {
+			var err error
+			prospectiveID, err = randomID("acct")
+			if err != nil {
+				return "", err
 			}
 		}
-	}
-	if target == nil && completion.Token.ChatGPTAccountID != "" {
-		for _, account := range p.accounts {
-			if account.ChatGPTAccountID != "" && account.ChatGPTAccountID == completion.Token.ChatGPTAccountID {
-				target = account
-				break
-			}
+		lock := p.refreshLockFor(prospectiveID)
+		lock.Lock()
+		p.mu.Lock()
+		currentTargetID := p.findOAuthTargetIDLocked(completion)
+		if currentTargetID != targetID {
+			p.mu.Unlock()
+			lock.Unlock()
+			continue
 		}
-	}
-	if target == nil && completion.Token.Email != "" {
-		email := strings.ToLower(completion.Token.Email)
-		for _, account := range p.accounts {
-			if account.Email != "" && strings.ToLower(account.Email) == email {
-				target = account
-				break
-			}
-		}
-	}
-	now := p.now()
-	if target == nil {
-		id, err := randomID("acct")
+		id, err := p.upsertOAuthLocked(completion, currentTargetID, prospectiveID)
+		p.mu.Unlock()
+		lock.Unlock()
 		if err != nil {
 			return "", err
 		}
-		target = &Account{ID: id, Enabled: true, CreatedAt: now}
-		p.accounts[id] = target
+		return id, nil
 	}
-	if completion.Label != "" {
-		target.Label = completion.Label
-	} else if target.Label == "" {
-		target.Label = completion.Token.Email
-		if target.Label == "" {
-			target.Label = completion.Token.Name
+}
+
+func (p *Pool) upsertOAuthLocked(completion oauth.Completion, targetID, prospectiveID string) (string, error) {
+	now := p.now()
+	var staged Account
+	isNew := targetID == ""
+	if isNew {
+		staged = Account{ID: prospectiveID, Enabled: true, CreatedAt: now}
+	} else {
+		existing := p.accounts[targetID]
+		if existing == nil {
+			return "", os.ErrNotExist
+		}
+		staged = *existing
+		staged.Quota = cloneQuota(existing.Quota)
+	}
+	conflict := !isNew && identityConflict(&staged, completion.Token)
+	if conflict && !completion.AllowIdentityReplace {
+		return "", errors.New("pool: OAuth identity does not match the existing account; pass allowIdentityReplace to replace it")
+	}
+	if conflict && completion.AllowIdentityReplace {
+		staged.WebSessionToken = ""
+		staged.WebAccountID = ""
+		staged.WebTokenVersion++
+		staged.Quota = nil
+		for key, pin := range p.sessions {
+			if pin.AccountID == staged.ID {
+				delete(p.sessions, key)
+			}
 		}
 	}
-	target.Email = completion.Token.Email
-	target.Subject = completion.Token.Subject
-	target.Name = completion.Token.Name
-	target.ChatGPTAccountID = completion.Token.ChatGPTAccountID
-	target.ClientID = completion.ClientID
-	target.AccessToken = completion.Token.AccessToken
-	target.RefreshToken = completion.Token.RefreshToken
-	target.IDToken = completion.Token.IDToken
+	if completion.Label != "" {
+		staged.Label = completion.Label
+	} else if staged.Label == "" {
+		staged.Label = completion.Token.Email
+		if staged.Label == "" {
+			staged.Label = completion.Token.Name
+		}
+	}
+	staged.Email = completion.Token.Email
+	staged.Subject = completion.Token.Subject
+	staged.Name = completion.Token.Name
+	staged.ChatGPTAccountID = completion.Token.ChatGPTAccountID
+	staged.ClientID = completion.ClientID
+	staged.AccessToken = completion.Token.AccessToken
+	staged.RefreshToken = completion.Token.RefreshToken
+	staged.IDToken = completion.Token.IDToken
 	if completion.Token.Scope != "" {
-		target.Scope = completion.Token.Scope
+		staged.Scope = completion.Token.Scope
 	}
-	target.TokenExpiresAt = completion.Token.ExpiresAt
-	target.TokenVersion++
-	if completion.Proxy != "" {
-		target.Proxy = completion.Proxy
+	staged.TokenExpiresAt = completion.Token.ExpiresAt
+	staged.CredentialGeneration = p.nextCredentialGenerationLocked()
+	if completion.Proxy != "" && !egress.IsMaskedProxy(completion.Proxy) {
+		staged.Proxy = completion.Proxy
 	}
-	target.UpdatedAt = now
-	if err := p.saveLocked(); err != nil {
+	staged.UpdatedAt = now
+	staged.pendingRotation = nil
+	syncLegacyCooldown(&staged)
+	var err error
+	if isNew {
+		err = p.saveLockedWithOverrides(nil, []*Account{&staged})
+	} else {
+		err = p.saveLockedWithOverrides(map[string]*Account{staged.ID: &staged}, nil)
+	}
+	if err != nil {
 		return "", err
 	}
-	return target.ID, nil
+	committed := staged
+	p.accounts[committed.ID] = &committed
+	return committed.ID, nil
 }
 
 // Get returns a copy of one account.
@@ -404,38 +598,67 @@ func (p *Pool) Patch(id string, patch PatchFields) error {
 	if !ok {
 		return os.ErrNotExist
 	}
+	webChanged := false
 	if patch.Label != nil {
 		account.Label = strings.TrimSpace(*patch.Label)
 	}
 	if patch.Proxy != nil {
-		account.Proxy = strings.TrimSpace(*patch.Proxy)
+		proxy := strings.TrimSpace(*patch.Proxy)
+		if !egress.IsMaskedProxy(proxy) {
+			account.Proxy = proxy
+		}
 	}
 	if patch.WebSessionToken != nil {
-		account.WebSessionToken = strings.TrimSpace(*patch.WebSessionToken)
+		value := strings.TrimSpace(*patch.WebSessionToken)
+		if account.WebSessionToken != value {
+			account.WebSessionToken = value
+			webChanged = true
+		}
 	}
 	if patch.WebAccountID != nil {
-		account.WebAccountID = strings.TrimSpace(*patch.WebAccountID)
+		value := strings.TrimSpace(*patch.WebAccountID)
+		if account.WebAccountID != value {
+			account.WebAccountID = value
+			webChanged = true
+		}
+	}
+	if webChanged {
+		account.WebTokenVersion++
 	}
 	account.UpdatedAt = p.now()
 	return p.saveLocked()
 }
 
-// Remove deletes an account. In-memory refresh locks are intentionally kept:
-// a lock object may already be held by an in-flight refresh and deleting the
-// map entry would permit a second lock for the same account ID.
+// Remove deletes an account. The per-account refresh lock is held so delete
+// cannot race with token rotation for the same account.
 func (p *Pool) Remove(id string) error {
+	lock := p.refreshLockFor(id)
+	lock.Lock()
+	defer lock.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := p.accounts[id]; !ok {
+	account, ok := p.accounts[id]
+	if !ok {
 		return os.ErrNotExist
 	}
+	backup := *account
 	delete(p.accounts, id)
+	removedPins := make(map[string]SessionPin)
 	for key, pin := range p.sessions {
 		if pin.AccountID == id {
+			removedPins[key] = pin
 			delete(p.sessions, key)
 		}
 	}
-	return p.saveLocked()
+	if err := p.saveLocked(); err != nil {
+		restored := backup
+		p.accounts[id] = &restored
+		for key, pin := range removedPins {
+			p.sessions[key] = pin
+		}
+		return err
+	}
+	return nil
 }
 
 // Summary contains readiness statistics.
@@ -445,6 +668,40 @@ type Summary struct {
 	Healthy   int `json:"healthy"`
 	Cooling   int `json:"cooling"`
 	WithQuota int `json:"withQuota"`
+}
+
+func effectiveCooldownUntil(account *Account) time.Time {
+	if account == nil {
+		return time.Time{}
+	}
+	until := account.UpstreamCooldownUntil
+	if account.QuotaCooldownUntil.After(until) {
+		until = account.QuotaCooldownUntil
+	}
+	return until
+}
+
+func syncLegacyCooldown(account *Account) {
+	if account == nil {
+		return
+	}
+	upstreamUntil := account.UpstreamCooldownUntil
+	quotaUntil := account.QuotaCooldownUntil
+	account.CooldownUntil = time.Time{}
+	account.CooldownSource = ""
+	account.CooldownReason = ""
+	if upstreamUntil.IsZero() && quotaUntil.IsZero() {
+		return
+	}
+	if upstreamUntil.After(quotaUntil) || upstreamUntil.Equal(quotaUntil) {
+		account.CooldownUntil = upstreamUntil
+		account.CooldownSource = "upstream"
+		account.CooldownReason = account.UpstreamCooldownReason
+		return
+	}
+	account.CooldownUntil = quotaUntil
+	account.CooldownSource = "quota"
+	account.CooldownReason = account.QuotaCooldownReason
 }
 
 // Summary counts accounts under a single consistent lock.
@@ -461,7 +718,7 @@ func (p *Pool) Summary() Summary {
 		if account.Quota != nil {
 			out.WithQuota++
 		}
-		cooling := account.CooldownUntil.After(now)
+		cooling := effectiveCooldownUntil(account).After(now)
 		if cooling {
 			out.Cooling++
 		}
@@ -472,8 +729,7 @@ func (p *Pool) Summary() Summary {
 	return out
 }
 
-// GlobalStats aggregates operational counters across every account. The most
-// recent non-empty error and usage timestamp are retained for operator context.
+// GlobalStats aggregates operational counters across every account.
 func (p *Pool) GlobalStats() Stats {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -503,29 +759,51 @@ func (p *Pool) GlobalStats() Stats {
 var ErrNoAvailableAccounts = errors.New("pool: no enabled healthy accounts are available")
 
 func selectable(account *Account, now time.Time) bool {
-	return account != nil && account.Enabled && !account.CooldownUntil.After(now) && account.AccessToken != ""
+	return account != nil && account.Enabled && !effectiveCooldownUntil(account).After(now) && account.AccessToken != ""
 }
 
 func quotaEmpty(account *Account) bool {
 	return account.Quota != nil && account.Quota.ComputeRemainingPercent() <= 0
 }
 
-// Acquire atomically selects an account, increments its request counter, and
-// pins the session key to it. Selection is least-recently-used with accounts
-// whose measured quota is empty deferred until all non-empty accounts are cool.
-func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := p.now()
+func (p *Pool) sweepSessionsLocked(now time.Time) {
 	for key, pin := range p.sessions {
 		if !pin.ExpiresAt.After(now) {
 			delete(p.sessions, key)
 		}
 	}
+	p.lastSweep = now
+}
+
+func (p *Pool) evictOldestSessionLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for key, pin := range p.sessions {
+		if oldestKey == "" || pin.ExpiresAt.Before(oldest) {
+			oldestKey = key
+			oldest = pin.ExpiresAt
+		}
+	}
+	if oldestKey != "" {
+		delete(p.sessions, oldestKey)
+	}
+}
+
+// Acquire atomically selects an account, increments its request counter, and
+// pins the session key to it.
+func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	if len(p.sessions) >= maxSessionPins || now.Sub(p.lastSweep) >= sessionPinSweepInterval {
+		p.sweepSessionsLocked(now)
+	}
 	var chosen *Account
 	if sessionKey != "" {
 		if pin, ok := p.sessions[sessionKey]; ok {
-			if account := p.accounts[pin.AccountID]; selectable(account, now) {
+			if !pin.ExpiresAt.After(now) {
+				delete(p.sessions, sessionKey)
+			} else if account := p.accounts[pin.AccountID]; selectable(account, now) {
 				chosen = account
 			} else {
 				delete(p.sessions, sessionKey)
@@ -565,6 +843,12 @@ func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
 	chosen.LastUsedAt = now
 	chosen.Stats.LastUsedAt = now
 	if sessionKey != "" {
+		if _, exists := p.sessions[sessionKey]; !exists && len(p.sessions) >= maxSessionPins {
+			p.sweepSessionsLocked(now)
+			if len(p.sessions) >= maxSessionPins {
+				p.evictOldestSessionLocked()
+			}
+		}
 		p.sessions[sessionKey] = SessionPin{AccountID: chosen.ID, ExpiresAt: now.Add(p.sessionTTL)}
 	}
 	return copyAccount(chosen), nil
@@ -593,16 +877,17 @@ func (p *Pool) RecordSuccess(id string, latency time.Duration) {
 	account.Stats.LastLatencyMS = latency.Milliseconds()
 }
 
+var (
+	jwtLikeSecretPattern    = regexp.MustCompile(`[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
+	bearerSecretPattern     = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]+`)
+	longOpaqueSecretPattern = regexp.MustCompile(`[A-Za-z0-9_-]{24,}`)
+)
+
 func redactAccountSecrets(account *Account, message string) string {
 	if message == "" || account == nil {
 		return message
 	}
-	secrets := []string{
-		account.AccessToken,
-		account.RefreshToken,
-		account.IDToken,
-		account.WebSessionToken,
-	}
+	secrets := []string{account.AccessToken, account.RefreshToken, account.IDToken, account.WebSessionToken}
 	if account.Proxy != "" {
 		secrets = append(secrets, account.Proxy)
 		if proxy, err := egress.Parse(account.Proxy); err == nil && proxy != nil && proxy.Pass != "" {
@@ -611,13 +896,32 @@ func redactAccountSecrets(account *Account, message string) string {
 	}
 	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
 	for _, secret := range secrets {
-		if secret != "" {
-			if secret == account.Proxy {
-				message = strings.ReplaceAll(message, secret, egress.Mask(secret))
-			} else {
-				message = strings.ReplaceAll(message, secret, "[redacted]")
-			}
+		if secret == "" {
+			continue
 		}
+		if secret == account.Proxy {
+			message = strings.ReplaceAll(message, secret, egress.Mask(secret))
+		} else {
+			message = strings.ReplaceAll(message, secret, "[redacted]")
+		}
+	}
+	message = jwtLikeSecretPattern.ReplaceAllString(message, "[redacted]")
+	message = bearerSecretPattern.ReplaceAllString(message, "Bearer [redacted]")
+	message = longOpaqueSecretPattern.ReplaceAllString(message, "[redacted]")
+	return message
+}
+
+func sanitizeAccountDiagnostic(account *Account, message string, limit int) string {
+	message = redactAccountSecrets(account, strings.TrimSpace(message))
+	var clean strings.Builder
+	for _, r := range message {
+		if r == '\n' || r == '\r' || r == '\t' || r >= 0x20 {
+			clean.WriteRune(r)
+		}
+	}
+	message = strings.TrimSpace(clean.String())
+	if limit > 0 && len(message) > limit {
+		message = message[:limit]
 	}
 	return message
 }
@@ -634,11 +938,7 @@ func (p *Pool) RecordFailure(id, category string, status int, latency time.Durat
 	account.Stats.Failures++
 	account.Stats.LastStatus = status
 	account.Stats.LastLatencyMS = latency.Milliseconds()
-	message = redactAccountSecrets(account, message)
-	if len(message) > 300 {
-		message = message[:300]
-	}
-	account.Stats.LastError = message
+	account.Stats.LastError = sanitizeAccountDiagnostic(account, message, 300)
 	switch category {
 	case "auth":
 		account.Stats.AuthFailures++
@@ -662,10 +962,9 @@ func (p *Pool) AddTokenUsage(id string, inputTokens, outputTokens int64) {
 	p.mu.Unlock()
 }
 
-// SetCooldown puts an account into cooldown until the specified instant.
-// Unlike noisy request counters, cooldowns are control-plane state and are
-// persisted immediately so a restart cannot accidentally reuse an exhausted
-// account before its server-supplied reset time.
+// SetCooldown puts an account into cooldown until the specified instant. The
+// source "quota" is reserved for web-quota inspection; upstream callers must
+// use upstream/auth sources so web quota cannot clear transport failures.
 func (p *Pool) SetCooldown(id, source string, until time.Time, reason string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -677,31 +976,26 @@ func (p *Pool) SetCooldown(id, source string, until time.Time, reason string) er
 	if !until.After(now) {
 		return nil
 	}
-	// Keep the strongest (latest) cooldown instead of letting a short generic
-	// cooldown erase a precise quota reset time.
-	if account.CooldownUntil.After(until) {
-		return nil
+	reason = sanitizeAccountDiagnostic(account, reason, 240)
+	if source == "quota" || source == "web-quota" {
+		if account.QuotaCooldownUntil.After(until) {
+			return nil
+		}
+		account.QuotaCooldownUntil = until
+		account.QuotaCooldownReason = reason
+	} else {
+		if account.UpstreamCooldownUntil.After(until) {
+			return nil
+		}
+		account.UpstreamCooldownUntil = until
+		account.UpstreamCooldownReason = reason
 	}
-	account.CooldownUntil = until
-	account.CooldownSource = source
-	if len(reason) > 240 {
-		reason = reason[:240]
-	}
-	account.CooldownReason = reason
+	syncLegacyCooldown(account)
 	account.UpdatedAt = now
 	return p.saveLocked()
 }
 
-// UpdateQuota stores a quota snapshot and applies the specified cooldown rule:
-// quota-originated cooldowns are cleared when quota is healthy, while upstream
-// cooldowns are never cleared by quota inspection.
-func (p *Pool) UpdateQuota(id string, snapshot quota.Snapshot) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	account, ok := p.accounts[id]
-	if !ok {
-		return os.ErrNotExist
-	}
+func (p *Pool) updateQuotaLocked(account *Account, snapshot quota.Snapshot) {
 	snapshot.RemainingPercent = snapshot.ComputeRemainingPercent()
 	account.Quota = cloneQuota(&snapshot)
 	now := p.now()
@@ -710,22 +1004,48 @@ func (p *Pool) UpdateQuota(id string, snapshot quota.Snapshot) error {
 		if !ok {
 			until = now.Add(10 * time.Minute)
 		}
-		if !account.CooldownUntil.After(until) {
-			account.CooldownUntil = until
-			account.CooldownSource = "quota"
-			account.CooldownReason = "ChatGPT web quota exhausted"
+		if !account.QuotaCooldownUntil.After(until) {
+			account.QuotaCooldownUntil = until
+			account.QuotaCooldownReason = "ChatGPT web quota exhausted"
 		}
-	} else if account.CooldownSource == "quota" {
-		account.CooldownUntil = time.Time{}
-		account.CooldownSource = ""
-		account.CooldownReason = ""
+	} else {
+		account.QuotaCooldownUntil = time.Time{}
+		account.QuotaCooldownReason = ""
 	}
+	syncLegacyCooldown(account)
 	account.UpdatedAt = now
+}
+
+// UpdateQuota stores a quota snapshot. Healthy quota clears only the
+// web-quota cooldown slot and never clears an upstream-originated cooldown.
+func (p *Pool) UpdateQuota(id string, snapshot quota.Snapshot) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account, ok := p.accounts[id]
+	if !ok {
+		return os.ErrNotExist
+	}
+	p.updateQuotaLocked(account, snapshot)
 	return p.saveLocked()
 }
 
-// RefreshFunc exchanges a refresh token for a new token set. It is supplied by
-// the oauth package or by tests.
+// UpdateQuotaIfVersion is UpdateQuota plus a stale-write guard for quota
+// fetches that started before the web credential was edited.
+func (p *Pool) UpdateQuotaIfVersion(id string, expectedVersion uint64, snapshot quota.Snapshot) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account, ok := p.accounts[id]
+	if !ok {
+		return os.ErrNotExist
+	}
+	if account.WebTokenVersion != expectedVersion {
+		return nil
+	}
+	p.updateQuotaLocked(account, snapshot)
+	return p.saveLocked()
+}
+
+// RefreshFunc exchanges a refresh token for a new token set.
 type RefreshFunc func(ctx context.Context, account AccountSnapshot) (oauth.TokenSet, error)
 
 func (p *Pool) refreshLockFor(id string) *sync.Mutex {
@@ -748,25 +1068,29 @@ func (p *Pool) tokenFreshLockedSnapshot(id string, margin time.Duration) (Accoun
 	return copyAccount(account), true, fresh
 }
 
-// EnsureFreshToken proactively refreshes when now >= expiresAt-margin. The
-// per-account mutex serializes refresh-token rotation across all goroutines.
+// EnsureFreshToken proactively refreshes when now >= expiresAt-margin.
 func (p *Pool) EnsureFreshToken(ctx context.Context, id string, margin time.Duration, refresh RefreshFunc) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	p.mu.RLock()
 	snapshot, exists, fresh := p.tokenFreshLockedSnapshot(id, margin)
 	p.mu.RUnlock()
 	if !exists {
 		return "", os.ErrNotExist
 	}
-	if fresh {
+	if fresh && snapshot.pendingRotation == nil {
 		return snapshot.AccessToken, nil
 	}
 	return p.refreshSerialized(ctx, snapshot, "", false, margin, refresh)
 }
 
 // ForceRefreshToken refreshes after an upstream 401, but only if no competing
-// goroutine has already rotated away from failedAccessToken. This is the key
-// protection against double-spending a rotated refresh token.
+// goroutine has already rotated away from failedAccessToken.
 func (p *Pool) ForceRefreshToken(ctx context.Context, id, failedAccessToken string, refresh RefreshFunc) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	p.mu.RLock()
 	snapshot, exists, _ := p.tokenFreshLockedSnapshot(id, 0)
 	p.mu.RUnlock()
@@ -774,6 +1098,69 @@ func (p *Pool) ForceRefreshToken(ctx context.Context, id, failedAccessToken stri
 		return "", os.ErrNotExist
 	}
 	return p.refreshSerialized(ctx, snapshot, failedAccessToken, true, 0, refresh)
+}
+
+func grantFromToken(token oauth.TokenSet, generation uint64, now time.Time) *pendingCredentialGrant {
+	expiresAt := token.ExpiresAt
+	if expiresAt.IsZero() && token.ExpiresIn > 0 {
+		expiresAt = now.Add(time.Duration(token.ExpiresIn) * time.Second)
+	}
+	return &pendingCredentialGrant{
+		AccessToken:      token.AccessToken,
+		RefreshToken:     token.RefreshToken,
+		IDToken:          token.IDToken,
+		Scope:            token.Scope,
+		ExpiresAt:        expiresAt,
+		Email:            token.Email,
+		Subject:          token.Subject,
+		Name:             token.Name,
+		ChatGPTAccountID: token.ChatGPTAccountID,
+		Generation:       generation,
+	}
+}
+
+func (p *Pool) exposeRotation(id string, grant *pendingCredentialGrant) (string, error) {
+	p.mu.Lock()
+	account, ok := p.accounts[id]
+	if !ok {
+		p.mu.Unlock()
+		return "", os.ErrNotExist
+	}
+	staged := *account
+	staged.Quota = cloneQuota(account.Quota)
+	staged.AccessToken = grant.AccessToken
+	staged.RefreshToken = grant.RefreshToken
+	if grant.IDToken != "" {
+		staged.IDToken = grant.IDToken
+	}
+	if grant.Scope != "" {
+		staged.Scope = grant.Scope
+	}
+	staged.TokenExpiresAt = grant.ExpiresAt
+	if grant.Email != "" {
+		staged.Email = grant.Email
+	}
+	if grant.Subject != "" {
+		staged.Subject = grant.Subject
+	}
+	if grant.Name != "" {
+		staged.Name = grant.Name
+	}
+	if grant.ChatGPTAccountID != "" {
+		staged.ChatGPTAccountID = grant.ChatGPTAccountID
+	}
+	staged.CredentialGeneration = grant.Generation
+	staged.UpdatedAt = p.now()
+	staged.pendingRotation = nil
+	if err := p.saveLockedWithOverrides(map[string]*Account{id: &staged}, nil); err != nil {
+		account.pendingRotation = grant
+		p.mu.Unlock()
+		return "", fmt.Errorf("pool: persist rotated credentials: %w", err)
+	}
+	committed := staged
+	p.accounts[id] = &committed
+	p.mu.Unlock()
+	return grant.AccessToken, nil
 }
 
 func (p *Pool) refreshSerialized(ctx context.Context, first AccountSnapshot, failedAccessToken string, force bool, margin time.Duration, refresh RefreshFunc) (string, error) {
@@ -790,18 +1177,25 @@ func (p *Pool) refreshSerialized(ctx context.Context, first AccountSnapshot, fai
 	if !exists {
 		return "", os.ErrNotExist
 	}
+	if snapshot.pendingRotation != nil {
+		return p.exposeRotation(first.ID, snapshot.pendingRotation)
+	}
 	if !force && fresh {
 		return snapshot.AccessToken, nil
 	}
 	if force && failedAccessToken != "" && snapshot.AccessToken != "" && snapshot.AccessToken != failedAccessToken {
-		// Another goroutine already performed the forced rotation while we were
-		// waiting for this account's refresh mutex.
 		return snapshot.AccessToken, nil
 	}
 	if snapshot.RefreshToken == "" || snapshot.ClientID == "" {
 		return "", errors.New("pool: account has no refresh token or issued OAuth client ID")
 	}
-	token, err := refresh(ctx, snapshot)
+
+	// OpenAI may rotate the refresh token exactly once. After the exchange has
+	// started, downstream cancellation must not orphan that rotated grant, so
+	// the network exchange runs under a bounded service-owned context.
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshServiceTimeout)
+	token, err := refresh(refreshCtx, snapshot)
+	cancel()
 	if err != nil {
 		return "", err
 	}
@@ -815,9 +1209,7 @@ func (p *Pool) refreshSerialized(ctx context.Context, first AccountSnapshot, fai
 		p.mu.Unlock()
 		return "", os.ErrNotExist
 	}
-	if account.TokenVersion != snapshot.TokenVersion {
-		// A reconnect/import updated credentials while the network refresh was
-		// in flight. Never overwrite those newer credentials with a stale grant.
+	if account.CredentialGeneration != snapshot.CredentialGeneration {
 		current := account.AccessToken
 		p.mu.Unlock()
 		if current == "" {
@@ -825,72 +1217,46 @@ func (p *Pool) refreshSerialized(ctx context.Context, first AccountSnapshot, fai
 		}
 		return current, nil
 	}
-	account.AccessToken = token.AccessToken
-	account.RefreshToken = token.RefreshToken
-	if token.IDToken != "" {
-		account.IDToken = token.IDToken
-	}
-	if token.Scope != "" {
-		account.Scope = token.Scope
-	}
-	if token.ExpiresAt.IsZero() && token.ExpiresIn > 0 {
-		token.ExpiresAt = p.now().Add(time.Duration(token.ExpiresIn) * time.Second)
-	}
-	account.TokenExpiresAt = token.ExpiresAt
-	if token.Email != "" {
-		account.Email = token.Email
-	}
-	if token.Subject != "" {
-		account.Subject = token.Subject
-	}
-	if token.Name != "" {
-		account.Name = token.Name
-	}
-	if token.ChatGPTAccountID != "" {
-		account.ChatGPTAccountID = token.ChatGPTAccountID
-	}
-	account.TokenVersion++
-	account.UpdatedAt = p.now()
-	// This save is intentionally synchronous. A rotated refresh token must be
-	// durable before any goroutine can use the new access token.
-	err = p.saveLocked()
-	newAccess := account.AccessToken
+	generation := p.nextCredentialGenerationLocked()
 	p.mu.Unlock()
-	if err != nil {
-		return "", fmt.Errorf("pool: persist rotated credentials: %w", err)
-	}
-	return newAccess, nil
+	grant := grantFromToken(token, generation, p.now())
+	return p.exposeRotation(first.ID, grant)
 }
 
-// PublicAccount is the admin-safe account representation. It contains only
-// booleans and short suffix hints for credential material.
+// PublicAccount is the admin-safe account representation.
 type PublicAccount struct {
-	ID                 string          `json:"id"`
-	Label              string          `json:"label"`
-	Email              string          `json:"email,omitempty"`
-	Subject            string          `json:"sub,omitempty"`
-	Name               string          `json:"name,omitempty"`
-	ChatGPTAccountID   string          `json:"chatgptAccountId,omitempty"`
-	ClientID           string          `json:"clientId,omitempty"`
-	HasAccessToken     bool            `json:"hasAccessToken"`
-	AccessTokenHint    string          `json:"accessTokenHint,omitempty"`
-	HasRefreshToken    bool            `json:"hasRefreshToken"`
-	RefreshTokenHint   string          `json:"refreshTokenHint,omitempty"`
-	Scope              string          `json:"scope,omitempty"`
-	TokenExpiresAt     time.Time       `json:"tokenExpiresAt,omitempty"`
-	Proxy              string          `json:"proxy,omitempty"`
-	HasWebSessionToken bool            `json:"hasWebSessionToken"`
-	WebTokenHint       string          `json:"webTokenHint,omitempty"`
-	WebAccountID       string          `json:"webAccountId,omitempty"`
-	Enabled            bool            `json:"enabled"`
-	CreatedAt          time.Time       `json:"createdAt"`
-	UpdatedAt          time.Time       `json:"updatedAt"`
-	LastUsedAt         time.Time       `json:"lastUsedAt,omitempty"`
-	CooldownUntil      time.Time       `json:"cooldownUntil,omitempty"`
-	CooldownSource     string          `json:"cooldownSource,omitempty"`
-	CooldownReason     string          `json:"cooldownReason,omitempty"`
-	Quota              *quota.Snapshot `json:"quota,omitempty"`
-	Stats              Stats           `json:"stats"`
+	ID                     string          `json:"id"`
+	Label                  string          `json:"label"`
+	Email                  string          `json:"email,omitempty"`
+	Subject                string          `json:"sub,omitempty"`
+	Name                   string          `json:"name,omitempty"`
+	ChatGPTAccountID       string          `json:"chatgptAccountId,omitempty"`
+	ClientID               string          `json:"clientId,omitempty"`
+	HasAccessToken         bool            `json:"hasAccessToken"`
+	AccessTokenHint        string          `json:"accessTokenHint,omitempty"`
+	HasRefreshToken        bool            `json:"hasRefreshToken"`
+	RefreshTokenHint       string          `json:"refreshTokenHint,omitempty"`
+	Scope                  string          `json:"scope,omitempty"`
+	TokenExpiresAt         time.Time       `json:"tokenExpiresAt,omitempty"`
+	CredentialGeneration   uint64          `json:"credentialGeneration,omitempty"`
+	Proxy                  string          `json:"proxy,omitempty"`
+	HasWebSessionToken     bool            `json:"hasWebSessionToken"`
+	WebTokenHint           string          `json:"webTokenHint,omitempty"`
+	WebAccountID           string          `json:"webAccountId,omitempty"`
+	WebTokenVersion        uint64          `json:"webTokenVersion,omitempty"`
+	Enabled                bool            `json:"enabled"`
+	CreatedAt              time.Time       `json:"createdAt"`
+	UpdatedAt              time.Time       `json:"updatedAt"`
+	LastUsedAt             time.Time       `json:"lastUsedAt,omitempty"`
+	UpstreamCooldownUntil  time.Time       `json:"upstreamCooldownUntil,omitempty"`
+	UpstreamCooldownReason string          `json:"upstreamCooldownReason,omitempty"`
+	QuotaCooldownUntil     time.Time       `json:"quotaCooldownUntil,omitempty"`
+	QuotaCooldownReason    string          `json:"quotaCooldownReason,omitempty"`
+	CooldownUntil          time.Time       `json:"cooldownUntil,omitempty"`
+	CooldownSource         string          `json:"cooldownSource,omitempty"`
+	CooldownReason         string          `json:"cooldownReason,omitempty"`
+	Quota                  *quota.Snapshot `json:"quota,omitempty"`
+	Stats                  Stats           `json:"stats"`
 }
 
 func secretHint(secret string) string {
@@ -906,38 +1272,43 @@ func secretHint(secret string) string {
 // Public converts an account snapshot into a secret-free admin view.
 func Public(account AccountSnapshot, maskedProxy string) PublicAccount {
 	return PublicAccount{
-		ID:                 account.ID,
-		Label:              account.Label,
-		Email:              account.Email,
-		Subject:            account.Subject,
-		Name:               account.Name,
-		ChatGPTAccountID:   account.ChatGPTAccountID,
-		ClientID:           account.ClientID,
-		HasAccessToken:     account.AccessToken != "",
-		AccessTokenHint:    secretHint(account.AccessToken),
-		HasRefreshToken:    account.RefreshToken != "",
-		RefreshTokenHint:   secretHint(account.RefreshToken),
-		Scope:              account.Scope,
-		TokenExpiresAt:     account.TokenExpiresAt,
-		Proxy:              maskedProxy,
-		HasWebSessionToken: account.WebSessionToken != "",
-		WebTokenHint:       secretHint(account.WebSessionToken),
-		WebAccountID:       account.WebAccountID,
-		Enabled:            account.Enabled,
-		CreatedAt:          account.CreatedAt,
-		UpdatedAt:          account.UpdatedAt,
-		LastUsedAt:         account.LastUsedAt,
-		CooldownUntil:      account.CooldownUntil,
-		CooldownSource:     account.CooldownSource,
-		CooldownReason:     account.CooldownReason,
-		Quota:              cloneQuota(account.Quota),
-		Stats:              account.Stats,
+		ID:                     account.ID,
+		Label:                  account.Label,
+		Email:                  account.Email,
+		Subject:                account.Subject,
+		Name:                   account.Name,
+		ChatGPTAccountID:       account.ChatGPTAccountID,
+		ClientID:               account.ClientID,
+		HasAccessToken:         account.AccessToken != "",
+		AccessTokenHint:        secretHint(account.AccessToken),
+		HasRefreshToken:        account.RefreshToken != "",
+		RefreshTokenHint:       secretHint(account.RefreshToken),
+		Scope:                  account.Scope,
+		TokenExpiresAt:         account.TokenExpiresAt,
+		CredentialGeneration:   account.CredentialGeneration,
+		Proxy:                  maskedProxy,
+		HasWebSessionToken:     account.WebSessionToken != "",
+		WebTokenHint:           secretHint(account.WebSessionToken),
+		WebAccountID:           account.WebAccountID,
+		WebTokenVersion:        account.WebTokenVersion,
+		Enabled:                account.Enabled,
+		CreatedAt:              account.CreatedAt,
+		UpdatedAt:              account.UpdatedAt,
+		LastUsedAt:             account.LastUsedAt,
+		UpstreamCooldownUntil:  account.UpstreamCooldownUntil,
+		UpstreamCooldownReason: account.UpstreamCooldownReason,
+		QuotaCooldownUntil:     account.QuotaCooldownUntil,
+		QuotaCooldownReason:    account.QuotaCooldownReason,
+		CooldownUntil:          account.CooldownUntil,
+		CooldownSource:         account.CooldownSource,
+		CooldownReason:         account.CooldownReason,
+		Quota:                  cloneQuota(account.Quota),
+		Stats:                  account.Stats,
 	}
 }
 
 // Export serializes accounts. full=true is a backup containing credential
-// material and must only be exposed behind admin authentication; full=false is
-// the sanitized representation.
+// material and must only be exposed behind verified admin authentication.
 func (p *Pool) Export(full bool) ([]byte, error) {
 	accounts := p.List()
 	if full {
@@ -973,9 +1344,7 @@ type ImportResult struct {
 	Skipped int `json:"skipped"`
 }
 
-// ImportAccounts imports either an array or an object containing an accounts
-// array. Full backups round-trip; partial account objects are accepted when
-// they carry enough identity or credential material to be useful.
+// ImportAccounts imports either an array or an object containing an accounts array.
 func (p *Pool) ImportAccounts(raw []byte) (ImportResult, error) {
 	var items []json.RawMessage
 	trimmed := strings.TrimSpace(string(raw))
@@ -1021,108 +1390,159 @@ func (p *Pool) ImportAccounts(raw []byte) (ImportResult, error) {
 	return result, nil
 }
 
-func (p *Pool) mergeImported(imported Account, presence map[string]any) (bool, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	var target *Account
+func importedMatchesAccount(account, imported *Account) bool {
+	if account == nil || imported == nil {
+		return false
+	}
+	if imported.ID != "" && account.ID == imported.ID {
+		return true
+	}
+	if imported.Subject != "" && account.Subject != "" && account.Subject == imported.Subject {
+		return true
+	}
+	if imported.ChatGPTAccountID != "" && account.ChatGPTAccountID != "" && account.ChatGPTAccountID == imported.ChatGPTAccountID {
+		return true
+	}
+	return imported.Email != "" && account.Email != "" && strings.EqualFold(account.Email, imported.Email)
+}
+
+func (p *Pool) findImportTargetIDLocked(imported Account) string {
 	if imported.ID != "" {
-		target = p.accounts[imported.ID]
-	}
-	if target == nil && imported.Subject != "" {
-		for _, candidate := range p.accounts {
-			if candidate.Subject != "" && candidate.Subject == imported.Subject {
-				target = candidate
-				break
-			}
+		if _, ok := p.accounts[imported.ID]; ok {
+			return imported.ID
 		}
 	}
-	if target == nil && imported.ChatGPTAccountID != "" {
-		for _, candidate := range p.accounts {
-			if candidate.ChatGPTAccountID != "" && candidate.ChatGPTAccountID == imported.ChatGPTAccountID {
-				target = candidate
-				break
-			}
+	for _, id := range sortedAccountIDs(p.accounts) {
+		if importedMatchesAccount(p.accounts[id], &imported) {
+			return id
 		}
 	}
-	if target == nil && imported.Email != "" {
-		for _, candidate := range p.accounts {
-			if candidate.Email != "" && strings.EqualFold(candidate.Email, imported.Email) {
-				target = candidate
-				break
-			}
+	return ""
+}
+
+func (p *Pool) mergeImported(imported Account, presence map[string]any) (bool, error) {
+	for {
+		p.mu.RLock()
+		targetID := p.findImportTargetIDLocked(imported)
+		p.mu.RUnlock()
+		prospectiveID := targetID
+		if prospectiveID == "" {
+			prospectiveID = imported.ID
 		}
-	}
-	now := p.now()
-	updated := target != nil
-	if target == nil {
-		id := imported.ID
-		if id == "" {
+		if prospectiveID == "" {
 			var err error
-			id, err = randomID("acct")
+			prospectiveID, err = randomID("acct")
 			if err != nil {
 				return false, err
 			}
 		}
-		target = &Account{ID: id, CreatedAt: now, Enabled: true}
-		if imported.CreatedAt.IsZero() {
-			imported.CreatedAt = now
+		lock := p.refreshLockFor(prospectiveID)
+		lock.Lock()
+		p.mu.Lock()
+		currentTargetID := p.findImportTargetIDLocked(imported)
+		if currentTargetID != targetID {
+			p.mu.Unlock()
+			lock.Unlock()
+			continue
 		}
-		p.accounts[id] = target
+		updated, err := p.mergeImportedLocked(imported, presence, currentTargetID, prospectiveID)
+		p.mu.Unlock()
+		lock.Unlock()
+		return updated, err
 	}
-	// Metadata and credentials are merged field-by-field so a sanitized import
-	// cannot erase existing secrets with empty values.
+}
+
+func (p *Pool) mergeImportedLocked(imported Account, presence map[string]any, targetID, prospectiveID string) (bool, error) {
+	now := p.now()
+	updated := targetID != ""
+	var staged Account
+	if updated {
+		existing := p.accounts[targetID]
+		if existing == nil {
+			return false, os.ErrNotExist
+		}
+		staged = *existing
+		staged.Quota = cloneQuota(existing.Quota)
+	} else {
+		staged = Account{ID: prospectiveID, CreatedAt: now, Enabled: true}
+		if !imported.CreatedAt.IsZero() {
+			staged.CreatedAt = imported.CreatedAt
+		}
+	}
 	if imported.Label != "" {
-		target.Label = imported.Label
+		staged.Label = imported.Label
 	}
 	if imported.Email != "" {
-		target.Email = imported.Email
+		staged.Email = imported.Email
 	}
 	if imported.Subject != "" {
-		target.Subject = imported.Subject
+		staged.Subject = imported.Subject
 	}
 	if imported.Name != "" {
-		target.Name = imported.Name
+		staged.Name = imported.Name
 	}
 	if imported.ChatGPTAccountID != "" {
-		target.ChatGPTAccountID = imported.ChatGPTAccountID
+		staged.ChatGPTAccountID = imported.ChatGPTAccountID
 	}
-	if imported.ClientID != "" {
-		target.ClientID = imported.ClientID
+	credentialMutated := false
+	if imported.ClientID != "" && staged.ClientID != imported.ClientID {
+		staged.ClientID = imported.ClientID
+		credentialMutated = true
 	}
-	if imported.AccessToken != "" {
-		target.AccessToken = imported.AccessToken
+	if imported.AccessToken != "" && staged.AccessToken != imported.AccessToken {
+		staged.AccessToken = imported.AccessToken
+		credentialMutated = true
 	}
-	if imported.RefreshToken != "" {
-		target.RefreshToken = imported.RefreshToken
+	if imported.RefreshToken != "" && staged.RefreshToken != imported.RefreshToken {
+		staged.RefreshToken = imported.RefreshToken
+		credentialMutated = true
 	}
-	if imported.IDToken != "" {
-		target.IDToken = imported.IDToken
+	if imported.IDToken != "" && staged.IDToken != imported.IDToken {
+		staged.IDToken = imported.IDToken
+		credentialMutated = true
 	}
-	if imported.Scope != "" {
-		target.Scope = imported.Scope
+	if imported.Scope != "" && staged.Scope != imported.Scope {
+		staged.Scope = imported.Scope
+		credentialMutated = true
 	}
-	if !imported.TokenExpiresAt.IsZero() {
-		target.TokenExpiresAt = imported.TokenExpiresAt
+	if !imported.TokenExpiresAt.IsZero() && !staged.TokenExpiresAt.Equal(imported.TokenExpiresAt) {
+		staged.TokenExpiresAt = imported.TokenExpiresAt
+		credentialMutated = true
 	}
-	if _, present := presence["proxy"]; present {
-		target.Proxy = imported.Proxy
+	if _, present := presence["proxy"]; present && !egress.IsMaskedProxy(imported.Proxy) {
+		staged.Proxy = imported.Proxy
 	}
-	if imported.WebSessionToken != "" {
-		target.WebSessionToken = imported.WebSessionToken
+	webChanged := false
+	if imported.WebSessionToken != "" && staged.WebSessionToken != imported.WebSessionToken {
+		staged.WebSessionToken = imported.WebSessionToken
+		webChanged = true
 	}
-	if imported.WebAccountID != "" {
-		target.WebAccountID = imported.WebAccountID
+	if imported.WebAccountID != "" && staged.WebAccountID != imported.WebAccountID {
+		staged.WebAccountID = imported.WebAccountID
+		webChanged = true
+	}
+	if webChanged {
+		staged.WebTokenVersion++
 	}
 	if _, present := presence["enabled"]; present {
-		target.Enabled = imported.Enabled
+		staged.Enabled = imported.Enabled
 	}
-	if !imported.CreatedAt.IsZero() {
-		target.CreatedAt = imported.CreatedAt
+	if credentialMutated {
+		staged.CredentialGeneration = p.nextCredentialGenerationLocked()
+		staged.pendingRotation = nil
 	}
-	target.TokenVersion++
-	target.UpdatedAt = now
-	if err := p.saveLocked(); err != nil {
+	staged.UpdatedAt = now
+	syncLegacyCooldown(&staged)
+	var err error
+	if updated {
+		err = p.saveLockedWithOverrides(map[string]*Account{staged.ID: &staged}, nil)
+	} else {
+		err = p.saveLockedWithOverrides(nil, []*Account{&staged})
+	}
+	if err != nil {
 		return false, err
 	}
+	committed := staged
+	p.accounts[committed.ID] = &committed
 	return updated, nil
 }

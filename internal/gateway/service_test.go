@@ -31,6 +31,7 @@ func addGatewayAccount(t *testing.T, accountPool *pool.Pool, email, access strin
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = accountPool.Close() })
 	return id
 }
 
@@ -95,7 +96,7 @@ func TestProxyResponsesFailsOverQuotaBeforeCommit(t *testing.T) {
 	}
 	cooling := 0
 	for _, account := range accountPool.List() {
-		if account.CooldownSource == "quota" {
+		if account.UpstreamCooldownReason != "" {
 			cooling++
 		}
 		if account.ID == firstID && account.Stats.Requests == 0 {
@@ -103,7 +104,7 @@ func TestProxyResponsesFailsOverQuotaBeforeCommit(t *testing.T) {
 		}
 	}
 	if cooling != 1 {
-		t.Fatalf("quota-cooled accounts = %d, want 1", cooling)
+		t.Fatalf("upstream-cooled accounts = %d, want 1", cooling)
 	}
 }
 

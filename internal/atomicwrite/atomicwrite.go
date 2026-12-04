@@ -1,56 +1,62 @@
-// Package atomicwrite writes files atomically and durably using a temporary
-// sibling file, fsync, and rename.
+// Package atomicwrite writes files atomically and durably using an exclusive
+// temporary sibling file, fsync, and a durable replacement operation.
 package atomicwrite
 
 import (
 	"os"
+	"path/filepath"
 	"sync"
 )
 
-// syncFile is indirected so tests can prove that data is durable before rename.
+// syncFile is indirected so tests can prove that data is durable before replacement.
 var syncFile = func(f *os.File) error { return f.Sync() }
 
-// writeMu serializes same-process writes because every target uses one fixed
-// sibling temporary name. Pool state writes are rare and correctness matters
-// more than parallel throughput.
+// writeMu serializes same-process replacement of the same target. Temporary
+// names are still unique, but Windows can transiently reject simultaneous
+// MoveFileExW replacements over one existing target.
 var writeMu sync.Mutex
 
 // Write writes data to path atomically. The temporary file is fsynced before
-// it is renamed over path, so a crash leaves either the old complete file or
-// the new complete file. The target directory must already exist.
+// it replaces path, so a crash leaves either the old complete file or the new
+// complete file. The target directory must already exist.
 func Write(path string, data []byte, perm os.FileMode) error {
 	writeMu.Lock()
 	defer writeMu.Unlock()
 	if path == "" {
 		return os.ErrInvalid
 	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	cleanup := func() { _ = os.Remove(tmp) }
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
 
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
+	for len(data) > 0 {
+		n, err := tmp.Write(data)
+		if err != nil {
+			_ = tmp.Close()
+			cleanup()
+			return err
+		}
+		data = data[n:]
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
 		cleanup()
 		return err
 	}
-	if err := f.Chmod(perm); err != nil {
-		_ = f.Close()
+	if err := syncFile(tmp); err != nil {
+		_ = tmp.Close()
 		cleanup()
 		return err
 	}
-	if err := syncFile(f); err != nil {
-		_ = f.Close()
+	if err := tmp.Close(); err != nil {
 		cleanup()
 		return err
 	}
-	if err := f.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := replaceFile(tmpPath, path); err != nil {
 		cleanup()
 		return err
 	}

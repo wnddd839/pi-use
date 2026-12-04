@@ -308,6 +308,7 @@ function openEdit(id){
   $('clearProxy').checked=false;
   $('editWebToken').value='';$('editWebToken').placeholder=account.hasWebSessionToken?('Existing token '+ (account.webTokenHint||'***')+' — paste to replace'):'Paste raw accessToken JWT or full session JSON';
   $('editWebAccountId').value=account.webAccountId||'';
+  state.editOriginalWebAccountId=account.webAccountId||'';
   $('drawer').classList.add('open');
 }
 function closeDrawer(){$('drawer').classList.remove('open')}
@@ -315,8 +316,12 @@ async function saveAccountPatch(){
   const patch={label:$('editLabel').value};
   if($('clearProxy').checked)patch.proxy='';
   else if($('editProxy').value.trim())patch.proxy=$('editProxy').value.trim();
-  if($('editWebToken').value.trim())patch.webSessionToken=$('editWebToken').value.trim();
-  if($('editWebAccountId').value.trim())patch.webAccountId=$('editWebAccountId').value.trim();
+  const newToken=$('editWebToken').value.trim();
+  const accountId=$('editWebAccountId').value.trim();
+  if(newToken){
+    patch.webSessionToken=newToken;
+    if(accountId&&accountId!==state.editOriginalWebAccountId)patch.webAccountId=accountId;
+  }else if(accountId)patch.webAccountId=accountId;
   try{await api('/admin/api/accounts/'+encodeURIComponent($('editId').value),{method:'PATCH',body:JSON.stringify(patch)});closeDrawer();toast('Account saved');await refreshAll()}catch(err){showError(err)}
 }
 async function refreshQuotaOne(){

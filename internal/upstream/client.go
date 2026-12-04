@@ -10,11 +10,29 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"pi-codex/internal/egress"
 )
 
 const UserAgent = "pi-codex/0.1.0"
+
+const modelsRequestTimeout = 15 * time.Second
+
+// ValidateAffinityID bounds session affinity identifiers before they are used
+// in map keys or outbound HTTP headers. Printable ASCII keeps CR/LF/header
+// injection and control characters out while remaining compatible with UUIDs.
+func ValidateAffinityID(value string) bool {
+	if len(value) > 128 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x20 || value[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
 
 // Client is safe for concurrent use. Transports are cached per exact proxy URL
 // so pooling works without ever leaking one account's egress into another.
@@ -74,6 +92,9 @@ func (c *Client) CloseIdleConnections() {
 // the body is consumed, truncated by the caller's read limit, closed, and
 // classified before this function returns.
 func (c *Client) Responses(ctx context.Context, input Request) (*http.Response, error) {
+	if err := egress.ValidateEndpointURL(c.BaseURL, "upstream base"); err != nil {
+		return nil, err
+	}
 	if input.AccessToken == "" {
 		return nil, fmt.Errorf("upstream: access token is empty")
 	}
@@ -94,14 +115,20 @@ func (c *Client) Responses(ctx context.Context, input Request) (*http.Response, 
 	request.Header.Set("Accept", "text/event-stream")
 	request.Header.Set("User-Agent", UserAgent)
 	if input.SessionID != "" {
+		if !ValidateAffinityID(input.SessionID) {
+			return nil, fmt.Errorf("upstream: session id is invalid")
+		}
 		request.Header.Set("session-id", input.SessionID)
 	}
 	if input.ClientRequestID != "" {
+		if !ValidateAffinityID(input.ClientRequestID) {
+			return nil, fmt.Errorf("upstream: client request id is invalid")
+		}
 		request.Header.Set("x-client-request-id", input.ClientRequestID)
 	} else if input.SessionID != "" {
 		request.Header.Set("x-client-request-id", input.SessionID)
 	}
-	response, err := (&http.Client{Transport: transport}).Do(request)
+	response, err := (&http.Client{Transport: transport, CheckRedirect: egress.RejectRedirect}).Do(request)
 	if err != nil {
 		return nil, TransportError(err)
 	}
@@ -118,6 +145,9 @@ func (c *Client) Responses(ctx context.Context, input Request) (*http.Response, 
 
 // Models performs GET /models and returns the verbatim response body.
 func (c *Client) Models(ctx context.Context, input Request) ([]byte, error) {
+	if err := egress.ValidateEndpointURL(c.BaseURL, "upstream base"); err != nil {
+		return nil, err
+	}
 	if input.AccessToken == "" {
 		return nil, fmt.Errorf("upstream: access token is empty")
 	}
@@ -132,7 +162,10 @@ func (c *Client) Models(ctx context.Context, input Request) ([]byte, error) {
 	request.Header.Set("Authorization", "Bearer "+input.AccessToken)
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", UserAgent)
-	response, err := (&http.Client{Transport: transport}).Do(request)
+	modelCtx, cancel := context.WithTimeout(ctx, modelsRequestTimeout)
+	defer cancel()
+	request = request.WithContext(modelCtx)
+	response, err := (&http.Client{Transport: transport, CheckRedirect: egress.RejectRedirect}).Do(request)
 	if err != nil {
 		return nil, TransportError(err)
 	}

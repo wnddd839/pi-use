@@ -15,41 +15,55 @@ var unsupportedSIWCFields = []string{
 // SanitizeResponsesPayload applies the mandatory Sign-in-with-ChatGPT payload
 // rules: streaming is always enabled, persistence is disabled, unsupported
 // fields are removed, and configuration_update input items are stripped.
+//
+// Values that are not touched are kept as json.RawMessage. This is deliberate:
+// decoding an entire payload into map[string]any round-trips every number
+// through float64 and corrupts large 64-bit integer literals.
 func SanitizeResponsesPayload(body []byte) ([]byte, error) {
-	var payload map[string]any
+	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, err
 	}
 	if payload == nil {
 		return nil, errors.New("upstream: Responses payload must be a JSON object")
 	}
-	SanitizeResponsesMap(payload)
-	return json.Marshal(payload)
-}
-
-// SanitizeResponsesMap mutates payload with the same rules as
-// SanitizeResponsesPayload. It preserves every field not explicitly forbidden.
-func SanitizeResponsesMap(payload map[string]any) {
-	payload["stream"] = true
-	payload["store"] = false
 	for _, field := range unsupportedSIWCFields {
 		delete(payload, field)
 	}
-	input, ok := payload["input"].([]any)
-	if !ok {
-		return
+	payload["stream"] = json.RawMessage("true")
+	payload["store"] = json.RawMessage("false")
+	if rawInput, present := payload["input"]; present {
+		filtered, ok, err := sanitizeInputItems(rawInput)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			payload["input"] = filtered
+		}
 	}
-	filtered := input[:0]
-	for _, item := range input {
-		if object, ok := item.(map[string]any); ok {
-			if itemType, _ := object["type"].(string); itemType == "configuration_update" {
-				continue
-			}
+	return json.Marshal(payload)
+}
+
+func sanitizeInputItems(raw json.RawMessage) (json.RawMessage, bool, error) {
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		// The Responses API permits string input. Non-array input is not an
+		// item list and therefore has nothing to filter.
+		return nil, false, nil
+	}
+	filtered := make([]json.RawMessage, 0, len(items))
+	for _, item := range items {
+		var typeProbe struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(item, &typeProbe); err == nil && typeProbe.Type == "configuration_update" {
+			continue
 		}
 		filtered = append(filtered, item)
 	}
-	for i := len(filtered); i < len(input); i++ {
-		input[i] = nil
+	out, err := json.Marshal(filtered)
+	if err != nil {
+		return nil, false, err
 	}
-	payload["input"] = filtered
+	return json.RawMessage(out), true, nil
 }

@@ -16,12 +16,13 @@ import (
 // Service coordinates pool selection, refresh serialization, failover, model
 // caching, streaming, and downstream response conversion.
 type Service struct {
-	Pool              *pool.Pool
-	Upstream          *upstream.Client
-	Refresh           pool.RefreshFunc
-	RetryBudget       int
-	KeepAliveInterval time.Duration
-	ModelsCacheTTL    time.Duration
+	Pool                *pool.Pool
+	Upstream            *upstream.Client
+	Refresh             pool.RefreshFunc
+	RetryBudget         int
+	KeepAliveInterval   time.Duration
+	ModelsCacheTTL      time.Duration
+	UpstreamIdleTimeout time.Duration
 
 	modelsMu       sync.Mutex
 	modelsCachedAt time.Time
@@ -45,13 +46,14 @@ func NewService(accountPool *pool.Pool, upstreamClient *upstream.Client, refresh
 		modelsTTL = time.Minute
 	}
 	return &Service{
-		Pool:              accountPool,
-		Upstream:          upstreamClient,
-		Refresh:           refresh,
-		RetryBudget:       retryBudget,
-		KeepAliveInterval: 15 * time.Second,
-		ModelsCacheTTL:    modelsTTL,
-		now:               time.Now,
+		Pool:                accountPool,
+		Upstream:            upstreamClient,
+		Refresh:             refresh,
+		RetryBudget:         retryBudget,
+		KeepAliveInterval:   15 * time.Second,
+		ModelsCacheTTL:      modelsTTL,
+		UpstreamIdleTimeout: 5 * time.Minute,
+		now:                 time.Now,
 	}
 }
 
@@ -72,14 +74,17 @@ func classifyUnexpected(err error) *upstream.Error {
 
 func (s *Service) cooldownAndRecord(accountID string, upstreamErr *upstream.Error, latency time.Duration) {
 	category := string(upstreamErr.Kind)
-	s.Pool.RecordFailure(accountID, category, upstreamErr.StatusCode, latency, upstreamErr.Error())
-	source := "upstream"
-	if upstreamErr.Kind == upstream.KindQuota {
-		source = "quota"
-	} else if upstreamErr.Kind == upstream.KindAuth {
-		source = "auth"
-	}
-	s.Pool.SetCooldown(accountID, source, upstreamErr.CooldownUntil(s.now()), upstreamErr.Error())
+	diagnostic := upstreamErr.Diagnostic()
+	s.Pool.RecordFailure(accountID, category, upstreamErr.StatusCode, latency, diagnostic)
+	_ = s.Pool.SetCooldown(accountID, "upstream", upstreamErr.CooldownUntil(s.now()), diagnostic)
+}
+
+func validAffinityIDs(sessionID, clientRequestID string) bool {
+	return upstream.ValidateAffinityID(sessionID) && upstream.ValidateAffinityID(clientRequestID)
+}
+
+func callerCancellation(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled)
 }
 
 // openResponsesStream selects accounts and retries only while absolutely no
@@ -95,6 +100,9 @@ func (s *Service) openResponsesStream(ctx context.Context, payload []byte, sessi
 // upstream stream against the same transport retry budget instead of restarting
 // the budget for every failover stage.
 func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []byte, sessionID, clientRequestID string, budget *int) openResult {
+	if !validAffinityIDs(sessionID, clientRequestID) {
+		return openResult{err: errors.New("gateway: invalid session or client request id")}
+	}
 	var lastErr error
 	for *budget > 0 {
 		*budget = *budget - 1
@@ -105,6 +113,9 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 		started := s.now()
 		accessToken, err := s.Pool.EnsureFreshToken(ctx, account.ID, 3*time.Minute, s.Refresh)
 		if err != nil {
+			if callerCancellation(ctx, err) {
+				return openResult{err: err}
+			}
 			latency := time.Since(started)
 			authErr := &upstream.Error{Kind: upstream.KindAuth, StatusCode: 401, Transport: err, Header: make(http.Header)}
 			s.cooldownAndRecord(account.ID, authErr, latency)
@@ -127,6 +138,9 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 		if err == nil {
 			return openResult{response: response, account: account}
 		}
+		if callerCancellation(ctx, err) {
+			return openResult{err: err}
+		}
 		upstreamErr := classifyUnexpected(err)
 		if upstreamErr.Kind == upstream.KindAuth {
 			// A proactive token can still be revoked. Force exactly one refresh
@@ -142,9 +156,12 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 				upstreamErr = &upstream.Error{Kind: upstream.KindAuth, StatusCode: 401, Transport: refreshErr, Header: make(http.Header)}
 			}
 		}
+		if callerCancellation(ctx, err) {
+			return openResult{err: err}
+		}
 		latency := time.Since(started)
 		if upstreamErr.Kind == upstream.KindClient {
-			s.Pool.RecordFailure(account.ID, "client", upstreamErr.StatusCode, latency, upstreamErr.Error())
+			s.Pool.RecordFailure(account.ID, "client", upstreamErr.StatusCode, latency, upstreamErr.Diagnostic())
 			return openResult{clientErr: upstreamErr, account: account}
 		}
 		if upstreamErr.Kind == upstream.KindQuota && sessionID != "" {
@@ -163,9 +180,10 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 }
 
 type aggregateOutcome struct {
-	result    AggregateResult
-	clientErr *upstream.Error
-	err       error
+	result     AggregateResult
+	clientErr  *upstream.Error
+	failureErr *upstream.Error
+	err        error
 }
 
 // aggregateResponses opens the forced-upstream-streaming Responses call and
@@ -183,8 +201,24 @@ func (s *Service) aggregateResponses(ctx context.Context, payload []byte, sessio
 		if opened.err != nil {
 			return aggregateOutcome{err: opened.err}
 		}
-		aggregated, err := AggregateResponsesStream(ctx, opened.response.Body)
+		aggregated, err := AggregateResponsesStreamWithIdle(ctx, opened.response.Body, s.UpstreamIdleTimeout)
 		if err == nil {
+			if aggregated.Failure != nil {
+				failure := aggregated.Failure
+				if failure.Kind == upstream.KindQuota && sessionID != "" {
+					s.Pool.UnpinSession(sessionID)
+				}
+				if failure.Kind == upstream.KindQuota || failure.Kind == upstream.KindTransient {
+					s.cooldownAndRecord(opened.account.ID, failure, 0)
+					if budget > 0 {
+						lastErr = failure
+						continue
+					}
+				} else {
+					s.Pool.RecordFailure(opened.account.ID, string(failure.Kind), failure.StatusCode, 0, failure.Diagnostic())
+				}
+				return aggregateOutcome{failureErr: failure}
+			}
 			recordUsage(s.Pool, opened.account.ID, aggregated.Response)
 			s.Pool.RecordSuccess(opened.account.ID, 0)
 			return aggregateOutcome{result: aggregated}
@@ -193,8 +227,8 @@ func (s *Service) aggregateResponses(ctx context.Context, payload []byte, sessio
 			return aggregateOutcome{err: ctxErr}
 		}
 		streamErr := upstream.TransportError(err)
-		s.Pool.RecordFailure(opened.account.ID, "transient", 0, 0, err.Error())
-		s.Pool.SetCooldown(opened.account.ID, "upstream", streamErr.CooldownUntil(s.now()), err.Error())
+		s.Pool.RecordFailure(opened.account.ID, "transient", 0, 0, streamErr.Diagnostic())
+		_ = s.Pool.SetCooldown(opened.account.ID, "upstream", streamErr.CooldownUntil(s.now()), streamErr.Diagnostic())
 		lastErr = streamErr
 	}
 	if lastErr == nil {
@@ -213,6 +247,10 @@ type ProxyInput struct {
 // ProxyResponses proxies POST /responses. Non-stream downstream requests are
 // internally forced through the upstream SSE protocol and aggregated.
 func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, input ProxyInput) {
+	if !validAffinityIDs(input.SessionID, input.ClientRequestID) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "session and client request identifiers must be printable ASCII of at most 128 bytes")
+		return
+	}
 	var payload map[string]any
 	if err := json.Unmarshal(input.Body, &payload); err != nil || payload == nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "request body must be a JSON object")
@@ -230,13 +268,17 @@ func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, inp
 			return
 		}
 		writeSSEHeaders(w)
-		err := StreamResponsesPassThrough(ctx, w, result.response.Body, s.KeepAliveInterval)
-		recordStreamOutcome(s.Pool, result.account.ID, err)
+		outcome, err := StreamResponsesPassThroughOutcome(ctx, w, result.response.Body, s.KeepAliveInterval, s.UpstreamIdleTimeout)
+		recordStreamOutcome(s.Pool, result.account.ID, err, outcome)
 		return
 	}
 	aggregated := s.aggregateResponses(ctx, input.Body, input.SessionID, input.ClientRequestID)
 	if aggregated.clientErr != nil {
 		writeVerbatimUpstreamError(w, aggregated.clientErr)
+		return
+	}
+	if aggregated.failureErr != nil {
+		writeVerbatimUpstreamError(w, aggregated.failureErr)
 		return
 	}
 	if aggregated.err != nil {
@@ -249,6 +291,10 @@ func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, inp
 // ProxyChatCompletions proxies POST /chat/completions through the official
 // Responses API, including full streaming and non-streaming compatibility.
 func (s *Service) ProxyChatCompletions(ctx context.Context, w http.ResponseWriter, input ProxyInput) {
+	if !validAffinityIDs(input.SessionID, input.ClientRequestID) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "session and client request identifiers must be printable ASCII of at most 128 bytes")
+		return
+	}
 	var original map[string]any
 	if err := json.Unmarshal(input.Body, &original); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "request body must be a JSON object")
@@ -271,13 +317,17 @@ func (s *Service) ProxyChatCompletions(ctx context.Context, w http.ResponseWrite
 			return
 		}
 		writeSSEHeaders(w)
-		err := StreamChatCompletion(ctx, w, result.response.Body, s.KeepAliveInterval)
-		recordStreamOutcome(s.Pool, result.account.ID, err)
+		outcome, err := StreamChatCompletionOutcome(ctx, w, result.response.Body, s.KeepAliveInterval, s.UpstreamIdleTimeout)
+		recordStreamOutcome(s.Pool, result.account.ID, err, outcome)
 		return
 	}
 	aggregated := s.aggregateResponses(ctx, translated, input.SessionID, input.ClientRequestID)
 	if aggregated.clientErr != nil {
 		writeVerbatimUpstreamError(w, aggregated.clientErr)
+		return
+	}
+	if aggregated.failureErr != nil {
+		writeVerbatimUpstreamError(w, aggregated.failureErr)
 		return
 	}
 	if aggregated.err != nil {
@@ -334,16 +384,23 @@ func writeVerbatimUpstreamError(w http.ResponseWriter, upstreamErr *upstream.Err
 	_, _ = w.Write(encoded)
 }
 
-func recordStreamOutcome(accountPool *pool.Pool, accountID string, err error) {
+func recordStreamOutcome(accountPool *pool.Pool, accountID string, err error, outcome StreamOutcome) {
+	if outcome.Failure != nil {
+		accountPool.RecordFailure(accountID, string(outcome.Failure.Kind), outcome.Failure.StatusCode, 0, outcome.Failure.Diagnostic())
+		_ = accountPool.SetCooldown(accountID, "upstream", outcome.Failure.CooldownUntil(time.Now()), outcome.Failure.Diagnostic())
+		return
+	}
 	if err == nil {
+		if outcome.Response != nil {
+			recordUsage(accountPool, accountID, outcome.Response)
+		}
 		accountPool.RecordSuccess(accountID, 0)
 		return
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		// A downstream disconnect is not evidence that the upstream account is bad.
 		return
 	}
-	accountPool.RecordFailure(accountID, "transient", 0, 0, err.Error())
+	accountPool.RecordFailure(accountID, "transient", 0, 0, upstream.TransportError(err).Diagnostic())
 }
 
 func recordUsage(accountPool *pool.Pool, accountID string, response map[string]any) {
@@ -367,7 +424,7 @@ func (s *Service) TestAccount(ctx context.Context, accountID string) error {
 	}
 	if err != nil {
 		upstreamErr := classifyUnexpected(err)
-		s.Pool.RecordFailure(account.ID, string(upstreamErr.Kind), upstreamErr.StatusCode, time.Since(started), upstreamErr.Error())
+		s.Pool.RecordFailure(account.ID, string(upstreamErr.Kind), upstreamErr.StatusCode, time.Since(started), upstreamErr.Diagnostic())
 		return err
 	}
 	s.Pool.RecordSuccess(account.ID, time.Since(started))
@@ -428,6 +485,9 @@ func (s *Service) loadModels(ctx context.Context) ([]byte, error) {
 				return body, nil
 			}
 		}
+		if callerCancellation(ctx, err) {
+			return nil, err
+		}
 		upstreamErr := classifyUnexpected(err)
 		if upstreamErr.Kind == upstream.KindAuth {
 			if refreshed, refreshErr := s.Pool.ForceRefreshToken(ctx, account.ID, token, s.Refresh); refreshErr == nil {
@@ -442,7 +502,7 @@ func (s *Service) loadModels(ctx context.Context) ([]byte, error) {
 		if upstreamErr.Kind != upstream.KindClient {
 			s.cooldownAndRecord(account.ID, upstreamErr, time.Since(started))
 		} else {
-			s.Pool.RecordFailure(account.ID, "client", upstreamErr.StatusCode, time.Since(started), upstreamErr.Error())
+			s.Pool.RecordFailure(account.ID, "client", upstreamErr.StatusCode, time.Since(started), upstreamErr.Diagnostic())
 		}
 		lastErr = upstreamErr
 		if ctx.Err() != nil {

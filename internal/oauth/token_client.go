@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"pi-codex/internal/egress"
 )
 
 type tokenEndpointResponse struct {
@@ -20,6 +22,22 @@ type tokenEndpointResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	Error        string `json:"error"`
 	ErrorDesc    string `json:"error_description"`
+}
+
+// safeOAuthErrorCode accepts standard machine-readable OAuth error codes but
+// deliberately drops free-form error_description text, which may reflect user
+// input or token material back to the caller.
+func safeOAuthErrorCode(code string) string {
+	if len(code) == 0 || len(code) > 80 {
+		return ""
+	}
+	for _, r := range code {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return ""
+	}
+	return code
 }
 
 // Exchange performs the authorization-code PKCE exchange.
@@ -52,13 +70,14 @@ func (c *HTTPTokenClient) Refresh(ctx context.Context, req RefreshRequest) (Toke
 }
 
 func (c *HTTPTokenClient) do(ctx context.Context, proxy string, form url.Values, requireIDToken bool) (TokenSet, error) {
-	if strings.TrimSpace(c.TokenURL) == "" {
-		return TokenSet{}, fmt.Errorf("oauth: token URL is empty")
+	if err := egress.ValidateEndpointURL(c.TokenURL, "OAuth token"); err != nil {
+		return TokenSet{}, err
 	}
 	client, err := c.httpClient(proxy)
 	if err != nil {
 		return TokenSet{}, err
 	}
+	client = egress.ClientWithRedirectRejection(client)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.TokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return TokenSet{}, err
@@ -81,19 +100,16 @@ func (c *HTTPTokenClient) do(ctx context.Context, proxy string, form url.Values,
 		}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		message := decoded.ErrorDesc
-		if message == "" {
-			message = decoded.Error
-		}
+		message := safeOAuthErrorCode(decoded.Error)
 		if message == "" {
 			message = http.StatusText(response.StatusCode)
 		}
 		return TokenSet{}, fmt.Errorf("oauth: token endpoint HTTP %d: %s", response.StatusCode, message)
 	}
 	if decoded.Error != "" {
-		message := decoded.ErrorDesc
+		message := safeOAuthErrorCode(decoded.Error)
 		if message == "" {
-			message = decoded.Error
+			message = "token endpoint error"
 		}
 		return TokenSet{}, fmt.Errorf("oauth: token endpoint error: %s", message)
 	}

@@ -44,6 +44,24 @@ func TestSanitizeResponsesPayload(t *testing.T) {
 	}
 }
 
+func TestSanitizePreservesLargeIntegerLiteralVerbatim(t *testing.T) {
+	input := []byte(`{"model":"gpt-5","large":9007199254740993,"input":[{"type":"configuration_update","large":9007199254740993},{"type":"message","large":9007199254740993}],"temperature":1}`)
+	out, err := SanitizeResponsesPayload(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if !strings.Contains(text, "9007199254740993") {
+		t.Fatalf("large integer lost precision: %s", text)
+	}
+	if strings.Contains(text, "9007199254740992") {
+		t.Fatalf("large integer rounded: %s", text)
+	}
+	if strings.Contains(text, "configuration_update") || strings.Contains(text, "temperature") {
+		t.Fatalf("unsupported items/fields not removed: %s", text)
+	}
+}
+
 func TestResponsesHeadersAndBody(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/responses" {

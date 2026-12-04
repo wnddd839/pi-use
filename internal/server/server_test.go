@@ -61,6 +61,7 @@ func newServerHarness(t *testing.T) serverHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = accountPool.Close() })
 	h.pool = accountPool
 	if _, err := accountPool.UpsertOAuth(oauth.Completion{ClientID: "oaiapp", Token: oauth.TokenSet{
 		AccessToken: "server-access", RefreshToken: "server-refresh", IDToken: "id", Scope: oauth.Scope, ExpiresAt: time.Now().Add(time.Hour), Email: "server@example.com", Subject: "sub-server",

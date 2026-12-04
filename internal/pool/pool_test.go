@@ -19,6 +19,7 @@ func openTestPool(t *testing.T) *Pool {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = p.Close() })
 	return p
 }
 
@@ -60,10 +61,14 @@ func TestOpenPersistsHostIDAndState(t *testing.T) {
 	if len(host) != 36 || strings.Contains(host, "urn:uuid:") {
 		t.Fatalf("host ID is not a persisted lowercase UUID: %q", host)
 	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
 	reopened, err := OpenWithClock(path, time.Hour, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = reopened.Close() }()
 	if reopened.HostID() != host {
 		t.Fatalf("host ID changed across reload: %q != %q", reopened.HostID(), host)
 	}

@@ -62,10 +62,14 @@ func TestSetCooldownPersistsControlPlaneState(t *testing.T) {
 	if err := p.SetCooldown(id, "quota", until, "quota exhausted"); err != nil {
 		t.Fatal(err)
 	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
 	reopened, err := OpenWithClock(p.Path(), time.Hour, time.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = reopened.Close() }()
 	account, ok := reopened.Get(id)
 	if !ok || account.CooldownSource != "quota" || !account.CooldownUntil.Equal(until) {
 		t.Fatalf("cooldown did not survive reload: %+v ok=%v", account, ok)

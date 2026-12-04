@@ -29,6 +29,7 @@ type ChatStreamTranslator struct {
 	roleSent        bool
 	textSeen        bool
 	reasoningSeen   bool
+	refusalSeen     bool
 	toolsByOutput   map[int]*streamToolState
 	toolsByItemID   map[string]*streamToolState
 	orderedTools    []*streamToolState
@@ -70,6 +71,12 @@ func (t *ChatStreamTranslator) Handle(event upstream.SSEEvent) ([][]byte, error)
 			t.textSeen = true
 			chunks = t.appendRoleChunk(chunks)
 			chunks = append(chunks, t.chunk(map[string]any{"content": delta}, nil, nil))
+		}
+	case eventType == "response.refusal.delta" || eventType == "response.output_refusal.delta":
+		if delta, ok := data["delta"].(string); ok && delta != "" {
+			t.refusalSeen = true
+			chunks = t.appendRoleChunk(chunks)
+			chunks = append(chunks, t.chunk(map[string]any{"refusal": delta}, nil, nil))
 		}
 	case strings.HasPrefix(eventType, "response.reasoning") && strings.HasSuffix(eventType, ".delta"):
 		if delta, ok := data["delta"].(string); ok && delta != "" {
@@ -131,8 +138,10 @@ func (t *ChatStreamTranslator) Handle(event upstream.SSEEvent) ([][]byte, error)
 				}
 			}
 		}
-	case eventType == "response.completed" || eventType == "response.incomplete" || eventType == "response.failed":
+	case eventType == "response.completed" || eventType == "response.incomplete":
 		chunks = append(chunks, t.finishChunks(data)...)
+		t.terminalHandled = true
+	case eventType == "response.failed":
 		t.terminalHandled = true
 	}
 	return chunks, nil
@@ -279,6 +288,10 @@ func (t *ChatStreamTranslator) finishChunks(data map[string]any) [][]byte {
 		chunks = append(chunks, t.chunk(map[string]any{"reasoning_content": extracted.Reasoning}, nil, nil))
 		t.reasoningSeen = true
 	}
+	if !t.refusalSeen && extracted.Refusal != "" {
+		chunks = append(chunks, t.chunk(map[string]any{"refusal": extracted.Refusal}, nil, nil))
+		t.refusalSeen = true
+	}
 	for _, call := range extracted.ToolCalls {
 		if t.hasToolCall(call.ID) {
 			continue
@@ -288,19 +301,7 @@ func (t *ChatStreamTranslator) finishChunks(data map[string]any) [][]byte {
 		t.orderedTools = append(t.orderedTools, state)
 		chunks = append(chunks, t.chunk(map[string]any{"tool_calls": []any{toolDelta(state, call.Arguments)}}, nil, nil))
 	}
-	finishReason := "stop"
-	if len(extracted.ToolCalls) > 0 || len(t.orderedTools) > 0 {
-		finishReason = "tool_calls"
-	}
-	if status, _ := response["status"].(string); status == "incomplete" {
-		if details, ok := response["incomplete_details"].(map[string]any); ok {
-			if reason, _ := details["reason"].(string); reason == "max_output_tokens" || reason == "length" {
-				finishReason = "length"
-			}
-		} else {
-			finishReason = "length"
-		}
-	}
+	finishReason := chatFinishReason(response, len(extracted.ToolCalls) > 0 || len(t.orderedTools) > 0)
 	chunks = append(chunks, t.chunk(map[string]any{}, finishReason, nil))
 	if usage := ConvertResponsesUsage(response); usage != nil {
 		chunks = append(chunks, t.usageChunk(usage))

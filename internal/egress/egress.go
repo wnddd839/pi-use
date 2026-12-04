@@ -38,7 +38,9 @@ func Parse(raw string) (*Proxy, error) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("egress: malformed proxy URL: %w", err)
+		// url.Parse errors can echo the raw URL, including userinfo. Never
+		// expose that attacker/operator-supplied credential material.
+		return nil, errors.New("egress: malformed proxy URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	p := &Proxy{Raw: trimmed, Scheme: scheme}
@@ -107,6 +109,80 @@ func Mask(raw string) string {
 	return u.Scheme + "://" + u.User.Username() + ":***@" + u.Host
 }
 
+// ErrRedirect is returned whenever a credential-bearing endpoint attempts a redirect.
+var ErrRedirect = errors.New("egress: redirects are not followed")
+
+// RejectRedirect is an http.Client CheckRedirect policy that never follows redirects.
+func RejectRedirect(_ *http.Request, _ []*http.Request) error { return ErrRedirect }
+
+// ClientWithRedirectRejection returns a shallow copy of client whose redirect
+// policy is fail-closed. The transport is intentionally shared.
+func ClientWithRedirectRejection(client *http.Client) *http.Client {
+	if client == nil {
+		client = &http.Client{}
+	}
+	copy := *client
+	copy.CheckRedirect = RejectRedirect
+	return &copy
+}
+
+// IsLoopbackHost reports whether host is localhost or an IP loopback. host may
+// optionally include a port.
+func IsLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if splitHost, _, err := net.SplitHostPort(host); err == nil {
+		host = splitHost
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// ValidateEndpointURL requires HTTPS for credential-bearing endpoints. Plain
+// HTTP is accepted only for loopback httptest/local development endpoints.
+func ValidateEndpointURL(raw, name string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("egress: %s URL is empty", name)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("egress: %s URL is malformed", name)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" {
+		return nil
+	}
+	if scheme == "http" && IsLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("egress: %s URL must use HTTPS outside loopback", name)
+}
+
+// IsMaskedProxy reports whether raw is a display-masked proxy rather than a
+// live credential-bearing proxy URL.
+func IsMaskedProxy(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if strings.Contains(trimmed, ":***@") {
+		return true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.User == nil {
+		return false
+	}
+	password, ok := u.User.Password()
+	return ok && strings.Contains(password, "***")
+}
+
 // BaseTransport returns the shared transport settings used for all egresses.
 func BaseTransport() *http.Transport {
 	return &http.Transport{
@@ -159,7 +235,7 @@ func Client(proxyURL string, timeout time.Duration) (*http.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &http.Client{Transport: transport, Timeout: timeout}, nil
+	return &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: RejectRedirect}, nil
 }
 
 // DialContext establishes a TCP connection through a SOCKS5 proxy.

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -77,6 +78,7 @@ func run() error {
 	}
 	upstreamClient := upstream.NewClient(cfg.UpstreamBaseURL)
 	gatewayService := gateway.NewService(accountPool, upstreamClient, refresh, cfg.RetryBudget, cfg.ModelsCacheTTL)
+	gatewayService.UpstreamIdleTimeout = cfg.UpstreamIdleTimeout
 	adminHandler := &admin.Handler{
 		Pool:          accountPool,
 		OAuth:         oauthManager,
@@ -126,12 +128,27 @@ func run() error {
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
+	var shutdownWG sync.WaitGroup
+	shutdownErr := make(chan error, 1)
 	if callbackListener != nil {
-		_ = callbackListener.Close(shutdownCtx)
+		shutdownWG.Add(1)
+		go func() {
+			defer shutdownWG.Done()
+			_ = callbackListener.Close(shutdownCtx)
+		}()
 	}
-	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+	shutdownWG.Add(1)
+	go func() {
+		defer shutdownWG.Done()
+		shutdownErr <- httpServer.Shutdown(shutdownCtx)
+	}()
+	shutdownWG.Wait()
+	if err := <-shutdownErr; err != nil {
 		return err
 	}
 	upstreamClient.CloseIdleConnections()
+	if err := accountPool.Close(); err != nil {
+		return err
+	}
 	return nil
 }

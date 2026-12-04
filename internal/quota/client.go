@@ -44,6 +44,73 @@ func applyResetAfterFallback(window *RateWindow, fetchedAt time.Time) {
 	}
 }
 
+type liveRateLimit struct {
+	Allowed         bool        `json:"allowed"`
+	LimitReached    bool        `json:"limit_reached"`
+	PrimaryWindow   *RateWindow `json:"primary_window"`
+	SecondaryWindow *RateWindow `json:"secondary_window"`
+}
+
+type liveUsageResponse struct {
+	PlanType             string                `json:"plan_type"`
+	Email                string                `json:"email"`
+	AccountID            string                `json:"account_id"`
+	RateLimit            *liveRateLimit        `json:"rate_limit"`
+	AdditionalRateLimits []AdditionalRateLimit `json:"additional_rate_limits"`
+	Credits              Credits               `json:"credits"`
+}
+
+func decodeLiveUsage(body []byte) (Snapshot, map[string]any, error) {
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil || raw == nil {
+		return Snapshot{}, nil, fmt.Errorf("quota: usage endpoint returned invalid JSON")
+	}
+	rateRaw, present := raw["rate_limit"]
+	if !present || rateRaw == nil {
+		return Snapshot{}, nil, fmt.Errorf("quota: usage response is missing rate_limit")
+	}
+	var wire liveUsageResponse
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return Snapshot{}, nil, fmt.Errorf("quota: usage endpoint returned invalid usage JSON: %w", err)
+	}
+	if wire.RateLimit == nil {
+		return Snapshot{}, nil, fmt.Errorf("quota: usage response rate_limit must be a non-null object")
+	}
+	if err := validateLiveWindows(wire.RateLimit.PrimaryWindow, wire.RateLimit.SecondaryWindow); err != nil {
+		return Snapshot{}, nil, err
+	}
+	for _, extra := range wire.AdditionalRateLimits {
+		if err := validateLiveWindows(extra.PrimaryWindow, extra.SecondaryWindow); err != nil {
+			return Snapshot{}, nil, err
+		}
+	}
+	if wire.Credits.Balance < 0 || wire.Credits.Balance > 1e12 {
+		return Snapshot{}, nil, fmt.Errorf("quota: credit balance is outside sane range")
+	}
+	snapshot := Snapshot{
+		PlanType: wire.PlanType, Email: wire.Email, AccountID: wire.AccountID,
+		Allowed: wire.RateLimit.Allowed, LimitReached: wire.RateLimit.LimitReached,
+		PrimaryWindow: wire.RateLimit.PrimaryWindow, SecondaryWindow: wire.RateLimit.SecondaryWindow,
+		AdditionalRateLimits: wire.AdditionalRateLimits, Credits: wire.Credits,
+	}
+	return snapshot, raw, nil
+}
+
+func validateLiveWindows(windows ...*RateWindow) error {
+	for _, window := range windows {
+		if window == nil {
+			continue
+		}
+		if window.UsedPercent < 0 || window.UsedPercent > 100 {
+			return fmt.Errorf("quota: usage percent is outside sane range")
+		}
+		if window.LimitWindowSeconds < 0 || window.ResetAfterSeconds < 0 || window.LimitWindowSeconds > 366*24*3600 || window.ResetAfterSeconds > 366*24*3600 {
+			return fmt.Errorf("quota: usage window durations are outside sane range")
+		}
+	}
+	return nil
+}
+
 // Fetch queries wham/usage with browser-compatible but non-cookie headers.
 func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snapshot, error) {
 	if token.AccessToken == "" {
@@ -52,10 +119,14 @@ func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snaps
 	if c.UsageURL == "" {
 		return Snapshot{}, fmt.Errorf("quota: usage URL is empty")
 	}
+	if err := egress.ValidateEndpointURL(c.UsageURL, "ChatGPT usage"); err != nil {
+		return Snapshot{}, err
+	}
 	client, err := c.httpClient(proxy)
 	if err != nil {
 		return Snapshot{}, err
 	}
+	client = egress.ClientWithRedirectRejection(client)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.UsageURL, nil)
 	if err != nil {
 		return Snapshot{}, err
@@ -80,12 +151,10 @@ func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snaps
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return Snapshot{}, fmt.Errorf("quota: usage endpoint HTTP %d", response.StatusCode)
 	}
-	var snapshot Snapshot
-	if err := json.Unmarshal(body, &snapshot); err != nil {
-		return Snapshot{}, fmt.Errorf("quota: usage endpoint returned invalid JSON: %w", err)
+	snapshot, raw, err := decodeLiveUsage(body)
+	if err != nil {
+		return Snapshot{}, err
 	}
-	var raw map[string]any
-	_ = json.Unmarshal(body, &raw)
 	snapshot.Raw = raw
 	if snapshot.AccountID == "" {
 		snapshot.AccountID = token.AccountID

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -20,35 +21,40 @@ const (
 	SessionStatusExchanging = "exchanging"
 	SessionStatusCompleted  = "completed"
 	SessionStatusFailed     = "failed"
+
+	maxTerminalOAuthSessions = 128
+	terminalSessionRetention = 24 * time.Hour
 )
 
 // Session tracks one pending or finished OAuth sign-in attempt. Verifier and
 // State are internal secrets and must never be serialized by admin endpoints.
 type Session struct {
-	ID          string
-	Label       string
-	Proxy       string
-	AccountID   string
-	State       string
-	Nonce       string
-	Verifier    string
-	RedirectURI string
-	Status      string
-	Error       string
-	CreatedAt   time.Time
-	ExpiresAt   time.Time
-	CompletedAt time.Time
-	consumed    bool
+	ID                   string
+	Label                string
+	Proxy                string
+	AccountID            string
+	AllowIdentityReplace bool
+	State                string
+	Nonce                string
+	Verifier             string
+	RedirectURI          string
+	Status               string
+	Error                string
+	CreatedAt            time.Time
+	ExpiresAt            time.Time
+	CompletedAt          time.Time
+	consumed             bool
 }
 
 // Completion is passed to OnComplete after a successful code exchange.
 type Completion struct {
-	SessionID string
-	Label     string
-	AccountID string
-	Proxy     string
-	ClientID  string
-	Token     TokenSet
+	SessionID            string
+	Label                string
+	AccountID            string
+	Proxy                string
+	AllowIdentityReplace bool
+	ClientID             string
+	Token                TokenSet
 }
 
 // SessionSnapshot is safe for admin API display.
@@ -130,9 +136,12 @@ func RedirectURIForAddr(addr string) string {
 }
 
 // Start creates a new pending session and its PKCE authorize URL.
-func (m *Manager) Start(label, proxy, accountID string) (*Session, string, error) {
+func (m *Manager) Start(label, proxy, accountID string, allowIdentityReplace ...bool) (*Session, string, error) {
 	if strings.TrimSpace(m.authorizeURL) == "" || strings.TrimSpace(m.redirectURI) == "" || strings.TrimSpace(m.resource) == "" {
 		return nil, "", errors.New("oauth: authorize URL, redirect URI, and resource must be configured")
+	}
+	if err := validateRedirectURI(m.redirectURI); err != nil {
+		return nil, "", err
 	}
 	verifier, err := randomToken(32)
 	if err != nil {
@@ -151,18 +160,20 @@ func (m *Manager) Start(label, proxy, accountID string) (*Session, string, error
 		return nil, "", err
 	}
 	now := m.now()
+	allowReplace := len(allowIdentityReplace) > 0 && allowIdentityReplace[0]
 	session := &Session{
-		ID:          id,
-		Label:       strings.TrimSpace(label),
-		Proxy:       strings.TrimSpace(proxy),
-		AccountID:   strings.TrimSpace(accountID),
-		State:       state,
-		Nonce:       nonce,
-		Verifier:    verifier,
-		RedirectURI: m.redirectURI,
-		Status:      SessionStatusPending,
-		CreatedAt:   now,
-		ExpiresAt:   now.Add(10 * time.Minute),
+		ID:                   id,
+		Label:                strings.TrimSpace(label),
+		Proxy:                strings.TrimSpace(proxy),
+		AccountID:            strings.TrimSpace(accountID),
+		AllowIdentityReplace: allowReplace,
+		State:                state,
+		Nonce:                nonce,
+		Verifier:             verifier,
+		RedirectURI:          m.redirectURI,
+		Status:               SessionStatusPending,
+		CreatedAt:            now,
+		ExpiresAt:            now.Add(10 * time.Minute),
 	}
 	challengeBytes := sha256.Sum256([]byte(verifier))
 	values := url.Values{}
@@ -187,9 +198,17 @@ func (m *Manager) Start(label, proxy, accountID string) (*Session, string, error
 	m.mu.Lock()
 	m.expireLocked(now)
 	m.sessions[session.ID] = session
-	m.mu.Unlock()
 	copy := *session
+	m.mu.Unlock()
 	return &copy, authorize, nil
+}
+
+func validateRedirectURI(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Path == "" {
+		return errors.New("oauth: redirect URI is malformed")
+	}
+	return nil
 }
 
 // Status returns a safe snapshot for a session ID.
@@ -216,13 +235,77 @@ func snapshot(s *Session) SessionSnapshot {
 	}
 }
 
+func (s *Session) retireSecrets() {
+	s.State = ""
+	s.Verifier = ""
+	s.Nonce = ""
+}
+
 func (m *Manager) expireLocked(now time.Time) {
 	for _, session := range m.sessions {
 		if session.Status == SessionStatusPending && now.After(session.ExpiresAt) {
+			session.consumed = true
 			session.Status = SessionStatusFailed
 			session.Error = "OAuth session expired"
+			session.CompletedAt = now
+			session.retireSecrets()
 		}
 	}
+	m.pruneTerminalLocked(now)
+}
+
+func (m *Manager) pruneTerminalLocked(now time.Time) {
+	type terminal struct {
+		id string
+		at time.Time
+	}
+	terminals := make([]terminal, 0)
+	for id, session := range m.sessions {
+		if session.Status != SessionStatusCompleted && session.Status != SessionStatusFailed {
+			continue
+		}
+		at := session.CompletedAt
+		if at.IsZero() {
+			at = session.ExpiresAt
+		}
+		if at.IsZero() {
+			at = session.CreatedAt
+		}
+		terminals = append(terminals, terminal{id: id, at: at})
+	}
+	sort.Slice(terminals, func(i, j int) bool {
+		if terminals[i].at.Equal(terminals[j].at) {
+			return terminals[i].id < terminals[j].id
+		}
+		return terminals[i].at.Before(terminals[j].at)
+	})
+	remaining := len(terminals)
+	for _, item := range terminals {
+		if remaining <= maxTerminalOAuthSessions {
+			break
+		}
+		delete(m.sessions, item.id)
+		remaining--
+	}
+	for _, item := range terminals {
+		if _, ok := m.sessions[item.id]; !ok {
+			continue
+		}
+		if now.Sub(item.at) > terminalSessionRetention {
+			delete(m.sessions, item.id)
+		}
+	}
+}
+
+func (m *Manager) validateCallbackLocation(parsed *url.URL) error {
+	expected, err := url.Parse(m.redirectURI)
+	if err != nil || expected.Scheme == "" || expected.Host == "" {
+		return errors.New("oauth: configured redirect URI is malformed")
+	}
+	if !strings.EqualFold(parsed.Scheme, expected.Scheme) || !strings.EqualFold(parsed.Host, expected.Host) || parsed.Path != expected.Path {
+		return fmt.Errorf("oauth: callback URL must start with %s", m.redirectURI)
+	}
+	return nil
 }
 
 // CompleteCallbackURL validates and consumes a callback URL exactly once,
@@ -232,25 +315,13 @@ func (m *Manager) CompleteCallbackURL(ctx context.Context, sessionID, rawCallbac
 	if err != nil {
 		return SessionSnapshot{}, fmt.Errorf("oauth: callback URL is malformed: %w", err)
 	}
-	if expected, expectedErr := url.Parse(m.redirectURI); expectedErr == nil && expected.Scheme != "" && expected.Host != "" {
-		if !strings.EqualFold(parsed.Scheme, expected.Scheme) || !strings.EqualFold(parsed.Host, expected.Host) || parsed.Path != expected.Path {
-			return SessionSnapshot{}, fmt.Errorf("oauth: callback URL must start with %s", m.redirectURI)
-		}
+	if err := m.validateCallbackLocation(parsed); err != nil {
+		return SessionSnapshot{}, err
 	}
 	query := parsed.Query()
-	if callbackError := query.Get("error"); callbackError != "" {
-		description := query.Get("error_description")
-		if description != "" {
-			callbackError += ": " + description
-		}
-		m.failByState(sessionID, query.Get("state"), callbackError)
-		return SessionSnapshot{}, fmt.Errorf("oauth: callback returned error: %s", callbackError)
-	}
-	code := query.Get("code")
 	state := query.Get("state")
-	issuedClientID := query.Get("client_id")
-	if code == "" || state == "" || issuedClientID == "" {
-		return SessionSnapshot{}, errors.New("oauth: callback requires non-empty code, state, and client_id")
+	if state == "" {
+		return SessionSnapshot{}, errors.New("oauth: callback requires non-empty state")
 	}
 
 	m.mu.Lock()
@@ -269,17 +340,39 @@ func (m *Manager) CompleteCallbackURL(ctx context.Context, sessionID, rawCallbac
 		m.mu.Unlock()
 		return SessionSnapshot{}, fmt.Errorf("oauth: session %s has already been consumed", id)
 	}
+
+	if callbackError := query.Get("error"); callbackError != "" {
+		code := safeOAuthErrorCode(callbackError)
+		if code == "" {
+			code = "authorization_error"
+		}
+		target.consumed = true
+		target.Status = SessionStatusFailed
+		target.Error = "OAuth callback returned " + code
+		target.CompletedAt = m.now()
+		target.retireSecrets()
+		m.mu.Unlock()
+		return SessionSnapshot{}, fmt.Errorf("oauth: callback returned error: %s", code)
+	}
+
+	code := query.Get("code")
+	issuedClientID := query.Get("client_id")
+	if code == "" || issuedClientID == "" {
+		m.mu.Unlock()
+		return SessionSnapshot{}, errors.New("oauth: callback requires non-empty code and client_id")
+	}
 	target.consumed = true
 	target.Status = SessionStatusExchanging
 	verifier := target.Verifier
 	redirectURI := target.RedirectURI
 	proxy := target.Proxy
 	completion := Completion{
-		SessionID: target.ID,
-		Label:     target.Label,
-		AccountID: target.AccountID,
-		Proxy:     target.Proxy,
-		ClientID:  issuedClientID,
+		SessionID:            target.ID,
+		Label:                target.Label,
+		AccountID:            target.AccountID,
+		Proxy:                target.Proxy,
+		AllowIdentityReplace: target.AllowIdentityReplace,
+		ClientID:             issuedClientID,
 	}
 	m.mu.Unlock()
 
@@ -297,7 +390,7 @@ func (m *Manager) CompleteCallbackURL(ctx context.Context, sessionID, rawCallbac
 	})
 	if err != nil {
 		m.finishFailure(completion.SessionID, err.Error())
-		return SessionSnapshot{}, err
+		return SessionSnapshot{}, errors.New("oauth: token exchange failed")
 	}
 	completion.Token = token
 	accountID := completion.AccountID
@@ -305,7 +398,7 @@ func (m *Manager) CompleteCallbackURL(ctx context.Context, sessionID, rawCallbac
 		accountID, err = m.OnComplete(ctx, completion)
 		if err != nil {
 			m.finishFailure(completion.SessionID, err.Error())
-			return SessionSnapshot{}, err
+			return SessionSnapshot{}, errors.New("oauth: account completion failed")
 		}
 	}
 	m.mu.Lock()
@@ -315,11 +408,13 @@ func (m *Manager) CompleteCallbackURL(ctx context.Context, sessionID, rawCallbac
 		session.Error = ""
 		session.AccountID = accountID
 		session.CompletedAt = m.now()
+		session.retireSecrets()
 	}
 	result := SessionSnapshot{}
 	if ok {
 		result = snapshot(session)
 	}
+	m.pruneTerminalLocked(m.now())
 	m.mu.Unlock()
 	if !ok {
 		return SessionSnapshot{}, errors.New("oauth: session disappeared before completion")
@@ -340,7 +435,7 @@ func (m *Manager) findByStateConstantTimeLocked(state string) *Session {
 	var matched *Session
 	for _, id := range ids {
 		session := m.sessions[id]
-		if session.Status != SessionStatusPending || session.consumed {
+		if session.Status != SessionStatusPending || session.consumed || session.State == "" {
 			continue
 		}
 		candidate := sha256.Sum256([]byte(session.State))
@@ -351,21 +446,36 @@ func (m *Manager) findByStateConstantTimeLocked(state string) *Session {
 	return matched
 }
 
-func (m *Manager) failByState(sessionID, state, message string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var target *Session
-	if sessionID != "" {
-		target = m.sessions[sessionID]
+var (
+	jwtLikeSecretPattern    = regexp.MustCompile(`[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
+	bearerSecretPattern     = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/=-]+`)
+	longOpaqueSecretPattern = regexp.MustCompile(`[A-Za-z0-9_-]{24,}`)
+)
+
+func sanitizeOAuthDiagnostic(message string, secrets ...string) string {
+	message = strings.TrimSpace(message)
+	for _, secret := range secrets {
+		if secret != "" {
+			message = strings.ReplaceAll(message, secret, "[redacted]")
+		}
 	}
-	if target == nil && state != "" {
-		target = m.findByStateConstantTimeLocked(state)
+	message = jwtLikeSecretPattern.ReplaceAllString(message, "[redacted]")
+	message = bearerSecretPattern.ReplaceAllString(message, "Bearer [redacted]")
+	message = longOpaqueSecretPattern.ReplaceAllString(message, "[redacted]")
+	var clean strings.Builder
+	for _, r := range message {
+		if r == '\n' || r == '\r' || r == '\t' || r >= 0x20 {
+			clean.WriteRune(r)
+		}
 	}
-	if target != nil && target.Status == SessionStatusPending {
-		target.consumed = true
-		target.Status = SessionStatusFailed
-		target.Error = message
+	message = strings.TrimSpace(clean.String())
+	if len(message) > 240 {
+		message = message[:240]
 	}
+	if message == "" {
+		message = "OAuth operation failed"
+	}
+	return message
 }
 
 func (m *Manager) finishFailure(sessionID, message string) {
@@ -373,7 +483,10 @@ func (m *Manager) finishFailure(sessionID, message string) {
 	defer m.mu.Unlock()
 	if session, ok := m.sessions[sessionID]; ok {
 		session.Status = SessionStatusFailed
-		session.Error = message
+		session.Error = sanitizeOAuthDiagnostic(message, session.State, session.Verifier, session.Nonce)
+		session.CompletedAt = m.now()
+		session.retireSecrets()
+		m.pruneTerminalLocked(m.now())
 	}
 }
 
@@ -390,9 +503,14 @@ func (m *Manager) CallbackHandler() http.Handler {
 			http.Error(w, "callback base URL is invalid", http.StatusInternalServerError)
 			return
 		}
+		if !strings.EqualFold(r.Host, base.Host) {
+			http.Error(w, "callback host is invalid", http.StatusBadRequest)
+			return
+		}
 		base.RawQuery = r.URL.RawQuery
 		_, completeErr := m.CompleteCallbackURL(r.Context(), "", base.String())
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		if completeErr != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`<!doctype html><meta charset="utf-8"><title>pi-codex sign-in failed</title><body style="font-family:system-ui;margin:3rem"><h1>Sign-in could not be completed</h1><p>Return to the pi-codex admin dashboard for details. You can also paste the full redirect URL there.</p></body>`))

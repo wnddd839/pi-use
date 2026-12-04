@@ -17,6 +17,7 @@ type extractedToolCall struct {
 type extractedResponse struct {
 	Text      string
 	Reasoning string
+	Refusal   string
 	ToolCalls []extractedToolCall
 }
 
@@ -47,6 +48,12 @@ func extractResponseOutput(response map[string]any) extractedResponse {
 				case "reasoning_text", "summary_text":
 					if text, ok := part["text"].(string); ok {
 						out.Reasoning += text
+					}
+				case "refusal":
+					if text, ok := part["refusal"].(string); ok {
+						out.Refusal += text
+					} else if text, ok := part["text"].(string); ok {
+						out.Refusal += text
 					}
 				}
 			}
@@ -86,6 +93,26 @@ func extractReasoningText(item map[string]any) string {
 	return strings.Join(parts, "\n")
 }
 
+func chatFinishReason(response map[string]any, hasTools bool) string {
+	finishReason := "stop"
+	if hasTools {
+		finishReason = "tool_calls"
+	}
+	if status, _ := response["status"].(string); status == "incomplete" {
+		if details, ok := response["incomplete_details"].(map[string]any); ok {
+			switch reason, _ := details["reason"].(string); reason {
+			case "content_filter":
+				return "content_filter"
+			case "max_output_tokens", "length":
+				return "length"
+			}
+		} else {
+			return "length"
+		}
+	}
+	return finishReason
+}
+
 // ResponseObjectToChatCompletion converts a final Responses API object into a
 // standard non-streaming chat.completion object.
 func ResponseObjectToChatCompletion(response map[string]any) map[string]any {
@@ -98,6 +125,9 @@ func ResponseObjectToChatCompletion(response map[string]any) map[string]any {
 	}
 	if extracted.Reasoning != "" {
 		message["reasoning_content"] = extracted.Reasoning
+	}
+	if extracted.Refusal != "" {
+		message["refusal"] = extracted.Refusal
 	}
 	if len(extracted.ToolCalls) > 0 {
 		toolCalls := make([]any, 0, len(extracted.ToolCalls))
@@ -114,19 +144,7 @@ func ResponseObjectToChatCompletion(response map[string]any) map[string]any {
 		}
 		message["tool_calls"] = toolCalls
 	}
-	finishReason := "stop"
-	if len(extracted.ToolCalls) > 0 {
-		finishReason = "tool_calls"
-	}
-	if status, _ := response["status"].(string); status == "incomplete" {
-		if details, ok := response["incomplete_details"].(map[string]any); ok {
-			if reason, _ := details["reason"].(string); reason == "max_output_tokens" || reason == "length" {
-				finishReason = "length"
-			}
-		} else {
-			finishReason = "length"
-		}
-	}
+	finishReason := chatFinishReason(response, len(extracted.ToolCalls) > 0)
 	id, _ := response["id"].(string)
 	if id == "" {
 		id = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
