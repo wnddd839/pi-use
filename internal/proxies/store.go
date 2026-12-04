@@ -78,16 +78,22 @@ func RedactSecrets(message string, secrets ...string) string {
 			continue
 		}
 		masked := MaskSubscriptionURL(secret)
-		if strings.Contains(secret, "://") && !strings.Contains(masked, "://") {
-			masked = "[redacted]"
-		}
 		if proxy, err := egress.Parse(secret); err == nil && proxy != nil {
 			masked = egress.Mask(secret)
-			if proxy.Pass != "" {
-				message = strings.ReplaceAll(message, proxy.Pass, "[redacted]")
-			}
 		}
 		message = strings.ReplaceAll(message, secret, masked)
+		if proxy, err := egress.Parse(secret); err == nil && proxy != nil && proxy.Pass != "" {
+			message = strings.ReplaceAll(message, proxy.Pass, "[redacted]")
+		}
+		if u, err := url.Parse(secret); err == nil {
+			for _, values := range u.Query() {
+				for _, value := range values {
+					if value != "" {
+						message = strings.ReplaceAll(message, value, "[redacted]")
+					}
+				}
+			}
+		}
 	}
 	if len(message) > 240 {
 		message = message[:240]
