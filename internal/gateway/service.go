@@ -214,7 +214,7 @@ type ProxyInput struct {
 // internally forced through the upstream SSE protocol and aggregated.
 func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, input ProxyInput) {
 	var payload map[string]any
-	if err := json.Unmarshal(input.Body, &payload); err != nil {
+	if err := json.Unmarshal(input.Body, &payload); err != nil || payload == nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "request body must be a JSON object")
 		return
 	}

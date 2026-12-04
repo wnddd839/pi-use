@@ -300,3 +300,20 @@ func TestStreamingNeverFailsOverAfterCommit(t *testing.T) {
 		t.Fatalf("partial upstream event was not forwarded before EOF:\n%s", recorder.Body.String())
 	}
 }
+
+func TestResponsesRejectsJSONNullAsNonObject(t *testing.T) {
+	var hits atomic.Int32
+	service, accountPool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	addGatewayAccount(t, accountPool, "null@example.com", "access-null")
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(context.Background(), recorder, ProxyInput{Body: []byte(`null`)})
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("null request reached upstream %d times", hits.Load())
+	}
+}
