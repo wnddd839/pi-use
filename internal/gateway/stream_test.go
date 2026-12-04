@@ -183,3 +183,15 @@ func TestAggregateResponsesStreamReturnsTerminalObject(t *testing.T) {
 		t.Fatal("expected missing-terminal error")
 	}
 }
+
+func TestPassThroughEOFBeforeTerminalIsAnError(t *testing.T) {
+	stream := sseFrame(t, "response.output_text.delta", map[string]any{"type": "response.output_text.delta", "delta": "partial"})
+	recorder := httptest.NewRecorder()
+	err := StreamResponsesPassThrough(context.Background(), recorder, io.NopCloser(strings.NewReader(stream)), 0)
+	if err == nil || !strings.Contains(err.Error(), "terminal response event") {
+		t.Fatalf("expected missing-terminal error, got %v", err)
+	}
+	if !strings.Contains(recorder.Body.String(), "response.output_text.delta") {
+		t.Fatalf("partial event was not written before the error: %q", recorder.Body.String())
+	}
+}

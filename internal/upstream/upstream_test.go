@@ -139,3 +139,12 @@ func TestSSEScannerHandlesHugeLinesMultilineAndEOF(t *testing.T) {
 		t.Fatalf("expected EOF, got %v", err)
 	}
 }
+
+func TestServerSuppliedShortRetryAfterOverridesDefaultCooldown(t *testing.T) {
+	err := ClassifyHTTP(http.StatusTooManyRequests, []byte(`{"error":"rate limited"}`), http.Header{"Retry-After": []string{"2"}})
+	now := time.Now()
+	until := err.CooldownUntil(now)
+	if delta := until.Sub(now); delta < time.Second || delta > 3*time.Second {
+		t.Fatalf("Retry-After cooldown delta=%s, want about 2s", delta)
+	}
+}

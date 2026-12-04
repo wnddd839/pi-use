@@ -124,7 +124,7 @@ func StreamResponsesPassThrough(ctx context.Context, w http.ResponseWriter, body
 			}
 			if result.err != nil {
 				if errors.Is(result.err, io.EOF) {
-					return nil
+					return errors.New("gateway: upstream stream ended before a terminal response event")
 				}
 				return result.err
 			}
@@ -169,7 +169,7 @@ func StreamChatCompletion(ctx context.Context, w http.ResponseWriter, body io.Re
 			}
 			if result.err != nil {
 				if errors.Is(result.err, io.EOF) {
-					return nil
+					return errors.New("gateway: upstream stream ended before a terminal response event")
 				}
 				return result.err
 			}

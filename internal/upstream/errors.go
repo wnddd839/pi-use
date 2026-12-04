@@ -164,10 +164,12 @@ func (e *Error) CooldownUntil(now time.Time) time.Time {
 		return now
 	}
 	until := now.Add(fallback)
-	if e.RetryAfter > 0 && now.Add(e.RetryAfter).After(until) {
+	serverSupplied := false
+	if e.RetryAfter > 0 {
 		until = now.Add(e.RetryAfter)
+		serverSupplied = true
 	}
-	if e.ResetAt.After(now) && e.ResetAt.After(until) {
+	if e.ResetAt.After(now) && (!serverSupplied || e.ResetAt.After(until)) {
 		until = e.ResetAt
 	}
 	return until

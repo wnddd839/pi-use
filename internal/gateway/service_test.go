@@ -243,3 +243,60 @@ func TestProxyChatCompletionsNonStreamEndToEnd(t *testing.T) {
 		t.Fatalf("chat content incorrect: %+v", choice)
 	}
 }
+
+func TestNonStreamTruncatedUpstreamFailsOverBeforeCommit(t *testing.T) {
+	var hits atomic.Int32
+	service, accountPool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		hit := hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if hit == 1 {
+			_, _ = w.Write([]byte("event: response.output_text.delta\ndata: {\"delta\":\"partial\"}\n\n"))
+			return
+		}
+		_, _ = w.Write([]byte(finalSSE(simpleResponse("resp_retry", "recovered"))))
+	})
+	addGatewayAccount(t, accountPool, "truncate-a@example.com", "access-truncate-a")
+	addGatewayAccount(t, accountPool, "truncate-b@example.com", "access-truncate-b")
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(context.Background(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello"}`), SessionID: "truncated-conversation"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("upstream hits=%d, want truncated stream plus failover", hits.Load())
+	}
+	if !strings.Contains(recorder.Body.String(), "resp_retry") {
+		t.Fatalf("failover response missing: %s", recorder.Body.String())
+	}
+	transientCooled := 0
+	for _, account := range accountPool.List() {
+		if account.CooldownSource == "upstream" && account.Stats.TransientFailures == 1 {
+			transientCooled++
+		}
+	}
+	if transientCooled != 1 {
+		t.Fatalf("transient-cooled accounts=%d, want 1", transientCooled)
+	}
+}
+
+func TestStreamingNeverFailsOverAfterCommit(t *testing.T) {
+	var hits atomic.Int32
+	service, accountPool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: response.output_text.delta\ndata: {\"delta\":\"partial\"}\n\n"))
+	})
+	addGatewayAccount(t, accountPool, "stream-a@example.com", "access-stream-a")
+	addGatewayAccount(t, accountPool, "stream-b@example.com", "access-stream-b")
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(context.Background(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello","stream":true}`)})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("stream status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("stream retried after downstream commit: hits=%d", hits.Load())
+	}
+	if !strings.Contains(recorder.Body.String(), "response.output_text.delta") {
+		t.Fatalf("partial upstream event was not forwarded before EOF:\n%s", recorder.Body.String())
+	}
+}

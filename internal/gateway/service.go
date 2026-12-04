@@ -86,8 +86,18 @@ func (s *Service) cooldownAndRecord(accountID string, upstreamErr *upstream.Erro
 // downstream bytes have been written. Client errors are returned separately so
 // callers can forward them verbatim without failover.
 func (s *Service) openResponsesStream(ctx context.Context, payload []byte, sessionID, clientRequestID string) openResult {
+	budget := s.RetryBudget
+	return s.openResponsesStreamWithBudget(ctx, payload, sessionID, clientRequestID, &budget)
+}
+
+// openResponsesStreamWithBudget is openResponsesStream with a caller-owned
+// attempt budget. Non-streaming aggregation can therefore count a truncated
+// upstream stream against the same transport retry budget instead of restarting
+// the budget for every failover stage.
+func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []byte, sessionID, clientRequestID string, budget *int) openResult {
 	var lastErr error
-	for attempt := 0; attempt < s.RetryBudget; attempt++ {
+	for *budget > 0 {
+		*budget = *budget - 1
 		account, err := s.Pool.Acquire(sessionID)
 		if err != nil {
 			return openResult{err: err}
@@ -152,6 +162,47 @@ func (s *Service) openResponsesStream(ctx context.Context, payload []byte, sessi
 	return openResult{err: lastErr}
 }
 
+type aggregateOutcome struct {
+	result    AggregateResult
+	clientErr *upstream.Error
+	err       error
+}
+
+// aggregateResponses opens the forced-upstream-streaming Responses call and
+// retries a truncated or malformed stream while downstream is still completely
+// uncommitted. Once a terminal response object is available, token usage and
+// success are recorded exactly once for the account that produced it.
+func (s *Service) aggregateResponses(ctx context.Context, payload []byte, sessionID, clientRequestID string) aggregateOutcome {
+	budget := s.RetryBudget
+	var lastErr error
+	for budget > 0 {
+		opened := s.openResponsesStreamWithBudget(ctx, payload, sessionID, clientRequestID, &budget)
+		if opened.clientErr != nil {
+			return aggregateOutcome{clientErr: opened.clientErr}
+		}
+		if opened.err != nil {
+			return aggregateOutcome{err: opened.err}
+		}
+		aggregated, err := AggregateResponsesStream(ctx, opened.response.Body)
+		if err == nil {
+			recordUsage(s.Pool, opened.account.ID, aggregated.Response)
+			s.Pool.RecordSuccess(opened.account.ID, 0)
+			return aggregateOutcome{result: aggregated}
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return aggregateOutcome{err: ctxErr}
+		}
+		streamErr := upstream.TransportError(err)
+		s.Pool.RecordFailure(opened.account.ID, "transient", 0, 0, err.Error())
+		s.Pool.SetCooldown(opened.account.ID, "upstream", streamErr.CooldownUntil(s.now()), err.Error())
+		lastErr = streamErr
+	}
+	if lastErr == nil {
+		lastErr = errors.New("gateway: upstream retry budget exhausted")
+	}
+	return aggregateOutcome{err: lastErr}
+}
+
 // ProxyInput is a downstream API request plus optional affinity metadata.
 type ProxyInput struct {
 	Body            []byte
@@ -168,32 +219,31 @@ func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, inp
 		return
 	}
 	stream, _ := payload["stream"].(bool)
-	result := s.openResponsesStream(ctx, input.Body, input.SessionID, input.ClientRequestID)
-	if result.clientErr != nil {
-		writeVerbatimUpstreamError(w, result.clientErr)
-		return
-	}
-	if result.err != nil {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "no upstream account could complete the request")
-		return
-	}
 	if stream {
+		result := s.openResponsesStream(ctx, input.Body, input.SessionID, input.ClientRequestID)
+		if result.clientErr != nil {
+			writeVerbatimUpstreamError(w, result.clientErr)
+			return
+		}
+		if result.err != nil {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "no upstream account could complete the request")
+			return
+		}
 		writeSSEHeaders(w)
 		err := StreamResponsesPassThrough(ctx, w, result.response.Body, s.KeepAliveInterval)
 		recordStreamOutcome(s.Pool, result.account.ID, err)
 		return
 	}
-	aggregated, err := AggregateResponsesStream(ctx, result.response.Body)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			s.Pool.RecordFailure(result.account.ID, "transient", 0, 0, err.Error())
-		}
+	aggregated := s.aggregateResponses(ctx, input.Body, input.SessionID, input.ClientRequestID)
+	if aggregated.clientErr != nil {
+		writeVerbatimUpstreamError(w, aggregated.clientErr)
+		return
+	}
+	if aggregated.err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
 		return
 	}
-	recordUsage(s.Pool, result.account.ID, aggregated.Response)
-	s.Pool.RecordSuccess(result.account.ID, 0)
-	writeJSON(w, http.StatusOK, aggregated.Response)
+	writeJSON(w, http.StatusOK, aggregated.result.Response)
 }
 
 // ProxyChatCompletions proxies POST /chat/completions through the official
@@ -210,32 +260,31 @@ func (s *Service) ProxyChatCompletions(ctx context.Context, w http.ResponseWrite
 		return
 	}
 	stream, _ := original["stream"].(bool)
-	result := s.openResponsesStream(ctx, translated, input.SessionID, input.ClientRequestID)
-	if result.clientErr != nil {
-		writeVerbatimUpstreamError(w, result.clientErr)
-		return
-	}
-	if result.err != nil {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "no upstream account could complete the request")
-		return
-	}
 	if stream {
+		result := s.openResponsesStream(ctx, translated, input.SessionID, input.ClientRequestID)
+		if result.clientErr != nil {
+			writeVerbatimUpstreamError(w, result.clientErr)
+			return
+		}
+		if result.err != nil {
+			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "no upstream account could complete the request")
+			return
+		}
 		writeSSEHeaders(w)
 		err := StreamChatCompletion(ctx, w, result.response.Body, s.KeepAliveInterval)
 		recordStreamOutcome(s.Pool, result.account.ID, err)
 		return
 	}
-	aggregated, err := AggregateResponsesStream(ctx, result.response.Body)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			s.Pool.RecordFailure(result.account.ID, "transient", 0, 0, err.Error())
-		}
+	aggregated := s.aggregateResponses(ctx, translated, input.SessionID, input.ClientRequestID)
+	if aggregated.clientErr != nil {
+		writeVerbatimUpstreamError(w, aggregated.clientErr)
+		return
+	}
+	if aggregated.err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
 		return
 	}
-	recordUsage(s.Pool, result.account.ID, aggregated.Response)
-	s.Pool.RecordSuccess(result.account.ID, 0)
-	chat := ResponseObjectToChatCompletion(aggregated.Response)
+	chat := ResponseObjectToChatCompletion(aggregated.result.Response)
 	writeJSON(w, http.StatusOK, chat)
 }
 
