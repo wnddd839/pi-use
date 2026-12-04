@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,6 +22,7 @@ import (
 	"pi-codex/internal/gateway"
 	"pi-codex/internal/oauth"
 	"pi-codex/internal/pool"
+	"pi-codex/internal/proxies"
 	"pi-codex/internal/quota"
 	"pi-codex/internal/server"
 	"pi-codex/internal/upstream"
@@ -27,6 +30,11 @@ import (
 
 func main() {
 	if err := run(); err != nil {
+		if launchedByDoubleClick() {
+			fmt.Fprintf(os.Stderr, "pi-codex: %v\nPress Enter to exit...", err)
+			_, _ = fmt.Scanln()
+			os.Exit(1)
+		}
 		log.Fatal(err)
 	}
 }
@@ -36,10 +44,24 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	generatedKey := false
+	if len(cfg.APIKeys) == 0 {
+		key, keyErr := config.GenerateAPIKey()
+		if keyErr != nil {
+			return keyErr
+		}
+		if _, keyErr = cfg.PersistAPIKeys([]string{key}); keyErr != nil {
+			return keyErr
+		}
+		cfg.APIKeys = []string{key}
+		generatedKey = true
+	}
 	accountPool, err := pool.OpenWithClock(cfg.StatePath, cfg.SessionTTL, time.Now)
 	if err != nil {
 		return fmt.Errorf("open account pool: %w", err)
 	}
+	proxyStore := proxies.Open(filepath.Join(filepath.Dir(cfg.StatePath), "proxies.json"))
+	runtimeCfg := config.NewRuntime(cfg)
 
 	tokenClient := oauth.NewHTTPTokenClient(cfg.TokenURL)
 	oauthManager := oauth.NewManager(oauth.ManagerConfig{
@@ -87,6 +109,8 @@ func run() error {
 		AdminPassword: cfg.AdminPassword,
 		ConfigInfo:    cfg.Public(),
 		MaxBodyBytes:  cfg.MaxBodyBytes,
+		Runtime:       runtimeCfg,
+		Proxies:       proxyStore,
 		CallbackListening: func() bool {
 			return callbackActive.Load()
 		},
@@ -94,7 +118,7 @@ func run() error {
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           server.NewHandler(cfg, gatewayService, adminHandler),
+		Handler:           server.NewHandlerWithRuntime(runtimeCfg, gatewayService, adminHandler),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		// WriteTimeout is deliberately zero: Responses SSE streams are long-lived
@@ -109,13 +133,24 @@ func run() error {
 	if cfg.AdminPassword == "" {
 		log.Printf("pi-codex: WARNING admin API authentication is disabled because PI_CODEX_ADMIN_PASSWORD is empty")
 	}
-	log.Printf("pi-codex: listening on http://%s (state %s)", cfg.ListenAddr, cfg.StatePath)
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		_ = accountPool.Close()
+		return fmt.Errorf("bind %s: %w", cfg.ListenAddr, err)
+	}
+	fmt.Printf("pi-codex ready\n  Admin:     http://%s/admin/\n  API base:  http://%s/v1\n  State:     %s\n  Proxies:   %s\n  Env file:  %s\n", cfg.ListenAddr, cfg.ListenAddr, cfg.StatePath, proxyStore.Path(), cfg.EnvFilePath())
+	if generatedKey {
+		fmt.Printf("  First-run API key generated and saved; view/copy it in Admin > Access & Security.\n")
+	}
+	if launchedByDoubleClick() {
+		openAdminBrowser(cfg.ListenAddr)
+	}
 
 	signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	errCh := make(chan error, 1)
 	go func() {
-		err := httpServer.ListenAndServe()
+		err := httpServer.Serve(listener)
 		if errors.Is(err, http.ErrServerClosed) {
 			err = nil
 		}
