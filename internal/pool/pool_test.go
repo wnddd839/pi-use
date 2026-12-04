@@ -141,6 +141,22 @@ func TestConcurrentEnsureFreshTokenSerializesRotationAndPersists(t *testing.T) {
 	}
 }
 
+func TestRefreshPreservesExistingIDTokenWhenOmitted(t *testing.T) {
+	p := openTestPool(t)
+	id := addTestAccount(t, p, "preserve-id@example.com", time.Now().Add(-time.Minute))
+	before, _ := p.Get(id)
+	refresh := func(ctx context.Context, account AccountSnapshot) (oauth.TokenSet, error) {
+		return oauth.TokenSet{AccessToken: "new-access", RefreshToken: "new-refresh", Scope: oauth.Scope, ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
+	if _, err := p.EnsureFreshToken(context.Background(), id, 3*time.Minute, refresh); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := p.Get(id)
+	if after.IDToken != before.IDToken || after.IDToken == "" {
+		t.Fatalf("refresh erased existing ID token: before=%q after=%q", before.IDToken, after.IDToken)
+	}
+}
+
 func TestConcurrentForceRefreshSameFailedTokenRunsOnce(t *testing.T) {
 	p := openTestPool(t)
 	id := addTestAccount(t, p, "force@example.com", time.Now().Add(time.Hour))

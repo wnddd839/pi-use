@@ -827,7 +827,9 @@ func (p *Pool) refreshSerialized(ctx context.Context, first AccountSnapshot, fai
 	}
 	account.AccessToken = token.AccessToken
 	account.RefreshToken = token.RefreshToken
-	account.IDToken = token.IDToken
+	if token.IDToken != "" {
+		account.IDToken = token.IDToken
+	}
 	if token.Scope != "" {
 		account.Scope = token.Scope
 	}
