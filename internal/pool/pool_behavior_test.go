@@ -55,6 +55,23 @@ func TestAcquireBalancesSkipsCooldownAndPinsSessions(t *testing.T) {
 	}
 }
 
+func TestSetCooldownPersistsControlPlaneState(t *testing.T) {
+	p := openTestPool(t)
+	id := addTestAccount(t, p, "durable-cooldown@example.com", time.Now().Add(time.Hour))
+	until := time.Now().Add(7 * time.Minute).UTC().Truncate(time.Second)
+	if err := p.SetCooldown(id, "quota", until, "quota exhausted"); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenWithClock(p.Path(), time.Hour, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, ok := reopened.Get(id)
+	if !ok || account.CooldownSource != "quota" || !account.CooldownUntil.Equal(until) {
+		t.Fatalf("cooldown did not survive reload: %+v ok=%v", account, ok)
+	}
+}
+
 func TestUpdateQuotaClearsOnlyQuotaCooldown(t *testing.T) {
 	p := openTestPool(t)
 	id := addTestAccount(t, p, "quota@example.com", time.Now().Add(time.Hour))

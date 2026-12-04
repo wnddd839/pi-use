@@ -663,21 +663,24 @@ func (p *Pool) AddTokenUsage(id string, inputTokens, outputTokens int64) {
 }
 
 // SetCooldown puts an account into cooldown until the specified instant.
-func (p *Pool) SetCooldown(id, source string, until time.Time, reason string) {
+// Unlike noisy request counters, cooldowns are control-plane state and are
+// persisted immediately so a restart cannot accidentally reuse an exhausted
+// account before its server-supplied reset time.
+func (p *Pool) SetCooldown(id, source string, until time.Time, reason string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	account, ok := p.accounts[id]
 	if !ok {
-		return
+		return os.ErrNotExist
 	}
 	now := p.now()
 	if !until.After(now) {
-		return
+		return nil
 	}
 	// Keep the strongest (latest) cooldown instead of letting a short generic
 	// cooldown erase a precise quota reset time.
 	if account.CooldownUntil.After(until) {
-		return
+		return nil
 	}
 	account.CooldownUntil = until
 	account.CooldownSource = source
@@ -686,6 +689,7 @@ func (p *Pool) SetCooldown(id, source string, until time.Time, reason string) {
 	}
 	account.CooldownReason = reason
 	account.UpdatedAt = now
+	return p.saveLocked()
 }
 
 // UpdateQuota stores a quota snapshot and applies the specified cooldown rule:
