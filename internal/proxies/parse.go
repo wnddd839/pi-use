@@ -268,10 +268,10 @@ func addLineProxy(line string, out *ParseResult, opts ParseOptions) {
 			return
 		}
 		if scheme == "socks" || scheme == "socks5" {
-			line = "socks5h://" + rest
+			scheme = "socks5h"
 		}
-		if strings.HasPrefix(line, "socks5h://") || strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
-			addCanonical(line, label, out)
+		if scheme == "socks5h" || scheme == "http" || scheme == "https" {
+			addCanonical(scheme+"://"+rest, label, out)
 			return
 		}
 		out.unsupported(scheme)
