@@ -1,0 +1,483 @@
+// Package admin implements the secret-safe management API and embeds the
+// single-file offline admin dashboard.
+package admin
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"pi-codex/internal/egress"
+	"pi-codex/internal/gateway"
+	"pi-codex/internal/oauth"
+	"pi-codex/internal/pool"
+	"pi-codex/internal/quota"
+)
+
+//go:embed index.html
+var indexHTML []byte
+
+// Handler owns all /admin/api endpoints. It is safe for concurrent use.
+type Handler struct {
+	Pool              *pool.Pool
+	OAuth             *oauth.Manager
+	Quota             *quota.Client
+	Gateway           *gateway.Service
+	AdminPassword     string
+	ConfigInfo        map[string]any
+	CallbackListening func() bool
+	MaxBodyBytes      int64
+}
+
+func (h *Handler) maxBodyBytes() int64 {
+	if h.MaxBodyBytes > 0 {
+		return h.MaxBodyBytes
+	}
+	return 32 << 20
+}
+
+// Index serves the embedded single-file UI.
+func (h *Handler) Index(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(indexHTML)
+}
+
+func constantTimeEqual(secret, candidate string) bool {
+	if secret == "" || candidate == "" {
+		return false
+	}
+	secretHash := sha256.Sum256([]byte(secret))
+	candidateHash := sha256.Sum256([]byte(candidate))
+	return subtle.ConstantTimeCompare(secretHash[:], candidateHash[:]) == 1
+}
+
+func (h *Handler) authorized(r *http.Request) bool {
+	if h.AdminPassword == "" {
+		return true
+	}
+	candidates := make([]string, 0, 3)
+	if authorization := r.Header.Get("Authorization"); strings.HasPrefix(authorization, "Bearer ") {
+		candidates = append(candidates, strings.TrimSpace(strings.TrimPrefix(authorization, "Bearer ")))
+	}
+	if value := r.Header.Get("X-Admin-Password"); value != "" {
+		candidates = append(candidates, value)
+	}
+	if _, password, ok := r.BasicAuth(); ok {
+		candidates = append(candidates, password)
+	}
+	allowed := 0
+	for _, candidate := range candidates {
+		if constantTimeEqual(h.AdminPassword, candidate) {
+			allowed = 1
+		}
+	}
+	return allowed == 1
+}
+
+// ServeHTTP handles the API subtree. Authentication is mandatory whenever an
+// admin password is configured; the embedded UI itself is public but inert
+// without that password.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.authorized(r) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="pi-codex-admin"`)
+		writeError(w, http.StatusUnauthorized, "admin authentication required")
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/admin/api")
+	if path == "" {
+		path = "/"
+	}
+	switch {
+	case path == "/overview" && r.Method == http.MethodGet:
+		h.overview(w, r)
+	case path == "/accounts" && r.Method == http.MethodGet:
+		h.accounts(w, r)
+	case path == "/oauth/start" && r.Method == http.MethodPost:
+		h.oauthStart(w, r)
+	case path == "/oauth/status" && r.Method == http.MethodGet:
+		h.oauthStatus(w, r)
+	case path == "/oauth/complete" && r.Method == http.MethodPost:
+		h.oauthComplete(w, r)
+	case path == "/accounts/import" && r.Method == http.MethodPost:
+		h.importAccounts(w, r)
+	case path == "/accounts/export" && r.Method == http.MethodGet:
+		h.exportAccounts(w, r)
+	case path == "/accounts/quota-refresh" && r.Method == http.MethodPost:
+		h.refreshAllQuota(w, r)
+	case strings.HasPrefix(path, "/accounts/"):
+		h.accountAction(w, r, strings.TrimPrefix(path, "/accounts/"))
+	default:
+		writeError(w, http.StatusNotFound, "admin endpoint not found")
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		http.Error(w, "JSON encoding failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(encoded)
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]any{"error": map[string]any{"message": message}})
+}
+
+func (h *Handler) decodeBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	defer func() { _ = r.Body.Close() }()
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, h.maxBodyBytes()))
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func publicAccounts(accountPool *pool.Pool) []pool.PublicAccount {
+	accounts := accountPool.List()
+	out := make([]pool.PublicAccount, 0, len(accounts))
+	for _, account := range accounts {
+		out = append(out, pool.Public(account, egress.Mask(account.Proxy)))
+	}
+	return out
+}
+
+func (h *Handler) overview(w http.ResponseWriter, _ *http.Request) {
+	callbackListening := false
+	if h.CallbackListening != nil {
+		callbackListening = h.CallbackListening()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pool":              h.Pool.Summary(),
+		"accounts":          publicAccounts(h.Pool),
+		"config":            h.ConfigInfo,
+		"hostId":            h.Pool.HostID(),
+		"callbackListening": callbackListening,
+		"time":              time.Now().Format(time.RFC3339Nano),
+	})
+}
+
+func (h *Handler) accounts(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": publicAccounts(h.Pool)})
+}
+
+type oauthStartRequest struct {
+	Label     string `json:"label"`
+	Proxy     string `json:"proxy"`
+	AccountID string `json:"accountId"`
+}
+
+func (h *Handler) oauthStart(w http.ResponseWriter, r *http.Request) {
+	var input oauthStartRequest
+	if err := h.decodeBody(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid OAuth start JSON: "+err.Error())
+		return
+	}
+	if _, err := egress.Parse(input.Proxy); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	session, authorizeURL, err := h.OAuth.Start(input.Label, input.Proxy, input.AccountID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	callbackListening := false
+	if h.CallbackListening != nil {
+		callbackListening = h.CallbackListening()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessionId":         session.ID,
+		"authorizeUrl":      authorizeURL,
+		"callbackListening": callbackListening,
+		"redirectUri":       session.RedirectURI,
+		"expiresAt":         session.ExpiresAt,
+	})
+}
+
+func (h *Handler) oauthStatus(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "missing session id")
+		return
+	}
+	status, ok := h.OAuth.Status(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "OAuth session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+type oauthCompleteRequest struct {
+	SessionID   string `json:"sessionId"`
+	CallbackURL string `json:"callbackUrl"`
+}
+
+func (h *Handler) oauthComplete(w http.ResponseWriter, r *http.Request) {
+	var input oauthCompleteRequest
+	if err := h.decodeBody(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid OAuth completion JSON: "+err.Error())
+		return
+	}
+	status, err := h.OAuth.CompleteCallbackURL(r.Context(), input.SessionID, input.CallbackURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (h *Handler) accountAction(w http.ResponseWriter, r *http.Request, remainder string) {
+	parts := strings.Split(strings.Trim(remainder, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeError(w, http.StatusNotFound, "account endpoint not found")
+		return
+	}
+	id, err := url.PathUnescape(parts[0])
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account id")
+		return
+	}
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodPatch:
+			h.patchAccount(w, r, id)
+		case http.MethodDelete:
+			h.deleteAccount(w, r, id)
+		default:
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		}
+		return
+	}
+	if len(parts) != 2 || r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	switch parts[1] {
+	case "enable":
+		h.setAccountEnabled(w, id, true)
+	case "disable":
+		h.setAccountEnabled(w, id, false)
+	case "quota":
+		h.refreshOneQuota(w, r, id)
+	case "test":
+		h.testAccount(w, r, id)
+	default:
+		writeError(w, http.StatusNotFound, "account action not found")
+	}
+}
+
+func (h *Handler) setAccountEnabled(w http.ResponseWriter, id string, enabled bool) {
+	if err := h.Pool.SetEnabled(id, enabled); err != nil {
+		writeError(w, http.StatusNotFound, "account not found")
+		return
+	}
+	account, _ := h.Pool.Get(id)
+	writeJSON(w, http.StatusOK, map[string]any{"account": pool.Public(account, egress.Mask(account.Proxy))})
+}
+
+func (h *Handler) deleteAccount(w http.ResponseWriter, _ *http.Request, id string) {
+	if err := h.Pool.Remove(id); err != nil {
+		writeError(w, http.StatusNotFound, "account not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func decodeOptionalString(raw json.RawMessage) (*string, error) {
+	if string(raw) == "null" {
+		empty := ""
+		return &empty, nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, err
+	}
+	return &value, nil
+}
+
+func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string) {
+	if _, ok := h.Pool.Get(id); !ok {
+		writeError(w, http.StatusNotFound, "account not found")
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := h.decodeBody(w, r, &fields); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account patch JSON: "+err.Error())
+		return
+	}
+	var patch pool.PatchFields
+	if raw, present := fields["label"]; present {
+		value, err := decodeOptionalString(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "label must be a string")
+			return
+		}
+		patch.Label = value
+	}
+	if raw, present := fields["proxy"]; present {
+		value, err := decodeOptionalString(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "proxy must be a string")
+			return
+		}
+		if _, err := egress.Parse(*value); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		patch.Proxy = value
+	}
+	if raw, present := fields["webSessionToken"]; present {
+		value, err := decodeOptionalString(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "webSessionToken must be a string")
+			return
+		}
+		if strings.TrimSpace(*value) == "" {
+			empty := ""
+			patch.WebSessionToken = &empty
+			patch.WebAccountID = &empty
+		} else {
+			parsed, err := quota.ParseWebTokenInput(*value)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			patch.WebSessionToken = &parsed.AccessToken
+			if parsed.AccountID != "" {
+				patch.WebAccountID = &parsed.AccountID
+			}
+		}
+	}
+	for _, key := range []string{"webAccountId", "webAccountID", "web_account_id"} {
+		if raw, present := fields[key]; present {
+			value, err := decodeOptionalString(raw)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "webAccountId must be a string")
+				return
+			}
+			patch.WebAccountID = value
+		}
+	}
+	if err := h.Pool.Patch(id, patch); err != nil {
+		writeError(w, http.StatusNotFound, "account not found")
+		return
+	}
+	account, _ := h.Pool.Get(id)
+	writeJSON(w, http.StatusOK, map[string]any{"account": pool.Public(account, egress.Mask(account.Proxy))})
+}
+
+func (h *Handler) webTokenForAccount(account pool.AccountSnapshot) (quota.WebToken, error) {
+	raw := strings.TrimSpace(account.WebSessionToken)
+	if raw == "" {
+		return quota.WebToken{}, errors.New("account has no web session token")
+	}
+	if strings.HasPrefix(raw, "{") {
+		return quota.ParseWebTokenInput(raw)
+	}
+	token := quota.WebToken{AccessToken: raw, AccountID: account.WebAccountID, Email: account.Email}
+	return token, nil
+}
+
+func (h *Handler) refreshQuotaForAccount(ctxAccount pool.AccountSnapshot, r *http.Request) error {
+	token, err := h.webTokenForAccount(ctxAccount)
+	if err != nil {
+		return err
+	}
+	snapshot, err := h.Quota.Fetch(r.Context(), token, ctxAccount.Proxy)
+	if err != nil {
+		return err
+	}
+	return h.Pool.UpdateQuota(ctxAccount.ID, snapshot)
+}
+
+func (h *Handler) refreshOneQuota(w http.ResponseWriter, r *http.Request, id string) {
+	account, ok := h.Pool.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if err := h.refreshQuotaForAccount(account, r); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	updated, _ := h.Pool.Get(id)
+	writeJSON(w, http.StatusOK, map[string]any{"account": pool.Public(updated, egress.Mask(updated.Proxy))})
+}
+
+func (h *Handler) refreshAllQuota(w http.ResponseWriter, r *http.Request) {
+	accounts := h.Pool.List()
+	results := make([]map[string]any, 0, len(accounts))
+	refreshed := 0
+	for _, account := range accounts {
+		if account.WebSessionToken == "" {
+			continue
+		}
+		entry := map[string]any{"accountId": account.ID}
+		if err := h.refreshQuotaForAccount(account, r); err != nil {
+			entry["ok"] = false
+			entry["error"] = err.Error()
+		} else {
+			entry["ok"] = true
+			refreshed++
+		}
+		results = append(results, entry)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"refreshed": refreshed, "results": results})
+}
+
+func (h *Handler) testAccount(w http.ResponseWriter, r *http.Request, id string) {
+	if _, ok := h.Pool.Get(id); !ok {
+		writeError(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if err := h.Gateway.TestAccount(r.Context(), id); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accountId": id})
+}
+
+func (h *Handler) importAccounts(w http.ResponseWriter, r *http.Request) {
+	defer func() { _ = r.Body.Close() }()
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.maxBodyBytes()))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "read import body: "+err.Error())
+		return
+	}
+	result, err := h.Pool.ImportAccounts(body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
+	full := r.URL.Query().Get("full") == "true" || r.URL.Query().Get("full") == "1"
+	body, err := h.Pool.Export(full)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	filename := "pi-codex-accounts-sanitized.json"
+	if full {
+		filename = "pi-codex-accounts-full-backup.json"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}

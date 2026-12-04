@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pi-codex</title>
+<style>
+:root{
+  color-scheme:light;
+  --bg:#f5f6f2; --panel:#fffefa; --panel2:#eef0e8; --text:#17211c; --muted:#68746d;
+  --line:#dce1d8; --accent:#126c52; --accent2:#0e5541; --danger:#b3261e; --warn:#9b5d00;
+  --ok:#18794e; --shadow:0 18px 50px rgba(27,40,32,.08); --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+[data-theme=dark]{
+  color-scheme:dark;
+  --bg:#0c1110; --panel:#121917; --panel2:#18211e; --text:#e6eee9; --muted:#8fa099;
+  --line:#26332e; --accent:#45c596; --accent2:#75d9b3; --danger:#ff766b; --warn:#ffc36b;
+  --ok:#5ed39b; --shadow:0 18px 55px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);font-family:var(--sans)}
+body{background-image:radial-gradient(circle at 15% 0%,color-mix(in srgb,var(--accent) 9%,transparent),transparent 34rem)}
+button,input,textarea,select{font:inherit;color:inherit}
+button{border:0;border-radius:10px;padding:.62rem .86rem;background:var(--panel2);cursor:pointer;font-weight:650;transition:transform .12s,background .12s,opacity .12s}
+button:hover{transform:translateY(-1px)}
+button:disabled{opacity:.45;cursor:not-allowed;transform:none}
+button.primary{background:var(--accent);color:white}
+[data-theme=dark] button.primary{color:#06110d}
+button.danger{background:color-mix(in srgb,var(--danger) 14%,var(--panel2));color:var(--danger)}
+button.ghost{background:transparent;border:1px solid var(--line)}
+input,textarea{width:100%;border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:.68rem .78rem;outline:none}
+textarea{font-family:var(--mono);min-height:7rem;resize:vertical}
+input:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent)}
+label{display:grid;gap:.35rem;font-size:.82rem;font-weight:700;color:var(--muted)}
+code,.mono{font-family:var(--mono)}
+a{color:var(--accent)}
+.shell{width:min(1440px,calc(100% - 32px));margin:0 auto;padding:24px 0 52px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:22px}
+.brand{display:flex;align-items:center;gap:.85rem}
+.logo{width:42px;height:42px;border-radius:13px;background:linear-gradient(145deg,var(--accent),#0b3026);display:grid;place-items:center;color:white;font-weight:900;box-shadow:var(--shadow)}
+[data-theme=dark] .logo{color:#05110d}
+h1{font-size:1.25rem;margin:0;letter-spacing:-.02em}
+.subtitle{font-size:.82rem;color:var(--muted);margin-top:.15rem}
+.top-actions{display:flex;gap:.5rem;align-items:center}
+.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}
+.card{background:color-mix(in srgb,var(--panel) 94%,transparent);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);padding:18px}
+.card h2{font-size:.95rem;margin:0 0 14px;letter-spacing:.01em}
+.span3{grid-column:span 3}.span4{grid-column:span 4}.span5{grid-column:span 5}.span6{grid-column:span 6}.span7{grid-column:span 7}.span8{grid-column:span 8}.span12{grid-column:span 12}
+.stat{padding:4px 0}
+.stat .value{font-size:2rem;font-weight:800;letter-spacing:-.04em}
+.stat .label{font-size:.78rem;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.08em}
+.formrow{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.stack{display:grid;gap:12px}
+.inline{display:flex;gap:.55rem;align-items:center;flex-wrap:wrap}
+.notice{border:1px solid color-mix(in srgb,var(--warn) 35%,var(--line));background:color-mix(in srgb,var(--warn) 9%,var(--panel));border-radius:12px;padding:.8rem;color:var(--muted);font-size:.86rem}
+.errorbox{display:none;border:1px solid color-mix(in srgb,var(--danger) 40%,var(--line));background:color-mix(in srgb,var(--danger) 10%,var(--panel));color:var(--danger);border-radius:12px;padding:.75rem;margin-bottom:14px;font-size:.88rem;white-space:pre-wrap}
+.auth{max-width:520px;margin:10vh auto 0}
+.auth .card{padding:28px}
+.oauth-url{word-break:break-all;font-size:.78rem;background:var(--panel2);border-radius:10px;padding:.7rem;max-height:7rem;overflow:auto}
+.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:14px}
+table{border-collapse:collapse;width:100%;min-width:1080px;background:var(--panel)}
+th,td{padding:.72rem .75rem;text-align:left;border-bottom:1px solid var(--line);vertical-align:middle;font-size:.85rem}
+th{font-size:.72rem;color:var(--muted);text-transform:uppercase;letter-spacing:.07em;background:var(--panel2);position:sticky;top:0;z-index:1}
+tr:last-child td{border-bottom:0}
+.badge{display:inline-flex;align-items:center;gap:.3rem;border-radius:999px;padding:.22rem .52rem;font-size:.72rem;font-weight:800;background:var(--panel2);color:var(--muted)}
+.badge.ok{background:color-mix(in srgb,var(--ok) 15%,var(--panel2));color:var(--ok)}
+.badge.bad{background:color-mix(in srgb,var(--danger) 14%,var(--panel2));color:var(--danger)}
+.badge.warn{background:color-mix(in srgb,var(--warn) 15%,var(--panel2));color:var(--warn)}
+.quota{min-width:130px}
+.meter{height:7px;border-radius:99px;background:var(--panel2);overflow:hidden;margin-top:5px}
+.meter i{display:block;height:100%;background:var(--accent);border-radius:inherit}
+.small{font-size:.76rem;color:var(--muted)}
+.actions{display:flex;gap:.35rem;flex-wrap:wrap}
+.actions button{padding:.38rem .5rem;border-radius:8px;font-size:.76rem}
+.drawer{display:none;position:fixed;inset:0;background:rgba(0,0,0,.38);z-index:20;justify-content:flex-end}
+.drawer.open{display:flex}
+.drawerpanel{width:min(560px,100%);height:100%;overflow:auto;background:var(--bg);padding:22px;border-left:1px solid var(--line)}
+.drawerpanel h2{margin-top:0}
+.toast{position:fixed;right:18px;bottom:18px;z-index:30;display:grid;gap:8px}
+.toast div{background:var(--text);color:var(--bg);border-radius:10px;padding:.7rem .9rem;box-shadow:var(--shadow);font-size:.86rem}
+.hidden{display:none!important}
+@media(max-width:980px){.span3,.span4,.span5,.span6,.span7,.span8{grid-column:span 12}.top{align-items:flex-start;flex-direction:column}.formrow{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:no-preference){.card{animation:rise .35s ease both}@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}}
+</style>
+</head>
+<body>
+<div id="auth" class="auth hidden">
+  <div class="card stack">
+    <div class="brand"><div class="logo">π</div><div><h1>pi-codex admin</h1><div class="subtitle">Enter the admin password to manage this instance.</div></div></div>
+    <label>Admin password<input id="password" type="password" autocomplete="current-password" placeholder="PI_CODEX_ADMIN_PASSWORD"></label>
+    <button class="primary" onclick="savePassword()">Unlock dashboard</button>
+    <div class="small">The password is stored only in this browser tab's session storage and sent as a bearer token.</div>
+  </div>
+</div>
+
+<main id="app" class="shell hidden">
+  <div class="top">
+    <div class="brand"><div class="logo">π</div><div><h1>pi-codex</h1><div class="subtitle">ChatGPT subscription pool · official SIWC OpenAI gateway</div></div></div>
+    <div class="top-actions">
+      <button class="ghost" onclick="toggleTheme()">Theme</button>
+      <button class="ghost" onclick="refreshAll()">Refresh</button>
+      <button class="ghost" onclick="exportAccounts(false)">Export sanitized</button>
+      <button class="danger" onclick="exportAccounts(true)">Export full backup</button>
+    </div>
+  </div>
+  <div id="error" class="errorbox"></div>
+
+  <section class="grid" style="margin-bottom:16px">
+    <div class="card span3 stat"><div class="label">Accounts</div><div id="statTotal" class="value">0</div></div>
+    <div class="card span3 stat"><div class="label">Enabled</div><div id="statEnabled" class="value">0</div></div>
+    <div class="card span3 stat"><div class="label">Healthy</div><div id="statHealthy" class="value">0</div></div>
+    <div class="card span3 stat"><div class="label">Cooling down</div><div id="statCooling" class="value">0</div></div>
+  </section>
+
+  <section class="grid" style="margin-bottom:16px">
+    <div class="card span5 stack">
+      <h2>Add account with Sign in with ChatGPT</h2>
+      <div class="formrow">
+        <label>Label<input id="oauthLabel" placeholder="Personal Plus"></label>
+        <label>Proxy (optional)<input id="oauthProxy" placeholder="socks5h://127.0.0.1:1080"></label>
+      </div>
+      <div class="inline">
+        <button class="primary" onclick="startOAuth()">Start OAuth sign-in</button>
+        <span id="callbackState" class="badge">callback listener unknown</span>
+      </div>
+      <div id="oauthBox" class="stack hidden">
+        <div class="small">1. Open the authorize URL and finish sign-in. 2. If the loopback listener is unavailable, paste the final redirect URL below.</div>
+        <div class="oauth-url mono" id="authorizeUrl"></div>
+        <div class="inline"><a id="authorizeLink" target="_blank" rel="noreferrer" href="#">Open authorize URL</a><span class="small mono" id="oauthSession"></span></div>
+        <label>Paste callback URL manually<textarea id="manualCallback" placeholder="http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=oaiapp_..."></textarea></label>
+        <div class="inline"><button onclick="completeOAuth()">Complete manually</button><span id="oauthStatus" class="badge">pending</span></div>
+      </div>
+    </div>
+    <div class="card span7 stack">
+      <h2>Import accounts</h2>
+      <label>Accounts JSON<textarea id="importJson" placeholder='[{"label":"Backup account","email":"...","accessToken":"..."}]'></textarea></label>
+      <div class="inline"><button onclick="importAccounts()">Import batch</button><span class="small">Deduplicates by OpenAI subject, ChatGPT account ID, email, or account ID. Full backups round-trip.</span></div>
+      <div class="notice"><b>Security:</b> account listings only expose token suffix hints. Raw access, refresh, and web session tokens are never returned by the admin API except in an authenticated full backup export.</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="inline" style="justify-content:space-between;margin-bottom:12px">
+      <h2 style="margin:0">Account pool</h2>
+      <div class="inline"><button onclick="refreshQuotaAll()">Refresh all quota</button><button onclick="loadAccounts()">Reload</button></div>
+    </div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Account</th><th>Status</th><th>Quota</th><th>Cooldown</th><th>Usage / errors</th><th>Proxy</th><th>Actions</th></tr></thead>
+      <tbody id="accounts"><tr><td colspan="7" class="small">Loading…</td></tr></tbody>
+    </table></div>
+  </section>
+</main>
+
+<div id="drawer" class="drawer">
+  <div class="drawerpanel stack">
+    <div class="inline" style="justify-content:space-between"><h2>Edit account</h2><button class="ghost" onclick="closeDrawer()">Close</button></div>
+    <input id="editId" type="hidden">
+    <label>Label<input id="editLabel"></label>
+    <label>Proxy<input id="editProxy" placeholder="http://user:pass@host:8080 or socks5h://host:1080"></label>
+    <label>ChatGPT web session token or /api/auth/session JSON<textarea id="editWebToken" placeholder="Paste raw accessToken JWT or the full session JSON"></textarea></label>
+    <label>Web account ID (optional)<input id="editWebAccountId" placeholder="usually extracted automatically"></label>
+    <div class="inline"><button class="primary" onclick="saveAccountPatch()">Save changes</button><button onclick="refreshQuotaOne()">Refresh quota</button></div>
+    <div class="small">Paste the JSON shown at chatgpt.com/api/auth/session while logged in. Only the accessToken and account.id are stored.</div>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const state={accounts:[],oauthTimer:null,sessionId:null};
+function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function toast(text){const node=document.createElement('div');node.textContent=text;$('toast').appendChild(node);setTimeout(()=>node.remove(),4200)}
+function showError(err){$('error').style.display='block';$('error').textContent=String(err&&err.message||err||'Unknown error')}
+function clearError(){$('error').style.display='none';$('error').textContent=''}
+function password(){return sessionStorage.getItem('piCodexAdminPassword')||''}
+function savePassword(){sessionStorage.setItem('piCodexAdminPassword',$('password').value);$('password').value='';boot()}
+async function api(path,options={}){
+  const headers=Object.assign({},options.headers||{});
+  if(password())headers.Authorization='Bearer '+password();
+  if(options.body&&!headers['Content-Type'])headers['Content-Type']='application/json';
+  const response=await fetch(path,Object.assign({},options,{headers}));
+  if(response.status===401){showAuth();throw new Error('Admin authentication required')}
+  const type=response.headers.get('content-type')||'';
+  const body=type.includes('json')?await response.json():await response.text();
+  if(!response.ok){throw new Error(body&&body.error&&body.error.message||body||('HTTP '+response.status))}
+  return body;
+}
+function showAuth(){$('auth').classList.remove('hidden');$('app').classList.add('hidden')}
+function showApp(){$('auth').classList.add('hidden');$('app').classList.remove('hidden')}
+function toggleTheme(){const current=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=current;localStorage.setItem('piCodexTheme',current)}
+function fmtTime(v){if(!v||v.startsWith('0001-'))return '—';const d=new Date(v);return Number.isNaN(d.getTime())?'—':d.toLocaleString()}
+function fmtPct(v){return typeof v==='number'?Math.round(v)+'%':'—'}
+function quotaHtml(account){
+  if(!account.quota)return '<span class="small">not measured</span>';
+  const remaining=Math.max(0,Math.min(100,account.quota.remaining_percent??0));
+  const color=remaining<15?'var(--danger)':remaining<45?'var(--warn)':'var(--accent)';
+  return `<div class="quota"><b>${Math.round(remaining)}%</b> <span class="small">${esc(account.quota.plan_type||'')}</span></div><div class="meter"><i style="width:${remaining}%;background:${color}"></i></div>`;
+}
+function statusHtml(account){
+  if(!account.enabled)return '<span class="badge bad">disabled</span>';
+  if(account.cooldownUntil&&new Date(account.cooldownUntil)>new Date())return '<span class="badge warn">cooldown</span>';
+  return '<span class="badge ok">ready</span>';
+}
+function cooldownHtml(account){
+  if(!account.cooldownUntil||!(new Date(account.cooldownUntil)>new Date()))return '<span class="small">—</span>';
+  return `<span class="badge warn">${esc(account.cooldownSource||'cooldown')}</span><div class="small">${fmtTime(account.cooldownUntil)}</div><div class="small">${esc(account.cooldownReason||'')}</div>`;
+}
+function statsHtml(account){
+  const s=account.stats||{};
+  return `<div>req <b>${s.requests||0}</b> · ok <b>${s.successes||0}</b> · fail <b>${s.failures||0}</b></div><div class="small">tokens ${s.inputTokens||0} in / ${s.outputTokens||0} out</div>${s.lastError?`<div class="small" style="color:var(--danger)">${esc(s.lastError)}</div>`:''}`;
+}
+function accountName(a){return a.label||a.email||a.name||a.id}
+function renderAccounts(){
+  const tbody=$('accounts');
+  if(!state.accounts.length){tbody.innerHTML='<tr><td colspan="7" class="small">No accounts yet. Start OAuth sign-in or import a backup.</td></tr>';return}
+  tbody.innerHTML=state.accounts.map(a=>`<tr>
+    <td><b>${esc(accountName(a))}</b><div class="small">${esc(a.email||'')}</div><div class="small mono">${esc(a.id)}</div></td>
+    <td>${statusHtml(a)}<div class="small">expires ${fmtTime(a.tokenExpiresAt)}</div></td>
+    <td>${quotaHtml(a)}</td>
+    <td>${cooldownHtml(a)}</td>
+    <td>${statsHtml(a)}</td>
+    <td><span class="small mono">${esc(a.proxy||'direct')}</span></td>
+    <td><div class="actions">
+      <button data-action="toggle" data-id="${esc(a.id)}">${a.enabled?'Disable':'Enable'}</button>
+      <button data-action="edit" data-id="${esc(a.id)}">Edit</button>
+      <button data-action="quota" data-id="${esc(a.id)}">Quota</button>
+      <button data-action="test" data-id="${esc(a.id)}">Test</button>
+      <button class="danger" data-action="delete" data-id="${esc(a.id)}">Delete</button>
+    </div></td>
+  </tr>`).join('');
+}
+async function refreshAll(){
+  clearError();
+  try{
+    const overview=await api('/admin/api/overview');
+    state.accounts=overview.accounts||[];
+    $('statTotal').textContent=overview.pool?.total??0;
+    $('statEnabled').textContent=overview.pool?.enabled??0;
+    $('statHealthy').textContent=overview.pool?.healthy??0;
+    $('statCooling').textContent=overview.pool?.cooling??0;
+    $('callbackState').textContent=overview.callbackListening?'callback listener active':'manual callback mode';
+    $('callbackState').className='badge '+(overview.callbackListening?'ok':'warn');
+    renderAccounts();
+  }catch(err){showError(err)}
+}
+async function loadAccounts(){try{const data=await api('/admin/api/accounts');state.accounts=data.accounts||[];renderAccounts()}catch(err){showError(err)}}
+async function startOAuth(){
+  clearError();
+  try{
+    const data=await api('/admin/api/oauth/start',{method:'POST',body:JSON.stringify({label:$('oauthLabel').value,proxy:$('oauthProxy').value})});
+    state.sessionId=data.sessionId;
+    $('oauthBox').classList.remove('hidden');
+    $('authorizeUrl').textContent=data.authorizeUrl;
+    $('authorizeLink').href=data.authorizeUrl;
+    $('oauthSession').textContent='session '+data.sessionId;
+    $('oauthStatus').textContent='pending';
+    $('oauthStatus').className='badge warn';
+    window.open(data.authorizeUrl,'_blank','noopener');
+    if(state.oauthTimer)clearInterval(state.oauthTimer);
+    state.oauthTimer=setInterval(pollOAuth,2000);
+  }catch(err){showError(err)}
+}
+async function pollOAuth(){
+  if(!state.sessionId)return;
+  try{
+    const status=await api('/admin/api/oauth/status?id='+encodeURIComponent(state.sessionId));
+    $('oauthStatus').textContent=status.status;
+    $('oauthStatus').className='badge '+(status.status==='completed'?'ok':status.status==='failed'?'bad':'warn');
+    if(status.status==='completed'||status.status==='failed'){
+      clearInterval(state.oauthTimer);state.oauthTimer=null;
+      if(status.status==='completed'){toast('Account connected');await refreshAll()}else if(status.error)showError(status.error)
+    }
+  }catch(err){if(state.oauthTimer)clearInterval(state.oauthTimer);showError(err)}
+}
+async function completeOAuth(){
+  if(!state.sessionId){showError('Start an OAuth session first');return}
+  try{
+    await api('/admin/api/oauth/complete',{method:'POST',body:JSON.stringify({sessionId:state.sessionId,callbackUrl:$('manualCallback').value})});
+    $('oauthStatus').textContent='completed';$('oauthStatus').className='badge ok';
+    toast('Account connected');await refreshAll();
+  }catch(err){showError(err)}
+}
+async function accountAction(action,id){
+  clearError();
+  try{
+    if(action==='toggle'){
+      const account=state.accounts.find(a=>a.id===id);
+      await api(`/admin/api/accounts/${encodeURIComponent(id)}/${account&&account.enabled?'disable':'enable'}`,{method:'POST',body:'{}'});
+    }else if(action==='quota'){
+      await api(`/admin/api/accounts/${encodeURIComponent(id)}/quota`,{method:'POST',body:'{}'});toast('Quota refreshed')
+    }else if(action==='test'){
+      await api(`/admin/api/accounts/${encodeURIComponent(id)}/test`,{method:'POST',body:'{}'});toast('Connectivity test passed')
+    }else if(action==='delete'){
+      if(!confirm('Remove this account and its stored credentials?'))return;
+      await api(`/admin/api/accounts/${encodeURIComponent(id)}`,{method:'DELETE'});toast('Account deleted')
+    }else if(action==='edit'){
+      openEdit(id);return;
+    }
+    await refreshAll();
+  }catch(err){showError(err)}
+}
+function openEdit(id){
+  const account=state.accounts.find(a=>a.id===id);if(!account)return;
+  $('editId').value=id;$('editLabel').value=account.label||'';$('editProxy').value=account.proxy||'';
+  $('editWebToken').value='';$('editWebToken').placeholder=account.hasWebSessionToken?('Existing token '+ (account.webTokenHint||'***')+' — paste to replace'):'Paste raw accessToken JWT or full session JSON';
+  $('editWebAccountId').value=account.webAccountId||'';
+  $('drawer').classList.add('open');
+}
+function closeDrawer(){$('drawer').classList.remove('open')}
+async function saveAccountPatch(){
+  const patch={label:$('editLabel').value,proxy:$('editProxy').value};
+  if($('editWebToken').value.trim())patch.webSessionToken=$('editWebToken').value.trim();
+  if($('editWebAccountId').value.trim())patch.webAccountId=$('editWebAccountId').value.trim();
+  try{await api('/admin/api/accounts/'+encodeURIComponent($('editId').value),{method:'PATCH',body:JSON.stringify(patch)});closeDrawer();toast('Account saved');await refreshAll()}catch(err){showError(err)}
+}
+async function refreshQuotaOne(){
+  try{await api('/admin/api/accounts/'+encodeURIComponent($('editId').value)+'/quota',{method:'POST',body:'{}'});toast('Quota refreshed');await refreshAll()}catch(err){showError(err)}
+}
+async function refreshQuotaAll(){
+  try{const result=await api('/admin/api/accounts/quota-refresh',{method:'POST',body:'{}'});toast('Quota refreshed for '+result.refreshed+' accounts');await refreshAll()}catch(err){showError(err)}
+}
+async function importAccounts(){
+  const text=$('importJson').value.trim();if(!text){showError('Paste accounts JSON first');return}
+  try{const result=await api('/admin/api/accounts/import',{method:'POST',body:text});toast(`Import: ${result.added} added, ${result.updated} updated, ${result.skipped} skipped`);$('importJson').value='';await refreshAll()}catch(err){showError(err)}
+}
+async function exportAccounts(full){
+  if(full&&!confirm('Full backups contain raw access, refresh, and web session tokens. Continue?'))return;
+  try{
+    const response=await fetch('/admin/api/accounts/export?full='+(full?'true':'false'),{headers:{Authorization:'Bearer '+password()}});
+    if(!response.ok)throw new Error('Export failed with HTTP '+response.status);
+    const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');
+    a.href=url;a.download=full?'pi-codex-accounts-full-backup.json':'pi-codex-accounts-sanitized.json';a.click();URL.revokeObjectURL(url);
+  }catch(err){showError(err)}
+}
+$('accounts').addEventListener('click',event=>{
+  const button=event.target.closest('button[data-action]');if(!button)return;
+  accountAction(button.dataset.action,button.dataset.id);
+});
+$('password')?.addEventListener('keydown',event=>{if(event.key==='Enter')savePassword()});
+document.documentElement.dataset.theme=localStorage.getItem('piCodexTheme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');
+function boot(){if(!password()){showAuth();return}showApp();refreshAll()}
+boot();
+</script>
+</body>
+</html>
