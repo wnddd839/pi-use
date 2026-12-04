@@ -84,8 +84,7 @@ func (t *ChatStreamTranslator) Handle(event upstream.SSEEvent) ([][]byte, error)
 				if !state.Announced {
 					state.Announced = true
 					chunks = t.appendRoleChunk(chunks)
-					chunks = append(chunks, t.chunk(nil, nil, nil))
-					chunks[len(chunks)-1] = t.chunk(map[string]any{"tool_calls": []any{toolDelta(state, "")}}, nil, nil)
+					chunks = append(chunks, t.chunk(map[string]any{"tool_calls": []any{toolDelta(state, "")}}, nil, nil))
 				}
 			}
 		}
@@ -195,7 +194,10 @@ func (t *ChatStreamTranslator) chunk(delta map[string]any, finishReason any, usa
 }
 
 func (t *ChatStreamTranslator) toolFor(data map[string]any, item map[string]any) *streamToolState {
-	outputIndex := int(int64FromAny(data["output_index"]))
+	outputIndex := -1
+	if raw, present := data["output_index"]; present {
+		outputIndex = int(int64FromAny(raw))
+	}
 	itemID := stringFrom(data, "item_id")
 	if item != nil {
 		if itemID == "" {

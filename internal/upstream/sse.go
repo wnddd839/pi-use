@@ -60,6 +60,12 @@ func (s *SSEScanner) Next() (SSEEvent, error) {
 		if err != nil && len(line) == 0 {
 			if errors.Is(err, io.EOF) {
 				s.eof = true
+				if seenData || event.Name != "" {
+					if seenData {
+						event.Data = data.String()
+					}
+					return event, nil
+				}
 			}
 			return SSEEvent{}, err
 		}
