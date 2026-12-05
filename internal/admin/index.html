@@ -1654,6 +1654,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
       <label class="field-label" for="password">管理密码</label>
       <input id="password" class="input" type="password" autocomplete="current-password" placeholder="输入管理密码">
     </div>
+    <div id="authError" class="error-inline hidden" role="alert"></div>
     <button type="button" class="btn primary md" onclick="savePassword()">解锁控制台</button>
     <div class="scope-note">密码仅保存在当前浏览器标签页的 sessionStorage 中，通过 Bearer Header 验证。</div>
   </div>
@@ -2222,7 +2223,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
       <!-- Tab 1: 官方 SIWC 登录 + 同会话网页 Token 承接 -->
       <div id="addPaneOAuth" class="stack-md">
         <div id="remoteOAuthNotice" class="notice-bar hidden">
-          <strong>远程服务器部署模式：</strong>OpenAI 官方 SIWC 固定回调到本机 <code>http://127.0.0.1:1455/auth/callback</code>。你在浏览器完成登录后，页面显示「无法访问此网站」属正常现象——直接<strong>复制浏览器地址栏中的完整回调 URL</strong>粘贴到下方提交即可入池。
+          <strong>远程服务器部署模式：</strong>登录后如果浏览器无法打开回调地址，请<strong>复制地址栏中的完整回调 URL</strong>粘贴到下方。
         </div>
         <div id="oauthModalError" class="error-inline hidden" role="alert"></div>
 
@@ -2276,7 +2277,6 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             <div class="row-wrap">
               <a id="authorizeLink" class="btn xs primary" target="_blank" rel="noreferrer" href="#">重新打开授权页</a>
               <button type="button" class="btn xs" onclick="copyAuthorizeUrl()">复制授权链接</button>
-              <button type="button" id="btnToggleManualCb" class="btn xs" onclick="toggleManualCallbackCard()">手动粘贴回调 URL</button>
               <span class="mono muted" id="oauthSession" style="font-size:11px"></span>
             </div>
           </div>
@@ -2288,14 +2288,14 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             <strong style="font-size:12.5px;color:var(--fg)">手动粘贴登录回调 URL</strong>
             <span class="badge warn">远程部署 / 无法自动回调时使用</span>
           </div>
-          <div class="muted" style="line-height:1.55">点上方「第 1 步」完成登录同意后，即使浏览器提示无法连接 <code>127.0.0.1:1455</code>，也请直接复制浏览器地址栏里的完整 URL 粘贴到此处（含 <code>code=</code> 与 <code>state=</code>）。</div>
+          <div class="muted" style="line-height:1.55">完成授权后，如未自动回调，请粘贴浏览器地址栏中的完整 URL。</div>
           <div class="field">
             <label class="field-label" for="manualCallback">完整回调 URL</label>
-            <textarea id="manualCallback" class="textarea" style="min-height:72px" spellcheck="false" placeholder="http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=oaiapp_..." onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter')completeOAuth($('btnCompleteOAuth'))"></textarea>
+            <textarea id="manualCallback" class="textarea" style="min-height:72px" spellcheck="false" placeholder="粘贴浏览器地址栏中的完整回调 URL" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault(); completeOAuth()}"></textarea>
           </div>
           <div class="row-between">
             <span class="muted" style="font-size:11px">支持在关闭弹窗后直接粘贴（自动按 state 匹配会话）</span>
-            <button type="button" id="btnCompleteOAuth" class="btn primary xs" onclick="completeOAuth(this)">提交回调 URL 完成登录</button>
+            <button type="button" id="btnCompleteOAuth" class="btn primary xs" onclick="completeOAuth()">提交回调 URL 完成登录</button>
           </div>
         </div>
 
@@ -2305,14 +2305,14 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             <span style="font-size:12px;font-weight:500;color:var(--fg)" id="webBindTitle">绑定网页额度 Token（绕开 Codex）</span>
             <span id="webBindAccountTag" class="badge ok">已入池</span>
           </div>
-          <div class="muted" style="line-height:1.6">浏览器已处于 ChatGPT 登录态：点击下方打开 <code>chatgpt.com/api/auth/session</code>，按 <strong>Ctrl+A → Ctrl+C</strong> 复制全部内容，粘贴进下方输入框即<strong>自动保存并立即拉取 5 小时 / 7 天额度</strong>。</div>
+          <div class="muted" style="line-height:1.6">打开下方 <code>chatgpt.com/api/auth/session</code>，复制并粘贴全部内容，然后选择仅保存或保存并立即查额度。</div>
           <div class="row-wrap">
             <a class="btn primary xs" href="https://chatgpt.com/api/auth/session" target="_blank" rel="noreferrer">1. 打开 session JSON ↗</a>
             <a class="btn xs" href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer">打开官网用量页 ↗</a>
           </div>
           <div class="field">
             <label class="field-label" for="bindWebInput">2. 粘贴 /api/auth/session JSON、裸 JWT、或官网设置页抓包 cURL</label>
-            <textarea id="bindWebInput" class="textarea" style="min-height:84px" spellcheck="false" placeholder='粘贴 {"accessToken":"eyJ...","account":{"id":"..."}} 或 Bearer JWT 或 Copy as cURL' oninput="onBindWebInputChange()"></textarea>
+            <textarea id="bindWebInput" class="textarea" style="min-height:84px" spellcheck="false" placeholder='粘贴 {"accessToken":"eyJ...","account":{"id":"..."}} 或 Bearer JWT 或 Copy as cURL'></textarea>
           </div>
           <div id="bindWebResult" class="hidden"></div>
           <div class="row-between">
@@ -2343,7 +2343,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             <label class="field-label" for="exportTokenScope">选择导出范围（支持仅导出单个账号）</label>
             <div class="input-copy-row">
               <select id="exportTokenScope" class="select"><option value="">全部账号</option></select>
-              <button type="button" class="btn" onclick="exportTokens($('exportTokenScope').value)">下载登录态 JSON</button>
+              <button type="button" class="btn" onclick="exportTokens($('exportTokenScope').value || undefined)">下载登录态 JSON</button>
             </div>
           </div>
           <form class="stack-sm" onsubmit="importTokens(event)">
@@ -2530,15 +2530,15 @@ const state = {
   generatedSecret: '',
   oauthTimer: null,
   sessionId: null,
+  addFlow: 0,
   oauthCurrentUrl: '',
   webBindAccountId: '',
   webBindSubmitting: false,
-  webBindDebounce: null,
-  webBindLastSubmitted: '',
   openMenuId: null,
   themePickerOpen: false,
   snippetTab: 'codex',
   filter: { q: '', status: 'all', sort: 'default', view: 'cards' },
+  drawerFlow: 0,
   editOriginalWebAccountId: '',
   theme: 'atelier-light',
   uiScale: '1',
@@ -2581,6 +2581,7 @@ function formatApiError(err) {
   return raw;
 }
 function showError(err) {
+  if (err instanceof AdminAuthError) return;
   const msg = formatApiError(err);
   $('errorText').textContent = msg;
   $('error').classList.add('show');
@@ -2591,26 +2592,52 @@ function clearError() {
   $('errorText').textContent = '';
 }
 function password() { return sessionStorage.getItem('piCodexAdminPassword') || ''; }
+let adminAuthGeneration = 0;
+class AdminAuthError extends Error {}
+function setSessionPassword(value) {
+  if (value) sessionStorage.setItem('piCodexAdminPassword', value);
+  else sessionStorage.removeItem('piCodexAdminPassword');
+  adminAuthGeneration++;
+}
 function savePassword() {
-  sessionStorage.setItem('piCodexAdminPassword', $('password').value);
+  setSessionPassword($('password').value);
   $('password').value = '';
+  setAuthError('');
   boot();
 }
 async function api(path, options = {}) {
+  const generation = adminAuthGeneration;
+  const credential = password();
   const headers = Object.assign({}, options.headers || {});
-  if (password()) headers.Authorization = 'Bearer ' + password();
+  if (credential) headers.Authorization = 'Bearer ' + credential;
   if (options.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
   const response = await fetch(path, Object.assign({}, options, { headers }));
-  if (response.status === 401) { showAuth(); throw new Error('需要管理密码验证'); }
+  if (generation !== adminAuthGeneration) throw new AdminAuthError('请求所属的管理会话已更换');
+  if (response.status === 401) {
+    showAuth();
+    setAuthError(credential ? '管理密码无效或已变更，请重新输入。' : '');
+    throw new AdminAuthError('需要管理密码验证');
+  }
   const type = response.headers.get('content-type') || '';
   const body = type.includes('json') ? await response.json() : await response.text();
+  if (generation !== adminAuthGeneration) throw new AdminAuthError('请求所属的管理会话已更换');
   if (!response.ok) {
     throw new Error((body && body.error && body.error.message) || (typeof body === 'string' ? body : '') || ('HTTP ' + response.status));
   }
   return body;
 }
+function setAuthError(message) {
+  $('authError').textContent = message;
+  $('authError').classList.toggle('hidden', !message);
+}
 function showAuth() { $('auth').classList.remove('hidden'); $('app').classList.add('hidden'); }
-function showApp() { $('auth').classList.add('hidden'); $('app').classList.remove('hidden'); }
+function showApp() {
+  setAuthError('');
+  clearError();
+  $('toast').querySelectorAll('.err').forEach(node => node.remove());
+  $('auth').classList.add('hidden');
+  $('app').classList.remove('hidden');
+}
 
 /* ---------- Theme & Scale ---------- */
 function applyTheme(id) {
@@ -3017,14 +3044,14 @@ function renderOverview() {
         };
         rightBlock = '<div class="ov-win-pair">' + miniMeter('5h', win5h) + miniMeter('7d', win7d) + '</div>';
       } else if (wt.state === 'missing') {
-        rightBlock = '<button type="button" class="btn xs primary" onclick="openWebBindModal(\'' + esc(a.id) + '\')">绑定网页 Token</button>';
+        rightBlock = '<button type="button" class="btn xs primary" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">绑定网页 Token</button>';
       } else if (wt.state === 'expired') {
-        rightBlock = '<button type="button" class="btn xs danger" onclick="openWebBindModal(\'' + esc(a.id) + '\')">更新过期 Token</button>';
+        rightBlock = '<button type="button" class="btn xs danger" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">更新过期 Token</button>';
       } else {
-        rightBlock = '<button type="button" class="btn xs" onclick="accountAction(\'quota\',\'' + esc(a.id) + '\')">查询额度</button>';
+        rightBlock = '<button type="button" class="btn xs" data-action="quota" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">查询额度</button>';
       }
       const enableBtn = !a.enabled
-        ? '<button type="button" class="btn xs primary" onclick="accountAction(\'toggle\',\'' + esc(a.id) + '\')">启用</button>'
+        ? '<button type="button" class="btn xs primary" data-action="toggle" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">启用</button>'
         : '';
       return '<div class="kv-row">' +
         '<div style="min-width:0;flex:1">' +
@@ -3376,7 +3403,7 @@ function renderExportAccountSelector() {
   sel.innerHTML = '<option value="">全部账号（共 ' + state.accounts.length + ' 个）</option>' +
     state.accounts.map(a => '<option value="' + esc(a.id) + '"' + (a.id === cur ? ' selected' : '') + '>仅导出：' + esc(accountName(a)) + (a.email && a.label ? ' (' + esc(a.email) + ')' : '') + '</option>').join('');
 }
-async function refreshAll(manual = false) {
+async function refreshAll(manual = false, unlocking = false) {
   clearError();
   try {
     const overview = await api('/admin/api/overview');
@@ -3388,7 +3415,12 @@ async function refreshAll(manual = false) {
     renderExportAccountSelector();
     renderSidebar();
     if (manual) toast('状态已刷新');
-  } catch (err) { showError(err); }
+    return true;
+  } catch (err) {
+    if (unlocking && !(err instanceof AdminAuthError)) setAuthError(formatApiError(err));
+    else showError(err);
+    return false;
+  }
 }
 async function loadAccounts() {
   await refreshAll(true);
@@ -3406,21 +3438,26 @@ function setOAuthModalError(err) {
   el.textContent = formatApiError(err);
   el.classList.remove('hidden');
 }
-function toggleManualCallbackCard(forceOpen) {
-  const card = $('manualCallbackCard');
-  if (!card) return;
-  const show = typeof forceOpen === 'boolean' ? forceOpen : card.classList.contains('hidden');
-  card.classList.toggle('hidden', !show);
-  if (show && $('manualCallback')) setTimeout(() => $('manualCallback').focus(), 40);
+function stopOAuthPolling() {
+  clearInterval(state.oauthTimer);
+  state.oauthTimer = null;
+  state.sessionId = null;
 }
-function openAddModal(tab = 'oauth') {
+function resetAddFlow() {
+  state.addFlow++;
+  stopOAuthPolling();
   state.webBindAccountId = '';
   state.webBindSubmitting = false;
-  state.webBindLastSubmitted = '';
-  if (!state.sessionId) {
-    try { state.sessionId = sessionStorage.getItem('piCodexOAuthSessionId') || null; } catch (_) {}
-  }
-  if (state.webBindDebounce) { clearTimeout(state.webBindDebounce); state.webBindDebounce = null; }
+  $('btnStartOAuth').disabled = false;
+  $('btnStartOAuth').textContent = '第 1 步：开始官方 SIWC 登录';
+  $('btnCompleteOAuth').disabled = false;
+  $('btnCompleteOAuth').textContent = '提交回调 URL 完成登录';
+  $('btnSaveWebToken').disabled = false;
+  $('btnSaveWebToken').textContent = '保存并立即查额度';
+  $('btnSaveWebTokenOnly').disabled = false;
+}
+function openAddModal(tab = 'oauth') {
+  resetAddFlow();
   setOAuthModalError(null);
   $('addAccountModal').classList.add('open');
   $('addModalTitle').textContent = '添加账号至号池';
@@ -3434,19 +3471,15 @@ function openAddModal(tab = 'oauth') {
   $('bindWebResult').classList.add('hidden');
   $('bindWebResult').innerHTML = '';
   $('manualCallback').value = '';
-  const needManual = !isLocalAdminHost() || !(state.overview && state.overview.callbackListening);
   $('remoteOAuthNotice').classList.toggle('hidden', isLocalAdminHost());
-  $('manualCallbackCard').classList.toggle('hidden', !needManual);
+  $('manualCallbackCard').classList.remove('hidden');
   renderExportAccountSelector();
   setAddTab(tab);
 }
 function openWebBindModal(accountId) {
   const account = state.accounts.find(a => a.id === accountId);
+  resetAddFlow();
   state.webBindAccountId = accountId;
-  state.webBindSubmitting = false;
-  state.webBindLastSubmitted = '';
-  if (state.webBindDebounce) { clearTimeout(state.webBindDebounce); state.webBindDebounce = null; }
-  if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
   setOAuthModalError(null);
   $('addAccountModal').classList.add('open');
   const displayName = account ? accountName(account) : accountId;
@@ -3468,14 +3501,13 @@ function openWebBindModal(accountId) {
   setTimeout(() => { if ($('bindWebInput')) $('bindWebInput').focus(); }, 60);
 }
 function closeAddModal() {
+  resetAddFlow();
   $('addAccountModal').classList.remove('open');
   $('importTokenFile').value = '';
   $('importJson').value = '';
   $('importError').classList.add('hidden');
   $('importError').textContent = '';
   setOAuthModalError(null);
-  if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
-  if (state.webBindDebounce) { clearTimeout(state.webBindDebounce); state.webBindDebounce = null; }
   if (window.location.hash.startsWith('#bind-web=')) {
     try { history.replaceState(null, '', TAB_HASHES[state.activeTab] || '#accounts'); } catch (_) {}
   }
@@ -3519,8 +3551,6 @@ function updateOAuthStepperUI(snap) {
 
 function activatePostSIWCWebBind(accountId) {
   state.webBindAccountId = accountId;
-  state.webBindLastSubmitted = '';
-  try { sessionStorage.removeItem('piCodexOAuthSessionId'); } catch (_) {}
   $('oauthPendingActions').classList.add('hidden');
   $('manualCallbackCard').classList.add('hidden');
   $('webBindPane').classList.remove('hidden');
@@ -3532,21 +3562,25 @@ function activatePostSIWCWebBind(accountId) {
   $('bindWebInput').value = '';
   $('bindWebResult').classList.add('hidden');
   $('bindWebResult').innerHTML = '';
-  setTimeout(() => { if ($('bindWebInput')) $('bindWebInput').focus(); }, 80);
+  $('bindWebInput').focus();
 }
 
 async function startOAuth(btn) {
+  if (btn.disabled) return;
+  resetAddFlow();
+  const flow = state.addFlow;
   clearError();
   setOAuthModalError(null);
-  const orig = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = '正在创建授权会话…'; }
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '正在创建授权会话…';
   try {
     const payload = { label: $('oauthLabel').value };
     if ($('oauthProxyId').value) payload.proxyId = $('oauthProxyId').value;
     else if ($('oauthProxy').value.trim()) payload.proxy = $('oauthProxy').value.trim();
     const data = await api('/admin/api/oauth/start', { method: 'POST', body: JSON.stringify(payload) });
+    if (flow !== state.addFlow) return;
     state.sessionId = data.sessionId;
-    try { sessionStorage.setItem('piCodexOAuthSessionId', data.sessionId); } catch (_) {}
     state.oauthCurrentUrl = data.authorizeUrl;
     $('oauthBox').classList.remove('hidden');
     $('oauthPendingActions').classList.remove('hidden');
@@ -3557,109 +3591,95 @@ async function startOAuth(btn) {
     $('oauthSession').textContent = '会话 ' + data.sessionId.slice(0, 10);
     const needManual = !isLocalAdminHost() || !data.callbackListening;
     $('oauthStepHint').textContent = needManual
-      ? '已在浏览器打开官方 SIWC 授权页；登录同意后浏览器会跳转到 http://127.0.0.1:1455/auth/callback?...（无法访问属正常现象），请复制地址栏中的完整 URL 粘贴到下方「手动粘贴登录回调 URL」框中提交。'
+      ? '完成授权后，若浏览器无法打开 ' + data.redirectUri + '，请将地址栏中的完整 URL 粘贴到下方提交。'
       : '已在浏览器打开官方 SIWC 授权页；登录同意后将自动回调入池，并直接进入第 2 步绑定网页额度 Token。';
-    $('manualCallbackCard').classList.toggle('hidden', !needManual);
+    $('manualCallbackCard').classList.remove('hidden');
     updateOAuthStepperUI({ status: 'pending' });
     window.open(data.authorizeUrl, '_blank', 'noopener');
-    if (state.oauthTimer) clearInterval(state.oauthTimer);
     state.oauthTimer = setInterval(pollOAuth, 1800);
   } catch (err) {
+    if (flow !== state.addFlow || err instanceof AdminAuthError) return;
     setOAuthModalError(err);
     showError(err);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
+    if (flow === state.addFlow) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+function finishOAuth(status) {
+  stopOAuthPolling();
+  updateOAuthStepperUI(status);
+  if (status.status === 'completed') {
+    setOAuthModalError(null);
+    toast('SIWC 登录成功并已入池，可顺手绑定网页额度 Token');
+    if (status.accountId) activatePostSIWCWebBind(status.accountId);
+    refreshAll();
+  } else if (status.error) {
+    setOAuthModalError(status.error);
+    showError(status.error);
   }
 }
 
 async function pollOAuth() {
-  if (!state.sessionId) return;
+  const id = state.sessionId, flow = state.addFlow;
+  const current = () => flow === state.addFlow && id === state.sessionId && !$('btnCompleteOAuth').disabled;
+  if (!id || !current()) return;
   try {
-    const status = await api('/admin/api/oauth/status?id=' + encodeURIComponent(state.sessionId));
-    updateOAuthStepperUI(status);
+    const status = await api('/admin/api/oauth/status?id=' + encodeURIComponent(id));
+    if (!current()) return;
     if (status.status === 'completed' || status.status === 'failed') {
-      clearInterval(state.oauthTimer);
-      state.oauthTimer = null;
-      if (status.status === 'completed') {
-        toast('SIWC 登录成功并已入池，可顺手绑定网页额度 Token');
-        await refreshAll();
-        if (status.accountId) activatePostSIWCWebBind(status.accountId);
-      } else if (status.error) {
-        setOAuthModalError(status.error);
-        showError(status.error);
-      }
+      finishOAuth(status);
+    } else {
+      updateOAuthStepperUI(status);
     }
   } catch (err) {
-    if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
+    if (!current()) return;
+    stopOAuthPolling();
+    if (err instanceof AdminAuthError) return;
     setOAuthModalError(err);
     showError(err);
   }
 }
 
-async function completeOAuth(btn) {
+async function completeOAuth() {
+  const btn = $('btnCompleteOAuth');
+  if (btn.disabled) return;
+  const flow = state.addFlow;
   setOAuthModalError(null);
   const raw = ($('manualCallback').value || '').trim().replace(/^["'`\s]+|["'`\s]+$/g, '');
   if (!raw) {
-    setOAuthModalError('请粘贴完整的回调 URL（以 http://127.0.0.1:1455/auth/callback? 开头）');
+    setOAuthModalError('请粘贴浏览器地址栏中的完整回调 URL');
     return;
   }
-  const orig = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = '提交回调中…'; }
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '提交回调中…';
   try {
     const status = await api('/admin/api/oauth/complete', {
       method: 'POST',
-      body: JSON.stringify({ sessionId: state.sessionId || '', callbackUrl: raw })
+      body: JSON.stringify({ callbackUrl: raw })
     });
+    if (flow !== state.addFlow) return;
     $('manualCallback').value = '';
     $('oauthBox').classList.remove('hidden');
-    updateOAuthStepperUI(status);
-    if (status.status === 'completed') {
-      if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
-      toast('SIWC 登录成功并已入池，可顺手绑定网页额度 Token');
-      await refreshAll();
-      if (status.accountId) activatePostSIWCWebBind(status.accountId);
-    }
+    finishOAuth(status);
   } catch (err) {
+    if (flow !== state.addFlow || err instanceof AdminAuthError) return;
     setOAuthModalError(err);
     showError(err);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
+    if (flow === state.addFlow) { btn.disabled = false; btn.textContent = orig; }
   }
-}
-
-function looksReadyWebTokenInput(raw) {
-  if (!raw || raw.length < 30) return false;
-  if (raw.startsWith('{') && raw.endsWith('}')) {
-    try {
-      const parsed = JSON.parse(raw);
-      return !!(parsed && (parsed.accessToken || parsed.access_token || parsed.token));
-    } catch (_) { return false; }
-  }
-  if (/bearer\s+[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/i.test(raw)) return true;
-  const parts = raw.split('.');
-  return parts.length === 3 && !/\s/.test(raw) && parts[0].length >= 10 && parts[1].length >= 10 && parts[2].length >= 10;
-}
-
-function onBindWebInputChange() {
-  if (state.webBindDebounce) clearTimeout(state.webBindDebounce);
-  const raw = $('bindWebInput').value.trim();
-  if (!raw || raw === state.webBindLastSubmitted) return;
-  if (!looksReadyWebTokenInput(raw)) return;
-  state.webBindDebounce = setTimeout(() => {
-    if (!state.webBindSubmitting && $('bindWebInput').value.trim() === raw) {
-      submitBindWebToken(true);
-    }
-  }, 260);
 }
 
 async function submitBindWebToken(fetchQuota = true) {
   const id = state.webBindAccountId;
+  const flow = state.addFlow;
   if (!id) { showError('未指定目标账号'); return; }
   const raw = $('bindWebInput').value.trim();
   if (!raw) { showError('请先粘贴 /api/auth/session JSON、裸 JWT 或 cURL'); return; }
   if (state.webBindSubmitting) return;
   state.webBindSubmitting = true;
-  state.webBindLastSubmitted = raw;
   const btn = $('btnSaveWebToken');
   const btnOnly = $('btnSaveWebTokenOnly');
   if (btn) { btn.disabled = true; btn.textContent = fetchQuota ? '保存并查额度中…' : '保存中…'; }
@@ -3672,6 +3692,7 @@ async function submitBindWebToken(fetchQuota = true) {
       method: 'PATCH',
       body: JSON.stringify({ webSessionToken: raw, fetchQuota: !!fetchQuota })
     });
+    if (flow !== state.addFlow) return;
     const acct = resp.account || {};
     updateOAuthStepperUI({ status: 'completed', webBound: true });
     $('bindWebInput').value = '';
@@ -3693,13 +3714,15 @@ async function submitBindWebToken(fetchQuota = true) {
     }
     await refreshAll();
   } catch (err) {
-    state.webBindLastSubmitted = '';
+    if (flow !== state.addFlow || err instanceof AdminAuthError) return;
     resEl.innerHTML = '<div class="error-inline">' + esc(formatApiError(err)) + '</div>';
     showError(err);
   } finally {
-    state.webBindSubmitting = false;
-    if (btn) { btn.disabled = false; btn.textContent = '保存并立即查额度'; }
-    if (btnOnly) btnOnly.disabled = false;
+    if (flow === state.addFlow) {
+      state.webBindSubmitting = false;
+      if (btn) { btn.disabled = false; btn.textContent = '保存并立即查额度'; }
+      if (btnOnly) btnOnly.disabled = false;
+    }
   }
 }
 
@@ -3800,6 +3823,11 @@ function setDrawerError(err) {
 function openEdit(id) {
   const account = state.accounts.find(a => a.id === id);
   if (!account) return;
+  state.drawerFlow++;
+  $('btnDrawerSave').disabled = false;
+  $('btnDrawerSave').textContent = '保存更改';
+  $('btnDrawerQuota').disabled = false;
+  $('btnDrawerQuota').textContent = '刷新额度';
   setDrawerError(null);
   $('editId').value = id;
   $('drawerTitle').textContent = '编辑账户 · ' + accountName(account);
@@ -3822,11 +3850,16 @@ function openEdit(id) {
   badge.textContent = wt.text;
   $('drawer').classList.add('open');
 }
-function closeDrawer() { setDrawerError(null); $('drawer').classList.remove('open'); }
+function closeDrawer() {
+  state.drawerFlow++;
+  setDrawerError(null);
+  $('drawer').classList.remove('open');
+}
 function openDiagDrawer() { $('diagDrawer').classList.add('open'); }
 function closeDiagDrawer() { $('diagDrawer').classList.remove('open'); }
 
 async function saveAccountPatch(btn) {
+  const flow = state.drawerFlow;
   setDrawerError(null);
   const patch = { label: $('editLabel').value };
   if ($('clearProxy').checked) patch.proxy = '';
@@ -3845,6 +3878,7 @@ async function saveAccountPatch(btn) {
   if (btn) { btn.disabled = true; btn.textContent = newToken ? '保存并查额度中…' : '保存中…'; }
   try {
     const resp = await api('/admin/api/accounts/' + encodeURIComponent($('editId').value), { method: 'PATCH', body: JSON.stringify(patch) });
+    if (flow !== state.drawerFlow) return;
     closeDrawer();
     if (resp && resp.quotaError) {
       toast('账户已保存，但即时查额度失败：' + resp.quotaError, 'error');
@@ -3853,26 +3887,30 @@ async function saveAccountPatch(btn) {
     }
     await refreshAll();
   } catch (err) {
+    if (flow !== state.drawerFlow || err instanceof AdminAuthError) return;
     setDrawerError(err);
     showError(err);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
+    if (btn && flow === state.drawerFlow) { btn.disabled = false; btn.textContent = orig; }
   }
 }
 
 async function refreshQuotaOne(btn) {
+  const flow = state.drawerFlow;
   setDrawerError(null);
   const orig = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.textContent = '查询中…'; }
   try {
     await api('/admin/api/accounts/' + encodeURIComponent($('editId').value) + '/quota', { method: 'POST', body: '{}' });
+    if (flow !== state.drawerFlow) return;
     toast('额度已刷新');
     await refreshAll();
   } catch (err) {
+    if (flow !== state.drawerFlow || err instanceof AdminAuthError) return;
     setDrawerError(err);
     showError(err);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = orig; }
+    if (btn && flow === state.drawerFlow) { btn.disabled = false; btn.textContent = orig; }
   }
 }
 async function refreshQuotaAll(btn) {
@@ -3916,32 +3954,23 @@ async function submitAccountImport(button, path, read) {
   } catch (err) { showImportError(err.message); }
   finally { button.disabled = false; }
 }
-function safeFileSlug(raw) {
-  const s = String(raw || '').trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
-  return s || 'account';
-}
-async function exportTokens(accountId = '') {
-  const id = String(accountId || '').trim();
-  const acct = id ? state.accounts.find(a => a.id === id) : null;
+async function exportTokens(id) {
+  const acct = state.accounts.find(a => a.id === id);
+  if (id !== undefined && (!id.trim() || !acct)) { showError('未找到要导出的账号，请刷新账号列表。'); return; }
   const targetLabel = acct ? ('账号「' + accountName(acct) + '」的') : '全部账号的';
   if (!confirm('即将导出' + targetLabel + '登录态 JSON（包含明文 Token）。请仅在可信设备之间传输，不要公开或提交到 Git。确定下载吗？')) return;
   const path = id ? ('/admin/api/accounts/tokens?id=' + encodeURIComponent(id)) : '/admin/api/accounts/tokens';
-  const filename = id ? ('pi-codex-token-' + safeFileSlug(acct ? (acct.email || acct.id) : id) + '.json') : 'pi-codex-tokens-v1.json';
-  await downloadAccounts(path, filename);
+  await downloadAccounts(path);
 }
-async function exportAccounts(full, accountId = '') {
-  const id = String(accountId || '').trim();
-  const acct = id ? state.accounts.find(a => a.id === id) : null;
+async function exportAccounts(full, id) {
+  const acct = state.accounts.find(a => a.id === id);
+  if (id !== undefined && (!id.trim() || !acct)) { showError('未找到要导出的账号，请刷新账号列表。'); return; }
   const targetLabel = acct ? ('账号「' + accountName(acct) + '」的') : '全部账号的';
   if (full && !confirm('即将导出' + targetLabel + '完整备份（包含原始 access、refresh 与额度 Token）。确定继续吗？')) return;
   const path = '/admin/api/accounts/export?full=' + (full ? 'true' : 'false') + (id ? ('&id=' + encodeURIComponent(id)) : '');
-  const slug = id ? safeFileSlug(acct ? (acct.email || acct.id) : id) : '';
-  const filename = id
-    ? ('pi-codex-account-' + slug + (full ? '-full.json' : '-sanitized.json'))
-    : (full ? 'pi-codex-accounts-full-backup.json' : 'pi-codex-accounts-sanitized.json');
-  await downloadAccounts(path, filename);
+  await downloadAccounts(path);
 }
-async function downloadAccounts(path, filename) {
+async function downloadAccounts(path) {
   try {
     const response = await fetch(path, {
       headers: password() ? { Authorization: 'Bearer ' + password() } : {}
@@ -3956,6 +3985,8 @@ async function downloadAccounts(path, filename) {
       throw new Error('导出失败（HTTP ' + response.status + '）：' + msg);
     }
     const blob = await response.blob();
+    const disposition = response.headers.get('content-disposition') || '';
+    const filename = disposition.match(/filename="([A-Za-z0-9._-]+\.json)"/)?.[1] || 'pi-codex-export.json';
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -4152,7 +4183,7 @@ async function generateAdminPassword() {
   try {
     const result = await api('/admin/api/admin-password', { method: 'POST', body: JSON.stringify({ generate: true }) });
     if (result.password) {
-      sessionStorage.setItem('piCodexAdminPassword', result.password);
+      setSessionPassword(result.password);
       showGeneratedSecret('生成的管理密码', result.password);
     }
     toast('管理密码已启用');
@@ -4164,7 +4195,7 @@ async function setCustomAdminPassword() {
   if (!pw) { showError('请先输入自定义密码'); return; }
   try {
     await api('/admin/api/admin-password', { method: 'POST', body: JSON.stringify({ password: pw }) });
-    sessionStorage.setItem('piCodexAdminPassword', pw);
+    setSessionPassword(pw);
     $('customAdminPassword').value = '';
     toast('管理密码已更新');
     await loadAccess();
@@ -4174,7 +4205,7 @@ async function disableAdminPassword() {
   if (!confirm('确定禁用管理密码吗？仅回环监听地址允许此操作。')) return;
   try {
     await api('/admin/api/admin-password', { method: 'POST', body: JSON.stringify({ password: '' }) });
-    sessionStorage.removeItem('piCodexAdminPassword');
+    setSessionPassword('');
     toast('管理密码已禁用');
     await loadAccess();
   } catch (err) { showError(err); }
@@ -4686,11 +4717,17 @@ setInterval(() => {
 }, 10000);
 
 async function boot() {
+  const generation = adminAuthGeneration;
   initPreferences();
   initBookmarklet();
+  const ready = await refreshAll(false, true);
+  if (generation !== adminAuthGeneration) return;
+  if (!ready) {
+    showAuth();
+    return;
+  }
   showApp();
   selectTab(resolveTabFromHash(), false);
-  await refreshAll();
   handleBindWebHash();
   loadAccess();
   loadProxies();

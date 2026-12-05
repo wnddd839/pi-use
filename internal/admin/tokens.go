@@ -4,26 +4,30 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
 	"pi-codex/internal/pool"
 )
 
-func exportQueryIDs(r *http.Request) []string {
-	rawValues := r.URL.Query()["id"]
-	if len(rawValues) == 0 {
-		return nil
+func exportQueryIDs(r *http.Request) (url.Values, []string, error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return nil, nil, err
 	}
-	var out []string
-	for _, raw := range rawValues {
-		for _, part := range strings.Split(raw, ",") {
-			if trimmed := strings.TrimSpace(part); trimmed != "" {
-				out = append(out, trimmed)
-			}
+	var ids []string
+	seen := make(map[string]bool)
+	for _, id := range query["id"] {
+		if strings.TrimSpace(id) == "" {
+			return nil, nil, errors.New("empty account ID")
+		}
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
 		}
 	}
-	return out
+	return query, ids, nil
 }
 
 func safeExportSlug(raw string) string {
@@ -51,8 +55,12 @@ func (h *Handler) accountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet {
-		ids := exportQueryIDs(r)
-		body, err := h.Pool.ExportTokensFor(ids...)
+		_, ids, err := exportQueryIDs(r)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid export query")
+			return
+		}
+		body, err := h.Pool.ExportTokens(ids...)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			writeError(w, http.StatusNotFound, "account not found")

@@ -48,15 +48,9 @@ func (r tokenRecord) complete() bool {
 		strings.TrimSpace(r.RefreshToken) != "" && !r.TokenExpiresAt.IsZero()
 }
 
-// ExportTokens creates a login-state backup for all complete accounts without
-// per-instance settings.
-func (p *Pool) ExportTokens() ([]byte, error) {
-	return p.ExportTokensFor()
-}
-
-// ExportTokensFor creates a login-state backup for either all complete accounts
+// ExportTokens creates a login-state backup for either all complete accounts
 // (when ids is empty) or the requested account IDs.
-func (p *Pool) ExportTokensFor(ids ...string) ([]byte, error) {
+func (p *Pool) ExportTokens(ids ...string) ([]byte, error) {
 	accounts, err := p.selectAccountsForExport(ids)
 	if err != nil {
 		return nil, err

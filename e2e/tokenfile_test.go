@@ -135,3 +135,35 @@ func TestLoginStateFileMigration(t *testing.T) {
 		t.Fatal("existing destination credentials were overridden")
 	}
 }
+
+func TestAccountExportsPreserveExplicitScope(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	const id = " west, dev "
+	one := account("selected", "tok-selected")
+	one["id"] = id
+	g.importAccounts(t, one, account("other", "tok-other"))
+	const password = "test-admin-export-password"
+	g.call(t, "POST", "/admin/api/admin-password", "", map[string]any{"password": password}, 200)
+
+	for _, path := range []string{"/admin/api/accounts/tokens?", "/admin/api/accounts/export?full=true&"} {
+		for _, query := range []string{"id=", "id=+", "id=%ZZ"} {
+			g.call(t, "GET", path+query, password, nil, http.StatusBadRequest)
+		}
+		g.call(t, "GET", path+"id=missing", password, nil, http.StatusNotFound)
+
+		selector := "id=" + url.QueryEscape(id)
+		body, headers := g.call(t, "GET", path+selector+"&"+selector, password, nil, http.StatusOK)
+		var exported struct{ Accounts []struct{ ID string } }
+		if err := json.Unmarshal(body, &exported); err != nil || len(exported.Accounts) != 1 || exported.Accounts[0].ID != id {
+			t.Fatalf("scoped export did not preserve the exact ID: %v", err)
+		}
+		if !strings.Contains(headers.Get("Content-Disposition"), "west-dev") {
+			t.Fatal("repeated selection did not produce a single-account attachment")
+		}
+		body, _ = g.call(t, "GET", path, password, nil, http.StatusOK)
+		if err := json.Unmarshal(body, &exported); err != nil || len(exported.Accounts) != 2 {
+			t.Fatalf("unfiltered export did not contain both accounts: %v", err)
+		}
+	}
+}

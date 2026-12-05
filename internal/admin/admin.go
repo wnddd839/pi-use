@@ -658,13 +658,17 @@ func (h *Handler) importAccounts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
-	full := r.URL.Query().Get("full") == "true" || r.URL.Query().Get("full") == "1"
+	query, ids, err := exportQueryIDs(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid export query")
+		return
+	}
+	full := query.Get("full") == "true" || query.Get("full") == "1"
 	if full && h.adminPassword() == "" {
 		writeError(w, http.StatusForbidden, "full credential backup export requires a configured admin password")
 		return
 	}
-	ids := exportQueryIDs(r)
-	body, err := h.Pool.ExportFor(full, ids...)
+	body, err := h.Pool.Export(full, ids...)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeError(w, http.StatusNotFound, "account not found")

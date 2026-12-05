@@ -1415,15 +1415,8 @@ func Public(account AccountSnapshot, maskedProxy string) PublicAccount {
 	}
 }
 
-// Export serializes all accounts. full=true is a backup containing credential
-// material and must only be exposed behind verified admin authentication.
-func (p *Pool) Export(full bool) ([]byte, error) {
-	return p.ExportFor(full)
-}
-
-// ExportFor serializes either all accounts (when ids is empty) or the
-// requested account IDs. Returns os.ErrNotExist if any requested ID is missing.
-func (p *Pool) ExportFor(full bool, ids ...string) ([]byte, error) {
+// Export serializes all accounts or the requested IDs. Full backups contain credentials.
+func (p *Pool) Export(full bool, ids ...string) ([]byte, error) {
 	accounts, err := p.selectAccountsForExport(ids)
 	if err != nil {
 		return nil, err
@@ -1454,27 +1447,20 @@ func (p *Pool) selectAccountsForExport(ids []string) ([]AccountSnapshot, error) 
 	if len(ids) == 0 {
 		return p.List(), nil
 	}
-	all := p.List()
-	byID := make(map[string]AccountSnapshot, len(all))
-	for _, account := range all {
-		byID[account.ID] = account
-	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	seen := make(map[string]bool, len(ids))
 	out := make([]AccountSnapshot, 0, len(ids))
-	for _, raw := range ids {
-		id := strings.TrimSpace(raw)
-		if id == "" || seen[id] {
+	for _, id := range ids {
+		if seen[id] {
 			continue
 		}
-		account, ok := byID[id]
-		if !ok {
+		account := p.accounts[id]
+		if strings.TrimSpace(id) == "" || account == nil {
 			return nil, os.ErrNotExist
 		}
 		seen[id] = true
-		out = append(out, account)
-	}
-	if len(out) == 0 {
-		return all, nil
+		out = append(out, copyAccount(account))
 	}
 	return out, nil
 }

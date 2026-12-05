@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { createContext, runInContext, Script } from 'node:vm';
+
+const html = readFileSync(new URL('../internal/admin/index.html', import.meta.url), 'utf8');
+const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+new Script(script);
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function browser(globals = {}) {
+  const values = new Map();
+  const nodes = new Map();
+  const removed = [];
+  const node = id => {
+    if (!nodes.has(id)) {
+      const classes = new Set(['hidden']);
+      nodes.set(id, {
+        value: '', textContent: '', disabled: false, focus() {},
+        classList: {
+          add: name => classes.add(name),
+          remove: name => classes.delete(name),
+          contains: name => classes.has(name),
+          toggle: (name, on) => on ? classes.add(name) : classes.delete(name)
+        },
+        querySelectorAll: selector => [{ remove: () => removed.push(selector) }]
+      });
+    }
+    return nodes.get(id);
+  };
+  const context = createContext({
+    $: node, clearInterval() {}, toast() {}, renderOverview() {}, renderAccounts() {},
+    renderSubKeyAccounts() {}, renderExportAccountSelector() {}, renderSidebar() {},
+    initPreferences() {}, initBookmarklet() {}, selectTab() {}, resolveTabFromHash() {},
+    handleBindWebHash() {}, loadAccess() {}, loadProxies() {}, loadModels() {},
+    zhOAuthStatus: String, window: { location: { hash: '' } },
+    sessionStorage: {
+      getItem: key => values.get(key), setItem: (key, value) => values.set(key, value),
+      removeItem: key => values.delete(key)
+    },
+    ...globals
+  });
+  const run = code => runInContext(code, context);
+  const include = (from, to) => run(script.slice(script.indexOf(from), script.indexOf(to, script.indexOf(from) + 1)));
+  include('const state = {', 'function esc(');
+  return { include, node, removed, run };
+}
+
+test('unlock clears stale errors and ignores an earlier 401', async () => {
+  const delayed = deferred();
+  const requests = [];
+  const response = status => ({
+    status, ok: status === 200, headers: { get: () => 'application/json' },
+    json: async () => ({ accounts: [] })
+  });
+  const ui = browser({ fetch: async (path, { headers }) => {
+    requests.push(path);
+    if (path === '/pending') return delayed.promise;
+    return response(headers.Authorization === 'Bearer test-admin' ? 200 : 401);
+  } });
+  ui.include('function formatApiError(', '/* ---------- Theme & Scale ---------- */');
+  ui.include('async function refreshAll(', 'async function loadAccounts(');
+  ui.include('async function boot() {', '\nboot();');
+  await ui.run('boot()');
+  assert.deepEqual(requests, ['/admin/api/overview']);
+  assert.equal(ui.node('auth').classList.contains('hidden'), false);
+
+  const beforeLogin = ui.run('api("/pending").catch(err => err.name)');
+  ui.run('showError("previous error"); setSessionPassword("test-admin")');
+  await ui.run('boot()');
+  delayed.resolve(response(401));
+  await beforeLogin;
+  assert.equal(ui.node('app').classList.contains('hidden'), false);
+  assert.equal(ui.node('errorText').textContent, '');
+  assert.equal(ui.node('authError').textContent, '');
+  assert.ok(ui.removed.includes('.err'));
+});
+
+test('late OAuth result cannot change the active flow; manual submit uses only the callback', async () => {
+  const delayed = deferred();
+  const completion = deferred();
+  const submitted = [];
+  const ui = browser({
+    api: (path, options) => {
+      if (path.startsWith('/admin/api/oauth/status')) return delayed.promise;
+      submitted.push(JSON.parse(options.body));
+      return completion.promise;
+    },
+    refreshAll() {}, clearError() {}, showError() {}, formatApiError: String
+  });
+  ui.include('function setOAuthModalError(', 'function initBookmarklet(');
+  ui.run('state.sessionId = "old-session"; state.oauthTimer = 1;');
+  const previous = ui.run('pollOAuth()');
+  ui.run('resetAddFlow(); state.sessionId = "new-session"; state.oauthTimer = 2;');
+  ui.node('bindWebInput').value = 'pending local edit';
+  delayed.resolve({ id: 'old-session', status: 'completed', accountId: 'old-account' });
+  await previous;
+  assert.equal(ui.run('state.oauthTimer'), 2);
+  assert.equal(ui.node('bindWebInput').value, 'pending local edit');
+
+  ui.node('manualCallback').value = 'http://localhost/callback?state=test-state';
+  const pending = ui.run('completeOAuth()');
+  await ui.run('completeOAuth()');
+  assert.deepEqual(submitted, [{ callbackUrl: ui.node('manualCallback').value }]);
+  completion.resolve({ id: 'old-session', status: 'completed', accountId: 'old-account' });
+  await pending;
+  assert.equal(ui.run('state.webBindAccountId'), 'old-account');
+});
+
+test('pasting a Web Token waits for an explicit save or quota action', async () => {
+  const payloads = [];
+  const ui = browser({
+    api: async (_, options) => { payloads.push(JSON.parse(options.body)); return { account: {} }; },
+    refreshAll() {}, showError() {}, esc: String
+  });
+  ui.include('function setOAuthModalError(', 'function initBookmarklet(');
+  assert.doesNotMatch(html.match(/<textarea id="bindWebInput"[^>]*>/)[0], /\boninput=/);
+  ui.node('bindWebInput').value = 'test-token';
+  ui.run('state.webBindAccountId = "test-account"');
+  assert.equal(payloads.length, 0);
+  await ui.run('submitBindWebToken(false)');
+  ui.node('bindWebInput').value = 'test-token';
+  await ui.run('submitBindWebToken(true)');
+  assert.deepEqual(payloads.map(p => p.fetchQuota), [false, true]);
+});
