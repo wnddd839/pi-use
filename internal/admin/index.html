@@ -1730,7 +1730,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
               <div class="metric-foot" id="ovPoolFoot">等待状态加载</div>
             </div>
             <div class="metric-cell">
-              <div class="metric-label"><span>累计请求与成功率</span></div>
+              <div class="metric-label"><span>今日请求与成功率</span></div>
               <div class="metric-val-row">
                 <span id="ovRequests" class="metric-val">0</span>
                 <span id="ovSuccessRate" class="metric-sub">暂无请求</span>
@@ -1738,7 +1738,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
               <div class="metric-foot" id="ovReqFoot">成功 0 · 失败 0</div>
             </div>
             <div class="metric-cell">
-              <div class="metric-label"><span>累计 Token 消耗</span></div>
+              <div class="metric-label"><span>今日 Token 用量</span></div>
               <div class="metric-val-row">
                 <span id="ovTokens" class="metric-val">0</span>
               </div>
@@ -2542,7 +2542,7 @@ const state = {
   editOriginalWebAccountId: '',
   theme: 'atelier-light',
   uiScale: '1',
-  usage: { range: 'today', data: null, filter: { account: '', model: '', status: '' }, page: 0, pageSize: 50, loading: false }
+  usage: { range: 'today', data: null, filter: { account: '', model: '', status: '' }, page: 0, pageSize: 50, loading: false, requestId: 0 }
 };
 
 function esc(v) {
@@ -2951,7 +2951,7 @@ function extractQuotaWindows(q) {
 function renderOverview() {
   const ov = state.overview || {};
   const pool = ov.pool || {};
-  const stats = ov.stats || {};
+  const stats = ov.usageToday || {};
   const total = pool.total ?? state.accounts.length;
   const enabled = pool.enabled ?? 0;
   const healthy = pool.healthy ?? 0;
@@ -2976,8 +2976,8 @@ function renderOverview() {
   }
 
   const reqs = stats.requests || 0;
-  const ok = stats.successes || 0;
-  const fail = stats.failures || 0;
+  const fail = stats.failed || 0;
+  const ok = reqs - fail;
   $('ovRequests').textContent = fmtNum(reqs);
   $('ovSuccessRate').textContent = reqs > 0 ? ((ok / reqs) * 100).toFixed(1) + '% 成功' : '暂无请求';
   $('ovReqFoot').textContent = '成功 ' + ok.toLocaleString() + ' · 失败 ' + fail.toLocaleString();
@@ -4477,8 +4477,8 @@ const USAGE_STATUS = {
   no_account: ['err', '无可用账号'], canceled: ['neutral', '客户端取消'], error: ['err', '错误']
 };
 function fmtMs(ms) {
-  ms = Number(ms || 0);
-  if (!ms) return '—';
+  if (ms == null) return '—';
+  ms = Number(ms);
   return ms < 1000 ? ms + 'ms' : (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + 's';
 }
 function fmtBytes(n) {
@@ -4505,26 +4505,30 @@ function usageStatusBadge(e) {
   return '<span class="badge ' + cls + '"' + (e.error ? ' title="' + esc(e.error) + '"' : '') + '>' + esc(text) + '</span>';
 }
 
-async function loadUsage(manual) {
+async function loadUsage(manual, selectionChanged = false) {
   const u = state.usage;
-  if (u.loading) return;
+  if (u.loading && !selectionChanged && !manual) return;
+  const requestId = ++u.requestId;
   u.loading = true;
   const params = new URLSearchParams({ range: u.range, limit: String(u.pageSize), offset: String(u.page * u.pageSize) });
   for (const [k, v] of Object.entries(u.filter)) if (v) params.set(k, v);
   try {
-    u.data = await api('/admin/api/usage?' + params.toString());
+    const data = await api('/admin/api/usage?' + params.toString());
+    if (requestId !== u.requestId) return;
+    u.data = data;
     renderUsage();
     if (manual) toast('用量数据已刷新');
   } catch (err) {
-    if (manual) showError(err);
+    if (requestId === u.requestId && (manual || selectionChanged)) showError(err);
   } finally {
-    u.loading = false;
+    if (requestId === u.requestId) u.loading = false;
   }
 }
-function setUsageRange(range) { state.usage.range = range; state.usage.page = 0; loadUsage(false); }
-function setLogFilter(key, value) { state.usage.filter[key] = value; state.usage.page = 0; loadUsage(false); }
+function setUsageRange(range) { state.usage.range = range; state.usage.page = 0; return loadUsage(false, true); }
+function setLogFilter(key, value) { state.usage.filter[key] = value; state.usage.page = 0; return loadUsage(false, true); }
 function changeLogPage(delta) {
   const u = state.usage;
+  if (u.loading) return;
   const total = (u.data && u.data.requestsTotal) || 0;
   const next = u.page + delta;
   if (next < 0 || next * u.pageSize >= total) return;
@@ -4549,7 +4553,7 @@ function renderUsage() {
     metric('请求与成功率', fmtNum(s.requests), s.requests ? '成功率 ' + fmtPct(s.successRate) : '暂无请求', '失败 ' + fmtNum(s.failed)) +
     metric('Token 消耗', fmtNum(s.totalTokens), '输入 + 输出', '输入 ' + fmtNum(s.inputTokens) + ' · 输出 ' + fmtNum(s.outputTokens)) +
     metric('缓存命中率', s.inputTokens ? fmtPct(s.cacheHitRate) : '—', '缓存输入 / 全部输入', '缓存 ' + fmtNum(s.cachedTokens) + ' / 输入 ' + fmtNum(s.inputTokens)) +
-    metric('平均耗时', fmtMs(s.avgDurationMs), '每请求', '平均首字 ' + fmtMs(s.avgFirstTokenMs));
+    metric('平均耗时', s.requests ? fmtMs(s.avgDurationMs) : '—', '每请求', '流式平均首字 ' + fmtMs(s.avgFirstTokenMs));
   $('usageChartTitle').textContent = d.range === 'today' ? 'Token 趋势（今日 · 按小时）' : 'Token 趋势（按天）';
   $('usageChart').innerHTML = usageChartSVG(d.series || []);
   $('usageByEffort').innerHTML = usageStatTable(d.byEffort, '推理等级', k => effortLabel(k));

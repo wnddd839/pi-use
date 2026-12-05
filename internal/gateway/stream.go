@@ -190,6 +190,7 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 	}
 	idle := newIdleTimer(upstreamIdle)
 	defer idle.Stop()
+	textSent := false
 	for {
 		select {
 		case result := <-events:
@@ -200,9 +201,12 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 				return StreamOutcome{}, result.err
 			}
 			idle.Reset(upstreamIdle)
-			markFirstTokenFor(ctx, result.event)
 			if err := writeWithDeadline(w, result.event.Format()); err != nil {
 				return StreamOutcome{}, err
+			}
+			if !textSent && hasTextDelta(result.event) {
+				traceFrom(ctx).markFirstToken()
+				textSent = true
 			}
 			if terminalResponseEvent(result.event) {
 				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event), Failure: failureFromTerminal(result.event)}, nil
@@ -252,13 +256,13 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 				return StreamOutcome{}, result.err
 			}
 			idle.Reset(upstreamIdle)
-			markFirstTokenFor(ctx, result.event)
 			if failure := failureFromTerminal(result.event); failure != nil {
 				if err := writeSSEError(w, failure.Body); err != nil {
 					return StreamOutcome{}, err
 				}
 				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event), Failure: failure}, nil
 			}
+			textSent := translator.textSeen
 			chunks, err := translator.Handle(result.event)
 			if err != nil {
 				return StreamOutcome{}, err
@@ -267,6 +271,9 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 				if err := writeSSEJSON(w, chunk); err != nil {
 					return StreamOutcome{}, err
 				}
+			}
+			if !textSent && translator.textSeen {
+				traceFrom(ctx).markFirstToken()
 			}
 			if terminalResponseEvent(result.event) {
 				if err := writeWithDeadline(w, []byte("data: [DONE]\n\n")); err != nil {
@@ -316,7 +323,6 @@ func AggregateResponsesStreamWithIdle(ctx context.Context, body io.ReadCloser, u
 				return AggregateResult{}, result.err
 			}
 			idle.Reset(upstreamIdle)
-			markFirstTokenFor(ctx, result.event)
 			if !terminalResponseEvent(result.event) {
 				continue
 			}

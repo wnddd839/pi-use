@@ -163,7 +163,7 @@ Reference verified from installed official `@earendil-works/pi-ai`:
   - `GET /admin/api/accounts/export` — export sanitized or full backup (admin-auth gated)
   - `GET` and `POST /admin/api/accounts/tokens` — download and import versioned login-state JSON. Requires a configured admin password. Only account identity and OAuth/optional web quota credentials are portable; existing destination accounts are skipped and newly imported accounts start disabled.
   - `GET` and `POST /admin/api/sub-keys` and `PATCH` and `DELETE /admin/api/sub-keys/{id}` — manage scoped keys; only creation returns the full secret.
-  - `GET /admin/api/usage` — request and token stats, including cached input tokens divided by all input tokens, with an API key breakdown.
+  - `GET /admin/api/usage` — downstream inference request and token stats, including cached input tokens divided by all input tokens, with an API key breakdown. First-token latency measures the first streamed response text, not reasoning, tool arguments, or non-streaming responses. The overview's `usageToday` uses the same journal; `stats` remains available as account-level operational counters.
 
 ---
 

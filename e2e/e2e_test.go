@@ -36,7 +36,7 @@ func TestMain(m *testing.M) {
 	if out, err := build.CombinedOutput(); err != nil {
 		panic(fmt.Sprintf("build failed: %v\n%s", err, out))
 	}
-	os.Exit(m.Run())
+	m.Run()
 }
 
 // ---------- fake upstream ----------
@@ -165,6 +165,10 @@ func serveResponsesStream(w http.ResponseWriter, body map[string]any) {
 		usage := map[string]any{"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}
 		send("response.completed", map[string]any{"type": "response.completed", "response": mkresp("completed", []any{doneItem}, usage)})
 		return
+	}
+	if body["model"] == "stats-first-text" {
+		send("response.reasoning_summary_text.delta", map[string]any{"type": "response.reasoning_summary_text.delta", "delta": "Thinking"})
+		time.Sleep(100 * time.Millisecond)
 	}
 	item := map[string]any{"id": "msg_1", "type": "message", "status": "in_progress", "role": "assistant", "content": []any{}}
 	send("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": 0, "item": item})
@@ -734,12 +738,20 @@ func TestUsageJournal(t *testing.T) {
 		}
 	}
 	events, status := g.postSSE(t, "/v1/responses", map[string]any{
-		"model": "gpt-6.2-sol", "stream": true, "temperature": 0.3, "reasoning": map[string]any{"effort": "low"},
+		"model": "stats-first-text", "stream": true, "temperature": 0.3, "reasoning": map[string]any{"effort": "low"},
 		"input": "hi", "tools": []any{map[string]any{"type": "tool_search"}, map[string]any{"type": "function", "name": "read"}},
 	}, map[string]string{"X-Pi-Codex-Session": "conv-1"})
 	if status != 200 || len(events) == 0 {
 		t.Fatalf("stream status=%d events=%d", status, len(events))
 	}
+	_, toolStatus := g.postSSE(t, "/v1/chat/completions", map[string]any{
+		"model": "gpt-5.1", "stream": true, "messages": []any{map[string]any{"role": "user", "content": "TOOL"}},
+	}, nil)
+	if toolStatus != 200 {
+		t.Fatalf("tool-only stream status=%d", toolStatus)
+	}
+	accountID := g.accountIDs(t)["ok"]
+	g.call(t, http.MethodPost, "/admin/api/accounts/"+accountID+"/test", "", nil, 200)
 
 	req, _ := http.NewRequest("GET", g.base+"/admin/api/usage?range=today", nil)
 	resp, err := http.DefaultClient.Do(req)
@@ -754,6 +766,8 @@ func TestUsageJournal(t *testing.T) {
 			InputTokens     int64 `json:"inputTokens"`
 			CachedTokens    int64 `json:"cachedTokens"`
 			ReasoningTokens int64 `json:"reasoningTokens"`
+			FirstTokenCount int64 `json:"firstTokenCount"`
+			AvgFirstTokenMs int64 `json:"avgFirstTokenMs"`
 		} `json:"summary"`
 		ByEffort []struct {
 			Key string `json:"key"`
@@ -763,23 +777,35 @@ func TestUsageJournal(t *testing.T) {
 	if err := json.Unmarshal(raw, &view); err != nil {
 		t.Fatalf("usage decode: %v: %s", err, raw)
 	}
-	if view.Summary.Requests != 3 || view.Summary.InputTokens != 36 || view.Summary.CachedTokens != 12 || view.Summary.ReasoningTokens != 9 {
+	if view.Summary.Requests != 4 || view.Summary.InputTokens != 56 || view.Summary.CachedTokens != 12 || view.Summary.ReasoningTokens != 9 ||
+		view.Summary.FirstTokenCount != 1 || view.Summary.AvgFirstTokenMs < 90 {
 		t.Fatalf("summary wrong: %s", raw)
 	}
-	if len(view.Requests) != 3 {
-		t.Fatalf("want 3 journal entries: %s", raw)
+	if len(view.Requests) != 4 || view.Requests[0]["firstTokenMs"] != nil {
+		t.Fatalf("want 4 journal entries and no first-text timing for the tool-only stream: %s", raw)
 	}
-	stream := view.Requests[0]
+	var overview struct {
+		UsageToday json.RawMessage `json:"usageToday"`
+	}
+	overviewBody, _ := g.call(t, http.MethodGet, "/admin/api/overview", "", nil, 200)
+	if err := json.Unmarshal(overviewBody, &overview); err != nil {
+		t.Fatal(err)
+	}
+	var usageView struct{ Summary json.RawMessage }
+	if err := json.Unmarshal(raw, &usageView); err != nil || !bytes.Equal(usageView.Summary, overview.UsageToday) {
+		t.Fatalf("overview totals should equal today's journal after a connectivity test: %v", err)
+	}
+	stream := view.Requests[1]
 	if stream["endpoint"] != "responses" || stream["stream"] != true || stream["sentEffort"] != "low" || stream["echoEffort"] != "low" ||
-		stream["status"] != "ok" || stream["session"] == nil || stream["accountLabel"] != "ok" {
+		stream["status"] != "ok" || stream["session"] == nil || stream["accountLabel"] != "ok" || stream["firstTokenMs"] == nil {
 		t.Fatalf("stream entry wrong: %v", stream)
 	}
 	if !strings.Contains(fmt.Sprint(stream["strippedFields"]), "temperature") || !strings.Contains(fmt.Sprint(stream["droppedTools"]), "tool_search") || stream["toolCount"] != float64(1) {
 		t.Fatalf("sanitize report missing: %v", stream)
 	}
 	failedOver := false
-	for _, entry := range view.Requests[1:] {
-		if entry["endpoint"] != "chat.completions" || entry["requestedEffort"] != "high" || entry["sentEffort"] != "high" || entry["sentSummary"] != "auto" || entry["status"] != "ok" {
+	for _, entry := range view.Requests[2:] {
+		if entry["endpoint"] != "chat.completions" || entry["requestedEffort"] != "high" || entry["sentEffort"] != "high" || entry["sentSummary"] != "auto" || entry["status"] != "ok" || entry["firstTokenMs"] != nil {
 			t.Fatalf("chat entry wrong: %v", entry)
 		}
 		if entry["attempts"] == float64(2) && strings.Contains(fmt.Sprint(entry["failovers"]), "quota") {

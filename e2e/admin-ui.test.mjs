@@ -128,3 +128,33 @@ test('pasting a Web Token waits for an explicit save or quota action', async () 
   await ui.run('submitBindWebToken(true)');
   assert.deepEqual(payloads.map(p => p.fetchQuota), [false, true]);
 });
+
+test('changing usage range or filters supersedes the in-flight response', async () => {
+  const requests = [];
+  const rendered = [];
+  const ui = browser({
+    URLSearchParams,
+    api: path => {
+      const response = deferred();
+      requests.push({ path, ...response });
+      return response.promise;
+    },
+    renderUsage: () => rendered.push(ui.run('state.usage.data.summary.requests'))
+  });
+  ui.include('async function loadUsage(', 'function changeLogPage(');
+  const old = ui.run('loadUsage(false)');
+  const range = ui.run('setUsageRange("7d")');
+  const filter = ui.run('setLogFilter("model", "test-model")');
+  assert.equal(requests.length, 3);
+  assert.match(requests[2].path, /range=7d.*model=test-model/);
+  requests[1].resolve({ summary: { requests: 5 } });
+  await range;
+  assert.deepEqual(rendered, []);
+  assert.equal(ui.run('state.usage.loading'), true);
+  requests[2].resolve({ summary: { requests: 2 } });
+  await filter;
+  requests[0].resolve({ summary: { requests: 4 } });
+  await old;
+  assert.deepEqual(rendered, [2]);
+  assert.equal(ui.run('state.usage.loading'), false);
+});

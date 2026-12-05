@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -72,10 +71,14 @@ func (t *requestTrace) markFirstToken() {
 	t.mu.Unlock()
 }
 
-func markFirstTokenFor(ctx context.Context, event upstream.SSEEvent) {
-	if trace := traceFrom(ctx); trace != nil && strings.HasSuffix(eventType(event), ".delta") {
-		trace.markFirstToken()
+func hasTextDelta(event upstream.SSEEvent) bool {
+	if eventType(event) != "response.output_text.delta" {
+		return false
 	}
+	var data struct {
+		Delta string `json:"delta"`
+	}
+	return json.Unmarshal([]byte(event.Data), &data) == nil && data.Delta != ""
 }
 
 func (t *requestTrace) setResult(status string, failure error, response map[string]any) {
@@ -245,7 +248,7 @@ func (s *Service) finishTrace(trace *requestTrace, httpStatus int) {
 	entry.HTTPStatus = httpStatus
 	entry.DurationMs = time.Since(trace.started).Milliseconds()
 	if !trace.firstToken.IsZero() {
-		entry.FirstTokenMs = trace.firstToken.Sub(trace.started).Milliseconds()
+		entry.FirstTokenMs = new(trace.firstToken.Sub(trace.started).Milliseconds())
 	}
 	if entry.Status == "" {
 		entry.Status = "error"

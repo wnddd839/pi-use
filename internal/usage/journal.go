@@ -22,6 +22,7 @@ const (
 	flushInterval   = 5 * time.Second
 	dayLayout       = "2006-01-02"
 	hourLayout      = "2006-01-02T15"
+	journalVersion  = 2 // First-token timing measures streamed response text only.
 )
 
 // Failover is one failed attempt before the request moved to another account.
@@ -79,7 +80,7 @@ type Entry struct {
 	OutputTokens    int64  `json:"outputTokens"`
 	ReasoningTokens int64  `json:"reasoningTokens"`
 	TotalTokens     int64  `json:"totalTokens"`
-	FirstTokenMs    int64  `json:"firstTokenMs,omitempty"`
+	FirstTokenMs    *int64 `json:"firstTokenMs,omitzero"`
 	DurationMs      int64  `json:"durationMs"`
 }
 
@@ -125,8 +126,8 @@ func (c *Counter) add(e Entry) {
 	c.OutputTokens += e.OutputTokens
 	c.ReasoningTokens += e.ReasoningTokens
 	c.DurationMs += e.DurationMs
-	if e.FirstTokenMs > 0 {
-		c.FirstTokenMs += e.FirstTokenMs
+	if e.FirstTokenMs != nil {
+		c.FirstTokenMs += *e.FirstTokenMs
 		c.FirstTokenCount++
 	}
 }
@@ -189,6 +190,7 @@ type Journal struct {
 	now      func() time.Time
 
 	mu        sync.Mutex
+	flushMu   sync.Mutex
 	entries   []Entry
 	days      map[string]*Bucket
 	hours     map[string]*Bucket
@@ -235,6 +237,26 @@ func Open(path string) (*Journal, error) {
 			}
 			for id, label := range state.KeyLabels {
 				j.keyLabels[id] = label
+			}
+			if state.Version < journalVersion {
+				// Previous timings included tool and reasoning events and
+				// cannot be converted into text timings.
+				for i := range j.entries {
+					j.entries[i].FirstTokenMs = nil
+				}
+				for _, buckets := range []map[string]*Bucket{j.days, j.hours} {
+					for _, bucket := range buckets {
+						bucket.FirstTokenMs, bucket.FirstTokenCount = 0, 0
+						for _, group := range []map[string]*Counter{bucket.ByModel, bucket.ByAccount, bucket.ByEffort, bucket.ByKey} {
+							for _, c := range group {
+								if c != nil {
+									c.FirstTokenMs, c.FirstTokenCount = 0, 0
+								}
+							}
+						}
+					}
+				}
+				j.dirty = true
 			}
 		case !errors.Is(err, os.ErrNotExist):
 			return nil, err
@@ -334,27 +356,28 @@ func (j *Journal) Flush() error {
 	if j == nil || j.path == "" {
 		return nil
 	}
+	j.flushMu.Lock()
+	defer j.flushMu.Unlock()
 	j.mu.Lock()
 	if !j.dirty {
 		j.mu.Unlock()
 		return nil
 	}
-	data, err := json.Marshal(persisted{Version: 1, Entries: j.entries, Days: j.days, Hours: j.hours, Labels: j.labels, KeyLabels: j.keyLabels})
+	data, err := json.Marshal(persisted{Version: journalVersion, Entries: j.entries, Days: j.days, Hours: j.hours, Labels: j.labels, KeyLabels: j.keyLabels})
 	j.dirty = false
 	j.mu.Unlock()
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(j.path), 0o700)
+	}
+	if err == nil {
+		err = atomicwrite.Write(j.path, data, 0o600)
+	}
 	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(j.path), 0o700); err != nil {
-		return err
-	}
-	if err := atomicwrite.Write(j.path, data, 0o600); err != nil {
 		j.mu.Lock()
 		j.dirty = true
 		j.mu.Unlock()
-		return err
 	}
-	return nil
+	return err
 }
 
 // Close stops the persistence loop and writes pending changes.
@@ -386,7 +409,7 @@ type Summary struct {
 	SuccessRate     float64 `json:"successRate"`
 	CacheHitRate    float64 `json:"cacheHitRate"`
 	AvgDurationMs   int64   `json:"avgDurationMs"`
-	AvgFirstTokenMs int64   `json:"avgFirstTokenMs"`
+	AvgFirstTokenMs *int64  `json:"avgFirstTokenMs"`
 }
 
 func summarize(c Counter) Summary {
@@ -399,9 +422,22 @@ func summarize(c Counter) Summary {
 		s.CacheHitRate = float64(c.CachedTokens) / float64(c.InputTokens)
 	}
 	if c.FirstTokenCount > 0 {
-		s.AvgFirstTokenMs = c.FirstTokenMs / c.FirstTokenCount
+		s.AvgFirstTokenMs = new(c.FirstTokenMs / c.FirstTokenCount)
 	}
 	return s
+}
+
+// TodaySummary returns today's downstream request totals without copying logs.
+func (j *Journal) TodaySummary() Summary {
+	if j == nil {
+		return Summary{}
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if bucket := j.days[j.now().Format(dayLayout)]; bucket != nil {
+		return summarize(bucket.Counter)
+	}
+	return Summary{}
 }
 
 // Point is one bucket on the trend chart.
@@ -475,7 +511,11 @@ func (j *Journal) Query(q Query) View {
 		view.Range = "today"
 		from = midnight
 		for h := midnight; !h.After(now); h = h.Add(time.Hour) {
-			keys = append(keys, h.Format(hourLayout))
+			key := h.Format(hourLayout)
+			// Repeated local hours share a persisted bucket. Count it once.
+			if len(keys) == 0 || keys[len(keys)-1] != key {
+				keys = append(keys, key)
+			}
 		}
 		buckets, parseLayout = j.hours, hourLayout
 	}
