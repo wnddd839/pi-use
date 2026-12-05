@@ -160,7 +160,7 @@ func TestDashboardSplitWindowsAndNoCodexOAuth(t *testing.T) {
 func TestDashboardMoreMenuDoesNotSwallowActionsAndClientLayoutIsBalanced(t *testing.T) {
 	html := string(indexHTML)
 	if strings.Contains(html, `<div class="more-menu" onclick="event.stopPropagation()">`) {
-		t.Fatal("more-menu must not call event.stopPropagation() inline before delegated #accounts click handler")
+		t.Fatal("more-menu must not call event.stopPropagation() inline")
 	}
 	for _, want := range []string{
 		`class="client-row-top"`,
@@ -168,9 +168,125 @@ func TestDashboardMoreMenuDoesNotSwallowActionsAndClientLayoutIsBalanced(t *test
 		`class="subkey-form-box"`,
 		`class="subkey-order-list"`,
 		`data-action="toggle"`,
+		`onclick="handleAccountBtn(event,this)"`,
+		`function isLocalAdminHost()`,
+		`id="manualCallbackCard"`,
+		`id="oauthModalError"`,
+		`id="drawerError"`,
+		`id="btnSaveWebTokenOnly"`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("dashboard missing expected UI structure %q", want)
 		}
+	}
+}
+
+func TestManualOAuthCompleteWorksWithoutSessionIDUsingStateLookup(t *testing.T) {
+	h := newAdminHarness(t)
+	startRes := adminRequest(h.handler, http.MethodPost, "/admin/api/oauth/start", `{"label":"Remote Server Account"}`, true)
+	if startRes.Code != http.StatusOK {
+		t.Fatalf("start status=%d body=%s", startRes.Code, startRes.Body.String())
+	}
+	var startOut struct {
+		SessionID    string `json:"sessionId"`
+		AuthorizeURL string `json:"authorizeUrl"`
+	}
+	if err := json.Unmarshal(startRes.Body.Bytes(), &startOut); err != nil {
+		t.Fatal(err)
+	}
+	idx := strings.Index(startOut.AuthorizeURL, "state=")
+	if idx < 0 {
+		t.Fatalf("authorizeUrl missing state: %q", startOut.AuthorizeURL)
+	}
+	stateVal := startOut.AuthorizeURL[idx+len("state="):]
+	if amp := strings.IndexByte(stateVal, '&'); amp >= 0 {
+		stateVal = stateVal[:amp]
+	}
+
+	callbackURL := "http://127.0.0.1:1455/auth/callback?code=code-remote&state=" + stateVal + "&client_id=oaiapp_remote"
+	body, _ := json.Marshal(map[string]any{
+		"sessionId":   "",
+		"callbackUrl": callbackURL,
+	})
+	completeRes := adminRequest(h.handler, http.MethodPost, "/admin/api/oauth/complete", string(body), true)
+	if completeRes.Code != http.StatusOK {
+		t.Fatalf("complete status=%d body=%s", completeRes.Code, completeRes.Body.String())
+	}
+	var completeOut struct {
+		Status    string `json:"status"`
+		AccountID string `json:"accountId"`
+	}
+	if err := json.Unmarshal(completeRes.Body.Bytes(), &completeOut); err != nil {
+		t.Fatal(err)
+	}
+	if completeOut.Status != "completed" || completeOut.AccountID == "" {
+		t.Fatalf("unexpected complete output: %+v", completeOut)
+	}
+}
+
+func TestSingleAccountExportTokensAndBackup(t *testing.T) {
+	h := newAdminHarness(t)
+	a1 := addPhase2Account(t, h, "one@example.com")
+	a2 := addPhase2Account(t, h, "two@example.com")
+	_ = a2
+
+	// Single-account login-state token file export
+	tokRes := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts/tokens?id="+a1, "", true)
+	if tokRes.Code != http.StatusOK {
+		t.Fatalf("single token export status=%d body=%s", tokRes.Code, tokRes.Body.String())
+	}
+	if cd := tokRes.Header().Get("Content-Disposition"); !strings.Contains(cd, "pi-codex-token-") {
+		t.Fatalf("unexpected Content-Disposition: %q", cd)
+	}
+	var tokPayload struct {
+		Format   string           `json:"format"`
+		Version  int              `json:"version"`
+		Accounts []map[string]any `json:"accounts"`
+	}
+	if err := json.Unmarshal(tokRes.Body.Bytes(), &tokPayload); err != nil {
+		t.Fatal(err)
+	}
+	if tokPayload.Format != "pi-codex-tokens" || tokPayload.Version != 1 || len(tokPayload.Accounts) != 1 || tokPayload.Accounts[0]["id"] != a1 {
+		t.Fatalf("expected exactly account %s, got %+v", a1, tokPayload)
+	}
+
+	// Single-account sanitized export
+	sanRes := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts/export?full=false&id="+a1, "", true)
+	if sanRes.Code != http.StatusOK {
+		t.Fatalf("single sanitized export status=%d body=%s", sanRes.Code, sanRes.Body.String())
+	}
+	var sanPayload struct {
+		Accounts []pool.PublicAccount `json:"accounts"`
+	}
+	if err := json.Unmarshal(sanRes.Body.Bytes(), &sanPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(sanPayload.Accounts) != 1 || sanPayload.Accounts[0].ID != a1 {
+		t.Fatalf("expected 1 sanitized account %s, got %+v", a1, sanPayload.Accounts)
+	}
+
+	// Single-account full backup export
+	fullRes := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts/export?full=true&id="+a1, "", true)
+	if fullRes.Code != http.StatusOK {
+		t.Fatalf("single full export status=%d body=%s", fullRes.Code, fullRes.Body.String())
+	}
+	var fullPayload struct {
+		Accounts []map[string]any `json:"accounts"`
+	}
+	if err := json.Unmarshal(fullRes.Body.Bytes(), &fullPayload); err != nil {
+		t.Fatal(err)
+	}
+	if len(fullPayload.Accounts) != 1 || fullPayload.Accounts[0]["id"] != a1 {
+		t.Fatalf("expected 1 full account %s, got %+v", a1, fullPayload.Accounts)
+	}
+
+	// Missing account ID returns 404
+	missingTok := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts/tokens?id=does-not-exist", "", true)
+	if missingTok.Code != http.StatusNotFound {
+		t.Fatalf("missing token export status=%d want=404", missingTok.Code)
+	}
+	missingExp := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts/export?full=false&id=does-not-exist", "", true)
+	if missingExp.Code != http.StatusNotFound {
+		t.Fatalf("missing backup export status=%d want=404", missingExp.Code)
 	}
 }

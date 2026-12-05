@@ -4,9 +4,46 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"strings"
 
 	"pi-codex/internal/pool"
 )
+
+func exportQueryIDs(r *http.Request) []string {
+	rawValues := r.URL.Query()["id"]
+	if len(rawValues) == 0 {
+		return nil
+	}
+	var out []string
+	for _, raw := range rawValues {
+		for _, part := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func safeExportSlug(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else if r == '@' || r == ' ' {
+			b.WriteByte('-')
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	slug := strings.Trim(b.String(), ".-_")
+	if slug == "" {
+		return "account"
+	}
+	return slug
+}
 
 func (h *Handler) accountTokens(w http.ResponseWriter, r *http.Request) {
 	if h.adminPassword() == "" {
@@ -14,12 +51,24 @@ func (h *Handler) accountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet {
-		body, err := h.Pool.ExportTokens()
-		if err != nil {
+		ids := exportQueryIDs(r)
+		body, err := h.Pool.ExportTokensFor(ids...)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			writeError(w, http.StatusNotFound, "account not found")
+			return
+		case errors.Is(err, pool.ErrIncompleteAccount):
+			writeError(w, http.StatusBadRequest, "该账号登录凭据不完整，无法导出登录态")
+			return
+		case err != nil:
 			writeError(w, http.StatusInternalServerError, "could not export login state")
 			return
 		}
-		writeJSONAttachment(w, "pi-codex-tokens-v1.json", body)
+		filename := "pi-codex-tokens-v1.json"
+		if len(ids) == 1 {
+			filename = "pi-codex-token-" + safeExportSlug(ids[0]) + ".json"
+		}
+		writeJSONAttachment(w, filename, body)
 		return
 	}
 

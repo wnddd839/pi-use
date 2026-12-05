@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -662,13 +663,25 @@ func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "full credential backup export requires a configured admin password")
 		return
 	}
-	body, err := h.Pool.Export(full)
+	ids := exportQueryIDs(r)
+	body, err := h.Pool.ExportFor(full, ids...)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "account not found")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	filename := "pi-codex-accounts-sanitized.json"
-	if full {
+	if len(ids) == 1 {
+		slug := safeExportSlug(ids[0])
+		if full {
+			filename = "pi-codex-account-" + slug + "-full.json"
+		} else {
+			filename = "pi-codex-account-" + slug + "-sanitized.json"
+		}
+	} else if full {
 		filename = "pi-codex-accounts-full-backup.json"
 	}
 	writeJSONAttachment(w, filename, body)

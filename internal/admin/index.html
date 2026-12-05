@@ -1712,7 +1712,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             </div>
             <div class="page-actions">
               <button type="button" class="btn xs" onclick="openDiagDrawer()">运行快照</button>
-              <button type="button" class="btn xs" onclick="refreshQuotaAll()">刷新全部额度</button>
+              <button type="button" class="btn xs" onclick="refreshQuotaAll(this)">刷新全部额度</button>
               <button type="button" class="btn primary xs" onclick="openAddModal('oauth')">添加账号</button>
             </div>
           </div>
@@ -1855,7 +1855,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
               <div class="page-sub" id="poolHeaderSub">管理 ChatGPT 订阅账号、自动刷新额度凭据与专属出口绑定。</div>
             </div>
             <div class="page-actions">
-              <button type="button" class="btn" onclick="refreshQuotaAll()">刷新全部额度</button>
+              <button type="button" class="btn" onclick="refreshQuotaAll(this)">刷新全部额度</button>
               <button type="button" class="btn" onclick="openAddModal('import')">迁移登录态 / 导入</button>
               <button type="button" class="btn primary" onclick="openAddModal('oauth')">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
@@ -2221,6 +2221,11 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
 
       <!-- Tab 1: 官方 SIWC 登录 + 同会话网页 Token 承接 -->
       <div id="addPaneOAuth" class="stack-md">
+        <div id="remoteOAuthNotice" class="notice-bar hidden">
+          <strong>远程服务器部署模式：</strong>OpenAI 官方 SIWC 固定回调到本机 <code>http://127.0.0.1:1455/auth/callback</code>。你在浏览器完成登录后，页面显示「无法访问此网站」属正常现象——直接<strong>复制浏览器地址栏中的完整回调 URL</strong>粘贴到下方提交即可入池。
+        </div>
+        <div id="oauthModalError" class="error-inline hidden" role="alert"></div>
+
         <div id="oauthNewFields" class="stack-sm">
           <div class="form-2">
             <div class="field">
@@ -2237,7 +2242,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             <input id="oauthProxy" class="input mono" placeholder="socks5h://127.0.0.1:1080 或 http://user:pass@host:8080">
           </div>
           <div class="row-wrap">
-            <button type="button" id="btnStartOAuth" class="btn primary" onclick="startOAuth()">第 1 步：开始官方 SIWC 登录</button>
+            <button type="button" id="btnStartOAuth" class="btn primary" onclick="startOAuth(this)">第 1 步：开始官方 SIWC 登录</button>
             <span id="oauthModalCbBadge" class="badge neutral">检测回调监听器…</span>
           </div>
         </div>
@@ -2267,24 +2272,30 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
 
           <div id="oauthPendingActions" class="stack-sm">
             <div id="oauthStepHint" class="muted" style="line-height:1.55">已在浏览器打开官方 SIWC 授权页；登录同意后将自动回调入池，并直接进入第 2 步绑定网页额度 Token。</div>
+            <div id="authorizeUrl" class="surface oauth-url-box"></div>
             <div class="row-wrap">
               <a id="authorizeLink" class="btn xs primary" target="_blank" rel="noreferrer" href="#">重新打开授权页</a>
               <button type="button" class="btn xs" onclick="copyAuthorizeUrl()">复制授权链接</button>
+              <button type="button" id="btnToggleManualCb" class="btn xs" onclick="toggleManualCallbackCard()">手动粘贴回调 URL</button>
               <span class="mono muted" id="oauthSession" style="font-size:11px"></span>
             </div>
-            <details id="manualCallbackDetails" class="subtle-details">
-              <summary>远程部署或无法自动回调？展开手动粘贴回调 URL</summary>
-              <div class="stack-sm">
-                <div id="authorizeUrl" class="surface oauth-url-box"></div>
-                <div class="field">
-                  <label class="field-label" for="manualCallback">粘贴浏览器地址栏的完整回调 URL</label>
-                  <textarea id="manualCallback" class="textarea" style="min-height:68px" placeholder="http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=oaiapp_..."></textarea>
-                </div>
-                <div class="row-wrap">
-                  <button type="button" class="btn primary xs" onclick="completeOAuth()">手动完成登录</button>
-                </div>
-              </div>
-            </details>
+          </div>
+        </div>
+
+        <!-- 手动粘贴回调 URL 卡片（远程服务器默认展开可见，无需翻找折叠框，关闭重开弹窗亦可直接粘贴） -->
+        <div id="manualCallbackCard" class="surface-2 stepper hidden">
+          <div class="row-between">
+            <strong style="font-size:12.5px;color:var(--fg)">手动粘贴登录回调 URL</strong>
+            <span class="badge warn">远程部署 / 无法自动回调时使用</span>
+          </div>
+          <div class="muted" style="line-height:1.55">点上方「第 1 步」完成登录同意后，即使浏览器提示无法连接 <code>127.0.0.1:1455</code>，也请直接复制浏览器地址栏里的完整 URL 粘贴到此处（含 <code>code=</code> 与 <code>state=</code>）。</div>
+          <div class="field">
+            <label class="field-label" for="manualCallback">完整回调 URL</label>
+            <textarea id="manualCallback" class="textarea" style="min-height:72px" spellcheck="false" placeholder="http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=oaiapp_..." onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter')completeOAuth($('btnCompleteOAuth'))"></textarea>
+          </div>
+          <div class="row-between">
+            <span class="muted" style="font-size:11px">支持在关闭弹窗后直接粘贴（自动按 state 匹配会话）</span>
+            <button type="button" id="btnCompleteOAuth" class="btn primary xs" onclick="completeOAuth(this)">提交回调 URL 完成登录</button>
           </div>
         </div>
 
@@ -2306,7 +2317,10 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
           <div id="bindWebResult" class="hidden"></div>
           <div class="row-between">
             <button type="button" class="btn xs" onclick="closeAddModal()">稍后再绑定，关闭</button>
-            <button type="button" id="btnSaveWebToken" class="btn primary xs" onclick="submitBindWebToken()">保存并立即查额度</button>
+            <div class="row-wrap">
+              <button type="button" id="btnSaveWebTokenOnly" class="btn xs" onclick="submitBindWebToken(false)">仅保存 Token</button>
+              <button type="button" id="btnSaveWebToken" class="btn primary xs" onclick="submitBindWebToken(true)">保存并立即查额度</button>
+            </div>
           </div>
           <details class="subtle-details">
             <summary>高频更新小技巧：拖拽书签一键复制网页 Token（零插件）</summary>
@@ -2325,7 +2339,13 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
         <div class="surface-2 card-pad stack-sm">
           <strong>在不同实例之间迁移登录态</strong>
           <p class="muted">两端都需要设置管理密码。文件包含明文 Token，不包含代理或网关 Key。导入会跳过已有账号，新账号默认停用；请先停用源端同一账号，再配置并启用目标端。</p>
-          <button type="button" class="btn" onclick="exportTokens()">下载登录态 JSON</button>
+          <div class="field">
+            <label class="field-label" for="exportTokenScope">选择导出范围（支持仅导出单个账号）</label>
+            <div class="input-copy-row">
+              <select id="exportTokenScope" class="select"><option value="">全部账号</option></select>
+              <button type="button" class="btn" onclick="exportTokens($('exportTokenScope').value)">下载登录态 JSON</button>
+            </div>
+          </div>
           <form class="stack-sm" onsubmit="importTokens(event)">
             <label class="field-label" for="importTokenFile">选择登录态 JSON 文件</label>
             <input id="importTokenFile" class="input" type="file" accept=".json,application/json" required>
@@ -2364,6 +2384,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
       </button>
     </div>
     <div class="dialog-body">
+      <div id="drawerError" class="error-inline hidden" role="alert"></div>
       <input id="editId" type="hidden">
       <div class="field">
         <label class="field-label" for="editLabel">账号标签</label>
@@ -2398,10 +2419,20 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
         </div>
         <div class="scope-note">对应官网 <a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer" style="text-decoration:underline">chatgpt.com/settings/usage?tab=overview</a> 页面，仅保存 accessToken 与 account.id，全程不涉及 Codex 授权。</div>
       </div>
+
+      <div style="border-top:1px solid var(--border);padding-top:14px" class="stack-sm">
+        <strong style="font-size:13px">导出此账号（单账号）</strong>
+        <div class="muted">仅导出当前这一个账号的信息，不包含号池内的其他账号。</div>
+        <div class="row-wrap">
+          <button type="button" class="btn xs primary" onclick="exportTokens($('editId').value)">导出登录态 JSON</button>
+          <button type="button" class="btn xs" onclick="exportAccounts(false, $('editId').value)">导出脱敏信息</button>
+          <button type="button" class="btn xs danger" onclick="exportAccounts(true, $('editId').value)">导出完整备份</button>
+        </div>
+      </div>
     </div>
     <div class="dialog-foot">
-      <button type="button" class="btn" onclick="refreshQuotaOne()">刷新额度</button>
-      <button type="button" class="btn primary" onclick="saveAccountPatch()">保存更改</button>
+      <button type="button" id="btnDrawerQuota" class="btn" onclick="refreshQuotaOne(this)">刷新额度</button>
+      <button type="button" id="btnDrawerSave" class="btn primary" onclick="saveAccountPatch(this)">保存更改</button>
     </div>
   </div>
 </div>
@@ -2538,8 +2569,19 @@ function toast(text, kind) {
   $('toast').appendChild(node);
   setTimeout(() => node.remove(), 4200);
 }
+function isLocalAdminHost() {
+  const h = (window.location.hostname || '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+}
+function formatApiError(err) {
+  const raw = String((err && err.message) || err || '未知错误');
+  if (raw === 'cross-origin admin mutations are rejected') {
+    return '管理台同源校验未通过：若经反向代理（Nginx/Caddy/CDN）访问，请确认使用 HTTPS 或代理透传了与浏览器一致的 Host 与 Sec-Fetch-Site 头。';
+  }
+  return raw;
+}
 function showError(err) {
-  const msg = String((err && err.message) || err || '未知错误');
+  const msg = formatApiError(err);
   $('errorText').textContent = msg;
   $('error').classList.add('show');
   toast(msg, 'error');
@@ -2938,12 +2980,14 @@ function renderOverview() {
     $('healthText').textContent = '无可用账号（' + cooling + ' 冷却）';
   }
 
-  const cbText = ov.callbackListening ? '自动回调就绪' : '手动回调模式';
+  const localHost = isLocalAdminHost();
+  const autoCbReady = localHost && !!ov.callbackListening;
+  const cbText = autoCbReady ? '自动回调就绪' : (localHost ? '手动回调模式' : '远程手动回调');
   $('callbackState').textContent = cbText;
-  $('callbackState').className = 'badge ' + (ov.callbackListening ? 'ok' : 'warn');
+  $('callbackState').className = 'badge ' + (autoCbReady ? 'ok' : 'warn');
   if ($('oauthModalCbBadge')) {
     $('oauthModalCbBadge').textContent = cbText;
-    $('oauthModalCbBadge').className = 'badge ' + (ov.callbackListening ? 'ok' : 'warn');
+    $('oauthModalCbBadge').className = 'badge ' + (autoCbReady ? 'ok' : 'warn');
   }
 
   // Overview Left: Account health & split 5h / 7d quota meters
@@ -2998,7 +3042,7 @@ function renderOverview() {
   $('ovSummaryRows').innerHTML = [
     ['上游协议路由', '<span class="mono">' + esc(cfg.upstreamBaseUrl || 'https://api.openai.com/v1') + '</span>'],
     ['额度查询方式', '<span style="color:var(--ok)">ChatGPT 网页 Token（绕开 Codex）</span> · <a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer" style="text-decoration:underline;color:var(--fg-2)">官网用量 ↗</a>'],
-    ['回调监听器', ov.callbackListening ? '<span class="mono" style="color:var(--ok)">' + esc(cfg.oauthCallbackAddr || '127.0.0.1:1455') + '</span>' : '<span style="color:var(--warn)">未监听（手动粘贴模式）</span>'],
+    ['回调监听器', autoCbReady ? '<span class="mono" style="color:var(--ok)">' + esc(cfg.oauthCallbackAddr || '127.0.0.1:1455') + '</span>' : (!localHost ? '<span style="color:var(--warn)">远程部署 · 需手动粘贴回调 URL</span>' : '<span style="color:var(--warn)">未监听（手动粘贴模式）</span>')],
     ['管理台密码', pwEnabled ? '<span style="color:var(--ok)">已保护</span>' : '<button type="button" class="link-btn" onclick="selectTab(\'tab-client\')">未启用（仅回环）· 前往设置 →</button>'],
     ['Host Identity', '<span class="mono" style="font-size:11px">' + esc(ov.hostId || '—') + '</span>']
   ].map(([k, v]) => '<div class="kv-row"><span class="kv-k">' + k + '</span><span class="kv-v">' + v + '</span></div>').join('');
@@ -3091,7 +3135,7 @@ function quotaCardHtml(a) {
       }
     }
     const expiredNotice = wt.state === 'expired'
-      ? '<div class="row-between" style="padding-top:6px;border-top:1px solid var(--border)"><span style="font-size:11px;color:var(--err)">网页 Token 已过期，刷新前请重新粘贴</span><button type="button" class="btn danger xs" data-action="bindweb" data-id="' + esc(a.id) + '">更新 Token</button></div>'
+      ? '<div class="row-between" style="padding-top:6px;border-top:1px solid var(--border)"><span style="font-size:11px;color:var(--err)">网页 Token 已过期，刷新前请重新粘贴</span><button type="button" class="btn danger xs" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">更新 Token</button></div>'
       : '';
     return '<div class="surface-2 quota-panel">' +
       '<div class="quota-head">' +
@@ -3101,6 +3145,7 @@ function quotaCardHtml(a) {
         '</span>' +
         '<span class="row-wrap" style="gap:8px;font-size:11px;color:var(--fg-3)">' +
           (a.quota.fetched_at ? '<span class="mono">测于 ' + esc(fmtTime(a.quota.fetched_at)) + '</span>' : '') +
+          '<button type="button" class="link-btn" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">换 Token</button>' +
           '<a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer" style="color:var(--fg-2)">官网用量 ↗</a>' +
         '</span>' +
       '</div>' +
@@ -3118,7 +3163,7 @@ function quotaCardHtml(a) {
         '<div><div style="font-size:12px;color:var(--fg);font-weight:500">尚未绑定网页额度 Token</div>' +
         '<div style="font-size:11px;color:var(--fg-3);margin-top:2px">粘贴 chatgpt.com/api/auth/session JSON 或官网用量页 cURL，即可独立查看 5 小时 / 7 天额度</div></div>' +
         '<div class="row-wrap">' +
-          '<button type="button" class="btn primary xs" data-action="bindweb" data-id="' + esc(a.id) + '">绑定网页 Token</button>' +
+          '<button type="button" class="btn primary xs" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">绑定网页 Token</button>' +
           '<a class="btn xs" href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer">官网用量 ↗</a>' +
         '</div>' +
       '</div>' +
@@ -3129,14 +3174,17 @@ function quotaCardHtml(a) {
       '<div class="quota-cta-row">' +
         '<div><div style="font-size:12px;color:var(--err);font-weight:500">网页额度 Token 已过期</div>' +
         '<div style="font-size:11px;color:var(--fg-3);margin-top:2px">请重新从 chatgpt.com/api/auth/session 复制最新会话 JSON</div></div>' +
-        '<button type="button" class="btn danger xs" data-action="bindweb" data-id="' + esc(a.id) + '">更新网页 Token</button>' +
+        '<button type="button" class="btn danger xs" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">更新网页 Token</button>' +
       '</div>' +
     '</div>';
   }
   return '<div class="surface-2 quota-panel">' +
     '<div class="quota-cta-row">' +
       '<span class="row-wrap" style="gap:6px"><span style="font-size:12px;color:var(--fg-2)">已绑定网页 Token</span><span class="badge ' + wt.badgeClass + '" style="padding:0 6px;font-size:10px">' + esc(wt.short) + '</span></span>' +
-      '<button type="button" class="btn primary xs" data-action="quota" data-id="' + esc(a.id) + '">立即查额度</button>' +
+      '<div class="row-wrap">' +
+        '<button type="button" class="btn xs" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">换 Token</button>' +
+        '<button type="button" class="btn primary xs" data-action="quota" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">立即查额度</button>' +
+      '</div>' +
     '</div>' +
   '</div>';
 }
@@ -3230,9 +3278,9 @@ function renderAccounts() {
         const stBadge = !a.enabled ? '<span class="badge neutral">已禁用</span>' : (cooling ? '<span class="badge warn">冷却中</span>' : '<span class="badge ok"><span class="dot"></span>就绪</span>');
         const { win5h, win7d } = extractQuotaWindows(a.quota);
         const empty5h = wt.state === 'missing'
-          ? '<button type="button" class="btn primary xs" data-action="bindweb" data-id="' + esc(a.id) + '">绑定网页 Token</button>'
+          ? '<button type="button" class="btn primary xs" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">绑定网页 Token</button>'
           : (wt.state === 'expired'
-            ? '<button type="button" class="btn danger xs" data-action="bindweb" data-id="' + esc(a.id) + '">更新过期 Token</button>'
+            ? '<button type="button" class="btn danger xs" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">更新过期 Token</button>'
             : '<span class="muted">待查询</span>');
         const s = a.stats || {};
         return '<tr>' +
@@ -3244,12 +3292,13 @@ function renderAccounts() {
           '<td class="mono" style="font-size:11px;white-space:nowrap">OK ' + (s.successes || 0) + ' / FAIL ' + (s.failures || 0) + '<div class="muted">' + fmtNum((s.inputTokens || 0) + (s.outputTokens || 0)) + ' tok</div></td>' +
           '<td class="mono" style="font-size:11px;white-space:nowrap">' + esc(proxyShort(a.proxy)) + (a.sharedProxy ? ' <span class="badge warn" style="padding:0 5px;font-size:10px">共享</span>' : '') + '</td>' +
           '<td style="text-align:right;white-space:nowrap"><div class="row-wrap" style="justify-content:flex-end;flex-wrap:nowrap;gap:5px">' +
-            '<button type="button" class="btn xs' + (!a.enabled ? ' primary' : '') + '" data-action="toggle" data-id="' + esc(a.id) + '">' + (a.enabled ? '禁用' : '启用') + '</button>' +
-            '<button type="button" class="btn xs" data-action="test" data-id="' + esc(a.id) + '">测试</button>' +
-            '<button type="button" class="btn xs" data-action="quota" data-id="' + esc(a.id) + '">额度</button>' +
-            '<button type="button" class="btn xs" data-action="edit" data-id="' + esc(a.id) + '">编辑</button>' +
-            '<button type="button" class="btn xs" data-action="checkip" data-id="' + esc(a.id) + '">查 IP</button>' +
-            '<button type="button" class="btn xs danger" data-action="delete" data-id="' + esc(a.id) + '">删除</button>' +
+            '<button type="button" class="btn xs' + (!a.enabled ? ' primary' : '') + '" data-action="toggle" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">' + (a.enabled ? '禁用' : '启用') + '</button>' +
+            '<button type="button" class="btn xs" data-action="test" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">测试</button>' +
+            '<button type="button" class="btn xs" data-action="quota" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">额度</button>' +
+            '<button type="button" class="btn xs" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">换 Token</button>' +
+            '<button type="button" class="btn xs" data-action="edit" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">编辑</button>' +
+            '<button type="button" class="btn xs" data-action="checkip" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">查 IP</button>' +
+            '<button type="button" class="btn xs danger" data-action="delete" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">删除</button>' +
           '</div></td>' +
         '</tr>';
       }).join('') +
@@ -3273,12 +3322,13 @@ function renderAccounts() {
     const menuOpen = state.openMenuId === a.id;
     const moreMenu = menuOpen ? (
       '<div class="more-menu">' +
-        '<button type="button" data-action="bindweb" data-id="' + esc(a.id) + '">' + (a.hasWebSessionToken ? '更新网页 Token' : '绑定网页 Token') + '</button>' +
-        '<button type="button" data-action="edit" data-id="' + esc(a.id) + '">编辑与出口代理</button>' +
-        '<button type="button" data-action="checkip" data-id="' + esc(a.id) + '">检查出口 IP</button>' +
-        '<button type="button" data-action="toggle" data-id="' + esc(a.id) + '">' + (a.enabled ? '禁用账号' : '启用账号') + '</button>' +
+        '<button type="button" data-action="bindweb" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">' + (a.hasWebSessionToken ? '更新网页 Token' : '绑定网页 Token') + '</button>' +
+        '<button type="button" data-action="edit" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">编辑与出口代理</button>' +
+        '<button type="button" data-action="checkip" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">检查出口 IP</button>' +
+        '<button type="button" data-action="exporttoken" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">导出此账号登录态</button>' +
+        '<button type="button" data-action="toggle" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">' + (a.enabled ? '禁用账号' : '启用账号') + '</button>' +
         '<div class="more-divider"></div>' +
-        '<button type="button" class="danger-item" data-action="delete" data-id="' + esc(a.id) + '">删除账号</button>' +
+        '<button type="button" class="danger-item" data-action="delete" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">删除账号</button>' +
       '</div>'
     ) : '';
 
@@ -3295,9 +3345,9 @@ function renderAccounts() {
           '<div class="acct-meta" title="' + esc(a.id) + '">' + esc(a.email || a.id) + ' · SIWC 过期 ' + fmtTime(a.tokenExpiresAt) + '</div>' +
         '</div>' +
         '<div class="acct-actions">' +
-          (!a.enabled ? '<button type="button" class="btn primary xs" data-action="toggle" data-id="' + esc(a.id) + '">启用</button>' : '') +
-          '<button type="button" class="btn xs" data-action="test" data-id="' + esc(a.id) + '">测试</button>' +
-          '<button type="button" class="btn xs" data-action="quota" data-id="' + esc(a.id) + '">' + (a.quota ? '刷新额度' : '查额度') + '</button>' +
+          (!a.enabled ? '<button type="button" class="btn primary xs" data-action="toggle" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">启用</button>' : '') +
+          '<button type="button" class="btn xs" data-action="test" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">测试</button>' +
+          '<button type="button" class="btn xs" data-action="quota" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">' + (a.quota ? '刷新额度' : '查额度') + '</button>' +
           '<button type="button" class="btn icon-only" aria-label="更多操作" onclick="event.stopPropagation();toggleMoreMenu(\'' + esc(a.id) + '\')">⋯</button>' +
           moreMenu +
         '</div>' +
@@ -3319,6 +3369,13 @@ function toggleMoreMenu(id) {
 }
 
 /* ---------- Data Loading ---------- */
+function renderExportAccountSelector() {
+  const sel = $('exportTokenScope');
+  if (!sel) return;
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">全部账号（共 ' + state.accounts.length + ' 个）</option>' +
+    state.accounts.map(a => '<option value="' + esc(a.id) + '"' + (a.id === cur ? ' selected' : '') + '>仅导出：' + esc(accountName(a)) + (a.email && a.label ? ' (' + esc(a.email) + ')' : '') + '</option>').join('');
+}
 async function refreshAll(manual = false) {
   clearError();
   try {
@@ -3328,6 +3385,7 @@ async function refreshAll(manual = false) {
     renderOverview();
     renderAccounts();
     renderSubKeyAccounts();
+    renderExportAccountSelector();
     renderSidebar();
     if (manual) toast('状态已刷新');
   } catch (err) { showError(err); }
@@ -3337,11 +3395,33 @@ async function loadAccounts() {
 }
 
 /* ---------- Unified Add Account & Seamless Web Token Capture Flow ---------- */
+function setOAuthModalError(err) {
+  const el = $('oauthModalError');
+  if (!el) return;
+  if (!err) {
+    el.classList.add('hidden');
+    el.textContent = '';
+    return;
+  }
+  el.textContent = formatApiError(err);
+  el.classList.remove('hidden');
+}
+function toggleManualCallbackCard(forceOpen) {
+  const card = $('manualCallbackCard');
+  if (!card) return;
+  const show = typeof forceOpen === 'boolean' ? forceOpen : card.classList.contains('hidden');
+  card.classList.toggle('hidden', !show);
+  if (show && $('manualCallback')) setTimeout(() => $('manualCallback').focus(), 40);
+}
 function openAddModal(tab = 'oauth') {
   state.webBindAccountId = '';
   state.webBindSubmitting = false;
   state.webBindLastSubmitted = '';
+  if (!state.sessionId) {
+    try { state.sessionId = sessionStorage.getItem('piCodexOAuthSessionId') || null; } catch (_) {}
+  }
   if (state.webBindDebounce) { clearTimeout(state.webBindDebounce); state.webBindDebounce = null; }
+  setOAuthModalError(null);
   $('addAccountModal').classList.add('open');
   $('addModalTitle').textContent = '添加账号至号池';
   $('addModalSub').textContent = '通过官方 SIWC 登录获取智能体凭据，随后复用同一浏览器登录态顺手绑定网页额度 Token（完全绕开 Codex）。';
@@ -3354,6 +3434,10 @@ function openAddModal(tab = 'oauth') {
   $('bindWebResult').classList.add('hidden');
   $('bindWebResult').innerHTML = '';
   $('manualCallback').value = '';
+  const needManual = !isLocalAdminHost() || !(state.overview && state.overview.callbackListening);
+  $('remoteOAuthNotice').classList.toggle('hidden', isLocalAdminHost());
+  $('manualCallbackCard').classList.toggle('hidden', !needManual);
+  renderExportAccountSelector();
   setAddTab(tab);
 }
 function openWebBindModal(accountId) {
@@ -3363,14 +3447,17 @@ function openWebBindModal(accountId) {
   state.webBindLastSubmitted = '';
   if (state.webBindDebounce) { clearTimeout(state.webBindDebounce); state.webBindDebounce = null; }
   if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
+  setOAuthModalError(null);
   $('addAccountModal').classList.add('open');
   const displayName = account ? accountName(account) : accountId;
   $('addModalTitle').textContent = '绑定网页额度 Token · ' + displayName;
   $('addModalSub').textContent = '复用浏览器 ChatGPT 登录态获取网页 session Token，直接查询 5 小时与 7 天额度，全程不走 Codex 授权。';
   $('addTabRow').classList.add('hidden');
   setAddTab('oauth');
+  $('remoteOAuthNotice').classList.add('hidden');
   $('oauthNewFields').classList.add('hidden');
   $('oauthBox').classList.add('hidden');
+  $('manualCallbackCard').classList.add('hidden');
   $('webBindPane').classList.remove('hidden');
   $('webBindTitle').textContent = '为 ' + displayName + ' 绑定网页额度 Token';
   $('webBindAccountTag').className = 'badge ' + (account && account.hasWebSessionToken ? 'info' : 'ok');
@@ -3386,6 +3473,7 @@ function closeAddModal() {
   $('importJson').value = '';
   $('importError').classList.add('hidden');
   $('importError').textContent = '';
+  setOAuthModalError(null);
   if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
   if (state.webBindDebounce) { clearTimeout(state.webBindDebounce); state.webBindDebounce = null; }
   if (window.location.hash.startsWith('#bind-web=')) {
@@ -3432,7 +3520,9 @@ function updateOAuthStepperUI(snap) {
 function activatePostSIWCWebBind(accountId) {
   state.webBindAccountId = accountId;
   state.webBindLastSubmitted = '';
+  try { sessionStorage.removeItem('piCodexOAuthSessionId'); } catch (_) {}
   $('oauthPendingActions').classList.add('hidden');
+  $('manualCallbackCard').classList.add('hidden');
   $('webBindPane').classList.remove('hidden');
   const account = state.accounts.find(a => a.id === accountId);
   const displayName = account ? accountName(account) : accountId;
@@ -3445,14 +3535,18 @@ function activatePostSIWCWebBind(accountId) {
   setTimeout(() => { if ($('bindWebInput')) $('bindWebInput').focus(); }, 80);
 }
 
-async function startOAuth() {
+async function startOAuth(btn) {
   clearError();
+  setOAuthModalError(null);
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '正在创建授权会话…'; }
   try {
     const payload = { label: $('oauthLabel').value };
     if ($('oauthProxyId').value) payload.proxyId = $('oauthProxyId').value;
     else if ($('oauthProxy').value.trim()) payload.proxy = $('oauthProxy').value.trim();
     const data = await api('/admin/api/oauth/start', { method: 'POST', body: JSON.stringify(payload) });
     state.sessionId = data.sessionId;
+    try { sessionStorage.setItem('piCodexOAuthSessionId', data.sessionId); } catch (_) {}
     state.oauthCurrentUrl = data.authorizeUrl;
     $('oauthBox').classList.remove('hidden');
     $('oauthPendingActions').classList.remove('hidden');
@@ -3461,12 +3555,21 @@ async function startOAuth() {
     $('authorizeLink').href = safeUrl(data.authorizeUrl, '#');
     $('authorizeLink').textContent = '重新打开授权页';
     $('oauthSession').textContent = '会话 ' + data.sessionId.slice(0, 10);
-    if (!data.callbackListening) $('manualCallbackDetails').open = true;
+    const needManual = !isLocalAdminHost() || !data.callbackListening;
+    $('oauthStepHint').textContent = needManual
+      ? '已在浏览器打开官方 SIWC 授权页；登录同意后浏览器会跳转到 http://127.0.0.1:1455/auth/callback?...（无法访问属正常现象），请复制地址栏中的完整 URL 粘贴到下方「手动粘贴登录回调 URL」框中提交。'
+      : '已在浏览器打开官方 SIWC 授权页；登录同意后将自动回调入池，并直接进入第 2 步绑定网页额度 Token。';
+    $('manualCallbackCard').classList.toggle('hidden', !needManual);
     updateOAuthStepperUI({ status: 'pending' });
     window.open(data.authorizeUrl, '_blank', 'noopener');
     if (state.oauthTimer) clearInterval(state.oauthTimer);
     state.oauthTimer = setInterval(pollOAuth, 1800);
-  } catch (err) { showError(err); }
+  } catch (err) {
+    setOAuthModalError(err);
+    showError(err);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 }
 
 async function pollOAuth() {
@@ -3482,22 +3585,33 @@ async function pollOAuth() {
         await refreshAll();
         if (status.accountId) activatePostSIWCWebBind(status.accountId);
       } else if (status.error) {
+        setOAuthModalError(status.error);
         showError(status.error);
       }
     }
   } catch (err) {
     if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
+    setOAuthModalError(err);
     showError(err);
   }
 }
 
-async function completeOAuth() {
-  if (!state.sessionId) { showError('请先发起 SIWC 登录会话'); return; }
-  const raw = $('manualCallback').value.trim();
-  if (!raw) { showError('请粘贴完整的回调 URL'); return; }
+async function completeOAuth(btn) {
+  setOAuthModalError(null);
+  const raw = ($('manualCallback').value || '').trim().replace(/^["'`\s]+|["'`\s]+$/g, '');
+  if (!raw) {
+    setOAuthModalError('请粘贴完整的回调 URL（以 http://127.0.0.1:1455/auth/callback? 开头）');
+    return;
+  }
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '提交回调中…'; }
   try {
-    const status = await api('/admin/api/oauth/complete', { method: 'POST', body: JSON.stringify({ sessionId: state.sessionId, callbackUrl: raw }) });
+    const status = await api('/admin/api/oauth/complete', {
+      method: 'POST',
+      body: JSON.stringify({ sessionId: state.sessionId || '', callbackUrl: raw })
+    });
     $('manualCallback').value = '';
+    $('oauthBox').classList.remove('hidden');
     updateOAuthStepperUI(status);
     if (status.status === 'completed') {
       if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
@@ -3505,7 +3619,12 @@ async function completeOAuth() {
       await refreshAll();
       if (status.accountId) activatePostSIWCWebBind(status.accountId);
     }
-  } catch (err) { showError(err); }
+  } catch (err) {
+    setOAuthModalError(err);
+    showError(err);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 }
 
 function looksReadyWebTokenInput(raw) {
@@ -3528,12 +3647,12 @@ function onBindWebInputChange() {
   if (!looksReadyWebTokenInput(raw)) return;
   state.webBindDebounce = setTimeout(() => {
     if (!state.webBindSubmitting && $('bindWebInput').value.trim() === raw) {
-      submitBindWebToken();
+      submitBindWebToken(true);
     }
   }, 260);
 }
 
-async function submitBindWebToken() {
+async function submitBindWebToken(fetchQuota = true) {
   const id = state.webBindAccountId;
   if (!id) { showError('未指定目标账号'); return; }
   const raw = $('bindWebInput').value.trim();
@@ -3542,14 +3661,16 @@ async function submitBindWebToken() {
   state.webBindSubmitting = true;
   state.webBindLastSubmitted = raw;
   const btn = $('btnSaveWebToken');
-  if (btn) { btn.disabled = true; btn.textContent = '保存并查额度中…'; }
+  const btnOnly = $('btnSaveWebTokenOnly');
+  if (btn) { btn.disabled = true; btn.textContent = fetchQuota ? '保存并查额度中…' : '保存中…'; }
+  if (btnOnly) btnOnly.disabled = true;
   const resEl = $('bindWebResult');
   resEl.classList.remove('hidden');
-  resEl.innerHTML = '<div class="muted" style="font-size:12px">正在保存网页 Token 并拉取 5 小时 / 7 天实时额度…</div>';
+  resEl.innerHTML = '<div class="muted" style="font-size:12px">' + (fetchQuota ? '正在保存网页 Token 并拉取 5 小时 / 7 天实时额度…' : '正在保存网页 Token…') + '</div>';
   try {
     const resp = await api('/admin/api/accounts/' + encodeURIComponent(id), {
       method: 'PATCH',
-      body: JSON.stringify({ webSessionToken: raw, fetchQuota: true })
+      body: JSON.stringify({ webSessionToken: raw, fetchQuota: !!fetchQuota })
     });
     const acct = resp.account || {};
     updateOAuthStepperUI({ status: 'completed', webBound: true });
@@ -3557,7 +3678,7 @@ async function submitBindWebToken() {
     if (resp.quotaError) {
       resEl.innerHTML = '<div class="notice-bar"><strong>网页 Token 已保存</strong>，但本次即时查额度返回错误：<code>' + esc(resp.quotaError) + '</code>（可检查账号出口代理或稍后在卡片重试）。</div>';
       toast('网页 Token 已保存（查额度失败）', 'error');
-    } else if (acct.quota) {
+    } else if (acct.quota && fetchQuota) {
       const { win5h, win7d } = extractQuotaWindows(acct.quota);
       const wt = webTokenStatus(acct);
       resEl.innerHTML = '<div class="surface" style="padding:12px;display:flex;flex-direction:column;gap:8px">' +
@@ -3568,16 +3689,17 @@ async function submitBindWebToken() {
       toast('网页 Token 已绑定，5h / 7d 额度已刷新');
     } else {
       resEl.innerHTML = '<div class="badge ok">网页 Token 已保存</div>';
-      toast('网页 Token 已绑定');
+      toast('网页 Token 已保存');
     }
     await refreshAll();
   } catch (err) {
     state.webBindLastSubmitted = '';
-    resEl.innerHTML = '<div class="error-inline">' + esc((err && err.message) || err) + '</div>';
+    resEl.innerHTML = '<div class="error-inline">' + esc(formatApiError(err)) + '</div>';
     showError(err);
   } finally {
     state.webBindSubmitting = false;
     if (btn) { btn.disabled = false; btn.textContent = '保存并立即查额度'; }
+    if (btnOnly) btnOnly.disabled = false;
   }
 }
 
@@ -3594,23 +3716,54 @@ function initBookmarklet() {
 function copyAuthorizeUrl() { if (state.oauthCurrentUrl) copyText(state.oauthCurrentUrl); }
 
 /* ---------- Account Actions & Drawer ---------- */
-async function accountAction(action, id) {
+function handleAccountBtn(event, btn) {
+  if (event) event.stopPropagation();
+  if (!btn || btn.disabled) return;
+  accountAction(btn.dataset.action, btn.dataset.id, btn);
+}
+async function accountAction(action, id, btn) {
+  const hadMenu = !!state.openMenuId;
   state.openMenuId = null;
   clearError();
+  if (action === 'bindweb') {
+    if (hadMenu) renderAccounts();
+    openWebBindModal(id);
+    return;
+  }
+  if (action === 'edit') {
+    if (hadMenu) renderAccounts();
+    openEdit(id);
+    return;
+  }
+  if (action === 'exporttoken') {
+    if (hadMenu) renderAccounts();
+    exportTokens(id);
+    return;
+  }
+  const account = state.accounts.find(a => a.id === id);
+  if (action === 'quota' && account && webTokenStatus(account).state !== 'ok') {
+    if (hadMenu) renderAccounts();
+    openWebBindModal(id);
+    return;
+  }
+  if (action === 'delete' && !confirm('确定移除该账户及其存储的凭据吗？')) {
+    if (hadMenu) renderAccounts();
+    return;
+  }
+  const busyText = {
+    toggle: account && account.enabled ? '禁用中…' : '启用中…',
+    quota: '查额度中…',
+    test: '测试中…',
+    checkip: '查 IP 中…',
+    delete: '删除中…'
+  }[action] || '处理中…';
+  const origText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = busyText; }
   try {
     if (action === 'toggle') {
-      const account = state.accounts.find(a => a.id === id);
       await api('/admin/api/accounts/' + encodeURIComponent(id) + '/' + (account && account.enabled ? 'disable' : 'enable'), { method: 'POST', body: '{}' });
       toast(account && account.enabled ? '账户已禁用' : '账户已启用');
-    } else if (action === 'bindweb') {
-      openWebBindModal(id);
-      return;
     } else if (action === 'quota') {
-      const account = state.accounts.find(a => a.id === id);
-      if (account && webTokenStatus(account).state !== 'ok') {
-        openWebBindModal(id);
-        return;
-      }
       await api('/admin/api/accounts/' + encodeURIComponent(id) + '/quota', { method: 'POST', body: '{}' });
       toast('5h / 7d 额度已刷新');
     } else if (action === 'test') {
@@ -3621,20 +3774,33 @@ async function accountAction(action, id) {
       const probe = result.result || {};
       toast(probe.ok ? ('出口 IP ' + probe.ip + ' · ' + probe.elapsedMs + 'ms') : ('IP 检查失败：' + (probe.error || '未知错误')), probe.ok ? '' : 'error');
     } else if (action === 'delete') {
-      if (!confirm('确定移除该账户及其存储的凭据吗？')) return;
       await api('/admin/api/accounts/' + encodeURIComponent(id), { method: 'DELETE' });
       toast('账户已删除');
-    } else if (action === 'edit') {
-      openEdit(id);
-      return;
     }
     await refreshAll();
-  } catch (err) { showError(err); }
+  } catch (err) {
+    showError(err);
+    if (hadMenu) renderAccounts();
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = origText; }
+  }
 }
 
+function setDrawerError(err) {
+  const el = $('drawerError');
+  if (!el) return;
+  if (!err) {
+    el.classList.add('hidden');
+    el.textContent = '';
+    return;
+  }
+  el.textContent = formatApiError(err);
+  el.classList.remove('hidden');
+}
 function openEdit(id) {
   const account = state.accounts.find(a => a.id === id);
   if (!account) return;
+  setDrawerError(null);
   $('editId').value = id;
   $('drawerTitle').textContent = '编辑账户 · ' + accountName(account);
   $('drawerSub').textContent = (account.email || account.id) + ' · SIWC 过期 ' + fmtTime(account.tokenExpiresAt);
@@ -3656,11 +3822,12 @@ function openEdit(id) {
   badge.textContent = wt.text;
   $('drawer').classList.add('open');
 }
-function closeDrawer() { $('drawer').classList.remove('open'); }
+function closeDrawer() { setDrawerError(null); $('drawer').classList.remove('open'); }
 function openDiagDrawer() { $('diagDrawer').classList.add('open'); }
 function closeDiagDrawer() { $('diagDrawer').classList.remove('open'); }
 
-async function saveAccountPatch() {
+async function saveAccountPatch(btn) {
+  setDrawerError(null);
   const patch = { label: $('editLabel').value };
   if ($('clearProxy').checked) patch.proxy = '';
   else if ($('editProxyId').value) patch.proxyId = $('editProxyId').value;
@@ -3674,6 +3841,8 @@ async function saveAccountPatch() {
   } else if (accountId!==state.editOriginalWebAccountId) {
     patch.webAccountId = accountId;
   }
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = newToken ? '保存并查额度中…' : '保存中…'; }
   try {
     const resp = await api('/admin/api/accounts/' + encodeURIComponent($('editId').value), { method: 'PATCH', body: JSON.stringify(patch) });
     closeDrawer();
@@ -3683,22 +3852,38 @@ async function saveAccountPatch() {
       toast(newToken ? '账户已保存并刷新 5h / 7d 额度' : '账户已保存');
     }
     await refreshAll();
-  } catch (err) { showError(err); }
+  } catch (err) {
+    setDrawerError(err);
+    showError(err);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 }
 
-async function refreshQuotaOne() {
+async function refreshQuotaOne(btn) {
+  setDrawerError(null);
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '查询中…'; }
   try {
     await api('/admin/api/accounts/' + encodeURIComponent($('editId').value) + '/quota', { method: 'POST', body: '{}' });
     toast('额度已刷新');
     await refreshAll();
-  } catch (err) { showError(err); }
+  } catch (err) {
+    setDrawerError(err);
+    showError(err);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
 }
-async function refreshQuotaAll() {
+async function refreshQuotaAll(btn) {
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
   try {
     const result = await api('/admin/api/accounts/quota-refresh', { method: 'POST', body: '{}' });
     toast('已为 ' + (result.refreshed || 0) + ' 个账户刷新额度');
     await refreshAll();
   } catch (err) { showError(err); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = orig; } }
 }
 async function importAccounts(button) {
   const text = $('importJson').value.trim();
@@ -3731,13 +3916,30 @@ async function submitAccountImport(button, path, read) {
   } catch (err) { showImportError(err.message); }
   finally { button.disabled = false; }
 }
-async function exportTokens() {
-  if (!confirm('登录态 JSON 包含明文 Token。请仅在可信设备之间传输，不要公开或提交到 Git。确定下载吗？')) return;
-  await downloadAccounts('/admin/api/accounts/tokens', 'pi-codex-tokens-v1.json');
+function safeFileSlug(raw) {
+  const s = String(raw || '').trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  return s || 'account';
 }
-async function exportAccounts(full) {
-  if (full && !confirm('完整备份包含原始 access、refresh 与额度 Token。确定继续吗？')) return;
-  await downloadAccounts('/admin/api/accounts/export?full=' + full, full ? 'pi-codex-accounts-full-backup.json' : 'pi-codex-accounts-sanitized.json');
+async function exportTokens(accountId = '') {
+  const id = String(accountId || '').trim();
+  const acct = id ? state.accounts.find(a => a.id === id) : null;
+  const targetLabel = acct ? ('账号「' + accountName(acct) + '」的') : '全部账号的';
+  if (!confirm('即将导出' + targetLabel + '登录态 JSON（包含明文 Token）。请仅在可信设备之间传输，不要公开或提交到 Git。确定下载吗？')) return;
+  const path = id ? ('/admin/api/accounts/tokens?id=' + encodeURIComponent(id)) : '/admin/api/accounts/tokens';
+  const filename = id ? ('pi-codex-token-' + safeFileSlug(acct ? (acct.email || acct.id) : id) + '.json') : 'pi-codex-tokens-v1.json';
+  await downloadAccounts(path, filename);
+}
+async function exportAccounts(full, accountId = '') {
+  const id = String(accountId || '').trim();
+  const acct = id ? state.accounts.find(a => a.id === id) : null;
+  const targetLabel = acct ? ('账号「' + accountName(acct) + '」的') : '全部账号的';
+  if (full && !confirm('即将导出' + targetLabel + '完整备份（包含原始 access、refresh 与额度 Token）。确定继续吗？')) return;
+  const path = '/admin/api/accounts/export?full=' + (full ? 'true' : 'false') + (id ? ('&id=' + encodeURIComponent(id)) : '');
+  const slug = id ? safeFileSlug(acct ? (acct.email || acct.id) : id) : '';
+  const filename = id
+    ? ('pi-codex-account-' + slug + (full ? '-full.json' : '-sanitized.json'))
+    : (full ? 'pi-codex-accounts-full-backup.json' : 'pi-codex-accounts-sanitized.json');
+  await downloadAccounts(path, filename);
 }
 async function downloadAccounts(path, filename) {
   try {
@@ -3745,8 +3947,13 @@ async function downloadAccounts(path, filename) {
       headers: password() ? { Authorization: 'Bearer ' + password() } : {}
     });
     if (!response.ok) {
-      const txt = await response.text();
-      throw new Error('导出失败（HTTP ' + response.status + '）：' + txt);
+      const type = response.headers.get('content-type') || '';
+      const raw = await response.text();
+      let msg = raw;
+      if (type.includes('json')) {
+        try { const parsed = JSON.parse(raw); msg = (parsed && parsed.error && parsed.error.message) || raw; } catch (_) {}
+      }
+      throw new Error('导出失败（HTTP ' + response.status + '）：' + msg);
     }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
@@ -3755,6 +3962,7 @@ async function downloadAccounts(path, filename) {
     a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
+    toast('已导出 ' + filename);
   } catch (err) { showError(err); }
 }
 
@@ -4202,19 +4410,9 @@ $('oauthProxyId').addEventListener('change', () => { if ($('oauthProxyId').value
 $('oauthProxy').addEventListener('input', () => { if ($('oauthProxy').value.trim()) $('oauthProxyId').value = ''; });
 $('editProxyId').addEventListener('change', () => { if ($('editProxyId').value) $('editProxy').value = ''; });
 $('editProxy').addEventListener('input', () => { if ($('editProxy').value.trim()) $('editProxyId').value = ''; });
-$('accounts').addEventListener('click', event => {
-  const btn = event.target.closest('button[data-action]');
-  if (btn) {
-    event.stopPropagation();
-    accountAction(btn.dataset.action, btn.dataset.id);
-    return;
-  }
-  if (event.target.closest('.more-menu')) {
-    event.stopPropagation();
-  }
-});
 $('password').addEventListener('keydown', event => { if (event.key === 'Enter') savePassword(); });
-window.addEventListener('click', () => {
+window.addEventListener('click', e => {
+  if (e && e.target && e.target.closest && e.target.closest('.more-menu')) return;
   let dirty = false;
   if (state.openMenuId) { state.openMenuId = null; renderAccounts(); }
   if (state.themePickerOpen) { state.themePickerOpen = false; dirty = true; }

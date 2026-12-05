@@ -15,6 +15,10 @@ var ErrInvalidTokenFile = errors.New("expected a pi-codex-tokens JSON file (vers
 // ErrUseTokenImport tells the admin handler to apply the migration rules.
 var ErrUseTokenImport = errors.New("login-state file requires token import")
 
+// ErrIncompleteAccount indicates a specifically requested account lacks
+// required OAuth credentials for portable login-state export.
+var ErrIncompleteAccount = errors.New("account credentials are incomplete for login-state export")
+
 type tokenFile struct {
 	Format   string        `json:"format"`
 	Version  int           `json:"version"`
@@ -44,10 +48,22 @@ func (r tokenRecord) complete() bool {
 		strings.TrimSpace(r.RefreshToken) != "" && !r.TokenExpiresAt.IsZero()
 }
 
-// ExportTokens creates a login-state backup without per-instance settings.
+// ExportTokens creates a login-state backup for all complete accounts without
+// per-instance settings.
 func (p *Pool) ExportTokens() ([]byte, error) {
+	return p.ExportTokensFor()
+}
+
+// ExportTokensFor creates a login-state backup for either all complete accounts
+// (when ids is empty) or the requested account IDs.
+func (p *Pool) ExportTokensFor(ids ...string) ([]byte, error) {
+	accounts, err := p.selectAccountsForExport(ids)
+	if err != nil {
+		return nil, err
+	}
+	filtered := len(ids) > 0
 	file := tokenFile{Format: tokenFileFormat, Version: 1, Accounts: []tokenRecord{}}
-	for _, a := range p.List() {
+	for _, a := range accounts {
 		record := tokenRecord{
 			ID: a.ID, Label: a.Label, Email: a.Email, Subject: a.Subject, Name: a.Name,
 			ChatGPTAccountID: a.ChatGPTAccountID, ClientID: a.ClientID, AccessToken: a.AccessToken,
@@ -56,6 +72,8 @@ func (p *Pool) ExportTokens() ([]byte, error) {
 		}
 		if record.complete() {
 			file.Accounts = append(file.Accounts, record)
+		} else if filtered {
+			return nil, ErrIncompleteAccount
 		}
 	}
 	return json.MarshalIndent(file, "", "  ")
