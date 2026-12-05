@@ -156,3 +156,21 @@ func TestDashboardSplitWindowsAndNoCodexOAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardMoreMenuDoesNotSwallowActionsAndClientLayoutIsBalanced(t *testing.T) {
+	html := string(indexHTML)
+	if strings.Contains(html, `<div class="more-menu" onclick="event.stopPropagation()">`) {
+		t.Fatal("more-menu must not call event.stopPropagation() inline before delegated #accounts click handler")
+	}
+	for _, want := range []string{
+		`class="client-row-top"`,
+		`class="client-row-bottom"`,
+		`class="subkey-form-box"`,
+		`class="subkey-order-list"`,
+		`data-action="toggle"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("dashboard missing expected UI structure %q", want)
+		}
+	}
+}

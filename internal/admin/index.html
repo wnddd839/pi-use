@@ -969,7 +969,11 @@ code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-
   gap: 14px;
   position: relative;
 }
-.acct-card.disabled-card { opacity: 0.72; }
+.acct-card.disabled-card {
+  border-style: dashed;
+  background: var(--surface-2);
+}
+.acct-card.menu-open { z-index: 40; }
 .acct-top {
   display: flex;
   align-items: flex-start;
@@ -1203,10 +1207,23 @@ tbody tr:hover { background: var(--surface-2); }
 .empty-action { margin-top: 16px; display: flex; justify-content: center; gap: 8px; }
 
 /* Client Access & Code Snippets */
+.client-row-top {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 16px;
+  align-items: stretch;
+}
+.client-row-bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: 16px;
+  align-items: start;
+}
 .card-pad { padding: 18px; display: flex; flex-direction: column; gap: 14px; }
 .card-title { font-size: 14px; font-weight: 500; color: var(--fg); margin: 0; }
 .input-copy-row { display: flex; gap: 6px; align-items: stretch; }
 .input-copy-row .input { flex: 1; min-width: 0; font-family: var(--font-mono); }
+.input-copy-row .select { flex: 1; min-width: 0; }
 .key-list { display: flex; flex-direction: column; }
 .key-item {
   display: flex;
@@ -1226,6 +1243,71 @@ tbody tr:hover { background: var(--surface-2); }
   white-space: nowrap;
   min-width: 0;
 }
+.subkey-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.subkey-item:last-child { border-bottom: 0; }
+.subkey-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.subkey-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.subkey-chain { font-size: 11.5px; color: var(--fg-3); line-height: 1.5; word-break: break-word; }
+.subkey-form-box {
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.subkey-order-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.subkey-order-list:empty { display: none; }
+.subkey-order-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--fg);
+}
+.subkey-order-idx {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+.subkey-order-rm {
+  border: 0;
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+  padding: 0 4px;
+  line-height: 1;
+  font-size: 14px;
+  border-radius: 3px;
+}
+.subkey-order-rm:hover { background: var(--err-bg); color: var(--err); }
 .snippet-card { overflow: hidden; display: flex; flex-direction: column; }
 .snippet-head {
   padding: 12px 16px;
@@ -1534,7 +1616,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
   .metric-strip.cols-3 { grid-template-columns: 1fr; }
   .metric-strip.cols-3 .metric-cell { border-right: 0; padding: 14px 0; border-bottom: 1px solid var(--border); }
   .metric-strip.cols-3 .metric-cell:last-child { border-bottom: 0; }
-  .split-7-5, .split-5-7, .split-2, .acct-grid { grid-template-columns: 1fr; }
+  .split-7-5, .split-5-7, .split-2, .acct-grid, .client-row-top, .client-row-bottom { grid-template-columns: 1fr; }
 }
 @media (max-width: 860px) {
   .app-shell { height: auto; overflow: visible; }
@@ -1703,14 +1785,14 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             </div>
           </div>
           <div class="metric-strip" id="usageMetrics"></div>
-          <div class="stack-sm" style="margin-top:22px">
+          <div class="stack-sm">
             <div class="section-head">
               <h3 class="section-kicker" id="usageChartTitle">Token 趋势</h3>
               <span class="usage-legend"><span><i style="background:var(--accent-soft);border:1px solid var(--accent)"></i>缓存命中输入</span><span><i style="background:var(--accent)"></i>未缓存输入</span><span><i style="background:var(--ok)"></i>输出</span><span><i style="background:var(--warn)"></i>其中推理</span></span>
             </div>
             <div id="usageChart" class="usage-chart"></div>
           </div>
-          <div class="split-2" style="margin-top:22px">
+          <div class="split-2">
             <div class="stack-sm">
               <div class="section-head"><h3 class="section-kicker">按实际推理等级</h3></div>
               <div id="usageByEffort"></div>
@@ -1720,14 +1802,14 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
               <div id="usageByModel"></div>
             </div>
           </div>
-          <div class="stack-sm" style="margin-top:22px">
+          <div class="stack-sm">
             <div class="section-head">
               <h3 class="section-kicker">按账号</h3>
               <button type="button" class="link-btn" onclick="selectTab('tab-logs')">查看请求日志 →</button>
             </div>
             <div id="usageByAccount"></div>
           </div>
-          <div class="stack-sm" style="margin-top:22px">
+          <div class="stack-sm">
             <div class="section-head"><h3 class="section-kicker">按 API Key</h3></div>
             <div id="usageByKey"></div>
           </div>
@@ -1971,63 +2053,16 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
 
             <div id="generatedPasswordBox" class="notice-bar hidden"></div>
 
-            <div class="split-5-7">
-              <div class="stack-md">
-                <div class="surface card-pad">
-                  <h2 class="card-title">OpenAI 兼容端点</h2>
+            <div class="client-row-top">
+              <div class="surface card-pad" style="justify-content:space-between">
+                <div class="stack-sm">
+                  <div class="row-between">
+                    <h2 class="card-title">OpenAI 兼容端点</h2>
+                    <span class="badge neutral">仅暴露 /v1 协议</span>
+                  </div>
                   <div id="endpointList" class="stack-sm"></div>
                 </div>
-
-                <div class="surface card-pad">
-                  <div class="row-between">
-                    <h2 class="card-title">主 API Keys</h2>
-                    <span class="muted">可调度全部账号</span>
-                  </div>
-                  <div id="apiKeyList" class="surface-2 key-list"></div>
-                </div>
-
-                <div class="surface card-pad stack-sm">
-                  <h2 class="card-title">子 API Keys</h2>
-                  <p class="muted">只调度所选账号。填充优先按添加顺序选号，有效会话优先跟随原账号。</p>
-                  <div id="subKeyList" class="surface-2 key-list"></div>
-                  <form class="stack-sm" onsubmit="saveSubKey(event)">
-                    <label class="field-label" for="subKeyName">名称</label>
-                    <input id="subKeyName" class="input" maxlength="64" placeholder="例如：研发组">
-                    <label class="field-label" for="subKeyStrategy">调度策略</label>
-                    <select id="subKeyStrategy" class="select">
-                      <option value="fill_first">填充优先</option>
-                      <option value="round_robin">轮换</option>
-                    </select>
-                    <label class="field-label" for="subKeyAccount">允许账号（按添加顺序）</label>
-                    <div class="input-copy-row">
-                      <select id="subKeyAccount" class="select"></select>
-                      <button id="subKeyAdd" type="button" class="btn" onclick="addSubKeyAccount()">添加</button>
-                    </div>
-                    <ol id="subKeyOrder" class="stack-sm"></ol>
-                    <div class="row-wrap">
-                      <button id="subKeySave" type="submit" class="btn primary" disabled>创建子 Key</button>
-                      <button id="subKeyCancel" type="button" class="btn hidden" onclick="editSubKey()">取消编辑</button>
-                    </div>
-                  </form>
-                </div>
-
-                <div class="surface card-pad">
-                  <div class="row-between">
-                    <h2 class="card-title">管理台密码</h2>
-                    <span id="adminPasswordState" class="badge neutral">未知</span>
-                  </div>
-                  <div class="muted">修改后自动写入 env 文件并热生效；非回环监听地址强制要求启用管理密码。</div>
-                  <div class="field">
-                    <label class="field-label" for="customAdminPassword">设置自定义密码</label>
-                    <input id="customAdminPassword" class="input" type="password" autocomplete="new-password" placeholder="输入新的管理密码">
-                  </div>
-                  <div class="row-wrap">
-                    <button type="button" class="btn primary" onclick="setCustomAdminPassword()">保存自定义密码</button>
-                    <button type="button" class="btn" onclick="generateAdminPassword()">生成随机密码</button>
-                    <button type="button" id="disableAdminPassword" class="btn danger" onclick="disableAdminPassword()">禁用密码（仅回环）</button>
-                  </div>
-                  <div id="envFilePath" class="scope-note mono"></div>
-                </div>
+                <div class="scope-note">客户端的 Base URL 请填写第一项（<code>/v1</code>），勿将完整 <code>/responses</code> 或 <code>/chat/completions</code> 路径误填入 Base URL。</div>
               </div>
 
               <div class="surface snippet-card">
@@ -2046,6 +2081,87 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
                 <div class="snippet-foot">
                   <span id="snippetFootBase">自动注入当前网关地址</span>
                   <span>支持 Responses API 与 Chat Completions 双协议</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="client-row-bottom">
+              <div class="surface card-pad">
+                <div class="row-between">
+                  <div>
+                    <h2 class="card-title">子 API Keys</h2>
+                    <div class="muted" style="margin-top:3px">只调度所选账号；填充优先按添加顺序选号，有效会话优先跟随原账号。</div>
+                  </div>
+                  <span id="subKeyCountBadge" class="badge neutral">0 个</span>
+                </div>
+                <div id="subKeyList" class="surface-2 key-list"></div>
+                <form class="subkey-form-box" onsubmit="saveSubKey(event)">
+                  <div class="row-between">
+                    <strong id="subKeyFormTitle" style="font-size:12.5px;color:var(--fg)">新建子 API Key</strong>
+                    <span class="muted" style="font-size:11px">按顺序决定填充优先级</span>
+                  </div>
+                  <div class="form-2">
+                    <div class="field">
+                      <label class="field-label" for="subKeyName">名称</label>
+                      <input id="subKeyName" class="input" maxlength="64" placeholder="例如：研发组">
+                    </div>
+                    <div class="field">
+                      <label class="field-label" for="subKeyStrategy">调度策略</label>
+                      <select id="subKeyStrategy" class="select">
+                        <option value="fill_first">填充优先</option>
+                        <option value="round_robin">轮换</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="subKeyAccount">允许账号（按添加顺序）</label>
+                    <div class="input-copy-row">
+                      <select id="subKeyAccount" class="select"></select>
+                      <button id="subKeyAdd" type="button" class="btn" onclick="addSubKeyAccount()">添加</button>
+                    </div>
+                  </div>
+                  <ol id="subKeyOrder" class="subkey-order-list"></ol>
+                  <div class="row-between">
+                    <span id="subKeyOrderHint" class="muted" style="font-size:11px">请先从上方添加至少 1 个允许账号</span>
+                    <div class="row-wrap">
+                      <button id="subKeyCancel" type="button" class="btn hidden" onclick="editSubKey()">取消编辑</button>
+                      <button id="subKeySave" type="submit" class="btn primary" disabled>创建子 Key</button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+
+              <div class="stack-md">
+                <div class="surface card-pad">
+                  <div class="row-between">
+                    <div>
+                      <h2 class="card-title">主 API Keys</h2>
+                      <div class="muted" style="margin-top:2px">可调度全部已启用账号，支持多 Key 并存与热更新</div>
+                    </div>
+                    <div class="row-wrap">
+                      <button type="button" class="btn xs" onclick="generateApiKey('add')">新增</button>
+                      <button type="button" class="btn xs" onclick="generateApiKey('replace')">轮换</button>
+                    </div>
+                  </div>
+                  <div id="apiKeyList" class="surface-2 key-list"></div>
+                </div>
+
+                <div class="surface card-pad">
+                  <div class="row-between">
+                    <h2 class="card-title">管理台密码</h2>
+                    <span id="adminPasswordState" class="badge neutral">未知</span>
+                  </div>
+                  <div class="muted">修改后自动写入 env 文件并热生效；非回环监听地址强制要求启用管理密码。</div>
+                  <div class="field">
+                    <label class="field-label" for="customAdminPassword">设置自定义密码</label>
+                    <input id="customAdminPassword" class="input" type="password" autocomplete="new-password" placeholder="输入新的管理密码">
+                  </div>
+                  <div class="row-wrap">
+                    <button type="button" class="btn primary" onclick="setCustomAdminPassword()">保存自定义密码</button>
+                    <button type="button" class="btn" onclick="generateAdminPassword()">生成随机密码</button>
+                    <button type="button" id="disableAdminPassword" class="btn danger" onclick="disableAdminPassword()">禁用密码（仅回环）</button>
+                  </div>
+                  <div id="envFilePath" class="scope-note mono"></div>
                 </div>
               </div>
             </div>
@@ -2780,6 +2896,8 @@ function renderOverview() {
   const missingWeb = state.accounts.filter(a => a.enabled && webTokenStatus(a).state !== 'ok').length;
   if (total === 0) {
     $('ovPoolFoot').innerHTML = '<button type="button" class="link-btn" onclick="openAddModal(\'oauth\')">尚未添加账号 · 立即 SIWC 登录 →</button>';
+  } else if (enabled === 0) {
+    $('ovPoolFoot').innerHTML = '<button type="button" class="link-btn warn" onclick="setAccountFilter(\'disabled\');selectTab(\'tab-accounts\')">全部账号已停用 · 前往启用 →</button>';
   } else if (cooling > 0) {
     $('ovPoolFoot').innerHTML = '<button type="button" class="link-btn warn" onclick="setAccountFilter(\'issue\');selectTab(\'tab-accounts\')">' + cooling + ' 个冷却中 · 查看处理 →</button>';
   } else if (missingWeb > 0) {
@@ -2812,6 +2930,9 @@ function renderOverview() {
   } else if (healthy > 0) {
     dot.className = 'health-dot pulse-ok';
     $('healthText').textContent = '服务正常 · ' + healthy + '/' + total + ' 可用';
+  } else if (enabled === 0) {
+    dot.className = 'health-dot bad';
+    $('healthText').textContent = '无可用账号（' + total + ' 个已停用）';
   } else {
     dot.className = 'health-dot bad';
     $('healthText').textContent = '无可用账号（' + cooling + ' 冷却）';
@@ -2858,12 +2979,15 @@ function renderOverview() {
       } else {
         rightBlock = '<button type="button" class="btn xs" onclick="accountAction(\'quota\',\'' + esc(a.id) + '\')">查询额度</button>';
       }
+      const enableBtn = !a.enabled
+        ? '<button type="button" class="btn xs primary" onclick="accountAction(\'toggle\',\'' + esc(a.id) + '\')">启用</button>'
+        : '';
       return '<div class="kv-row">' +
         '<div style="min-width:0;flex:1">' +
           '<div class="row-wrap" style="gap:6px"><strong style="font-size:13px">' + esc(accountName(a)) + '</strong>' + statusBadge + (a.quota && a.quota.plan_type ? '<span class="badge neutral">' + esc(a.quota.plan_type) + '</span>' : '') + '</div>' +
           '<div class="mono muted" style="font-size:11px;margin-top:2px">' + esc(a.email || a.id) + ' · ' + esc(proxyShort(a.proxy)) + '</div>' +
         '</div>' +
-        rightBlock +
+        '<div class="row-wrap" style="flex-shrink:0">' + enableBtn + rightBlock + '</div>' +
       '</div>';
     }).join('');
   }
@@ -3099,7 +3223,7 @@ function renderAccounts() {
   }
 
   if (state.filter.view === 'table') {
-    container.innerHTML = '<div class="table-wrap"><table style="min-width:1020px"><thead><tr><th>账户</th><th>状态</th><th>5h 额度</th><th>7d 额度</th><th>冷却</th><th>用量统计</th><th>出口代理</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
+    container.innerHTML = '<div class="table-wrap"><table style="min-width:1120px"><thead><tr><th>账户</th><th>状态</th><th>5h 额度</th><th>7d 额度</th><th>冷却</th><th>用量统计</th><th>出口代理</th><th style="text-align:right">操作</th></tr></thead><tbody>' +
       visible.map(a => {
         const cooling = accountIsCooling(a);
         const wt = webTokenStatus(a);
@@ -3113,13 +3237,14 @@ function renderAccounts() {
         const s = a.stats || {};
         return '<tr>' +
           '<td><div style="font-weight:500">' + esc(accountName(a)) + (a.quota && a.quota.plan_type ? ' <span class="badge neutral" style="padding:0 5px;font-size:10px">' + esc(a.quota.plan_type) + '</span>' : '') + '</div><div class="mono muted" style="font-size:11px">' + esc(a.email || a.id) + '</div></td>' +
-          '<td>' + stBadge + '<div class="mono muted" style="font-size:10px;margin-top:3px">SIWC 过期 ' + fmtTime(a.tokenExpiresAt) + '</div></td>' +
+          '<td style="white-space:nowrap">' + stBadge + '<div class="mono muted" style="font-size:10px;margin-top:3px">SIWC 过期 ' + fmtTime(a.tokenExpiresAt) + '</div></td>' +
           '<td>' + tableWinCell(win5h, empty5h) + '</td>' +
           '<td>' + tableWinCell(win7d, '<span class="muted">—</span>') + '</td>' +
-          '<td>' + (cooling ? '<span class="badge warn">' + esc(a.cooldownSource || 'cooldown') + '</span><div class="mono muted" style="font-size:10px;margin-top:2px">' + fmtTime(a.cooldownUntil) + '</div>' : '<span class="muted">—</span>') + '</td>' +
-          '<td class="mono" style="font-size:11px">OK ' + (s.successes || 0) + ' / FAIL ' + (s.failures || 0) + '<div class="muted">' + fmtNum((s.inputTokens || 0) + (s.outputTokens || 0)) + ' tok</div></td>' +
-          '<td class="mono" style="font-size:11px">' + esc(proxyShort(a.proxy)) + (a.sharedProxy ? ' <span class="badge warn" style="padding:0 5px;font-size:10px">共享</span>' : '') + '</td>' +
-          '<td style="text-align:right;white-space:nowrap"><div class="row-wrap" style="justify-content:flex-end">' +
+          '<td style="white-space:nowrap">' + (cooling ? '<span class="badge warn">' + esc(a.cooldownSource || 'cooldown') + '</span><div class="mono muted" style="font-size:10px;margin-top:2px">' + fmtTime(a.cooldownUntil) + '</div>' : '<span class="muted">—</span>') + '</td>' +
+          '<td class="mono" style="font-size:11px;white-space:nowrap">OK ' + (s.successes || 0) + ' / FAIL ' + (s.failures || 0) + '<div class="muted">' + fmtNum((s.inputTokens || 0) + (s.outputTokens || 0)) + ' tok</div></td>' +
+          '<td class="mono" style="font-size:11px;white-space:nowrap">' + esc(proxyShort(a.proxy)) + (a.sharedProxy ? ' <span class="badge warn" style="padding:0 5px;font-size:10px">共享</span>' : '') + '</td>' +
+          '<td style="text-align:right;white-space:nowrap"><div class="row-wrap" style="justify-content:flex-end;flex-wrap:nowrap;gap:5px">' +
+            '<button type="button" class="btn xs' + (!a.enabled ? ' primary' : '') + '" data-action="toggle" data-id="' + esc(a.id) + '">' + (a.enabled ? '禁用' : '启用') + '</button>' +
             '<button type="button" class="btn xs" data-action="test" data-id="' + esc(a.id) + '">测试</button>' +
             '<button type="button" class="btn xs" data-action="quota" data-id="' + esc(a.id) + '">额度</button>' +
             '<button type="button" class="btn xs" data-action="edit" data-id="' + esc(a.id) + '">编辑</button>' +
@@ -3147,7 +3272,7 @@ function renderAccounts() {
       : '<span class="badge neutral">直连</span>';
     const menuOpen = state.openMenuId === a.id;
     const moreMenu = menuOpen ? (
-      '<div class="more-menu" onclick="event.stopPropagation()">' +
+      '<div class="more-menu">' +
         '<button type="button" data-action="bindweb" data-id="' + esc(a.id) + '">' + (a.hasWebSessionToken ? '更新网页 Token' : '绑定网页 Token') + '</button>' +
         '<button type="button" data-action="edit" data-id="' + esc(a.id) + '">编辑与出口代理</button>' +
         '<button type="button" data-action="checkip" data-id="' + esc(a.id) + '">检查出口 IP</button>' +
@@ -3163,13 +3288,14 @@ function renderAccounts() {
       : '';
     const errBlock = s.lastError ? '<div class="error-inline">' + esc(s.lastError) + '</div>' : '';
 
-    return '<div class="surface acct-card' + (!a.enabled ? ' disabled-card' : '') + '">' +
+    return '<div class="surface acct-card' + (!a.enabled ? ' disabled-card' : '') + (menuOpen ? ' menu-open' : '') + '">' +
       '<div class="acct-top">' +
         '<div class="acct-id-col">' +
           '<div class="acct-title-row"><span class="acct-name">' + esc(accountName(a)) + '</span>' + statusBadge + planBadge + proxyBadge + '</div>' +
           '<div class="acct-meta" title="' + esc(a.id) + '">' + esc(a.email || a.id) + ' · SIWC 过期 ' + fmtTime(a.tokenExpiresAt) + '</div>' +
         '</div>' +
         '<div class="acct-actions">' +
+          (!a.enabled ? '<button type="button" class="btn primary xs" data-action="toggle" data-id="' + esc(a.id) + '">启用</button>' : '') +
           '<button type="button" class="btn xs" data-action="test" data-id="' + esc(a.id) + '">测试</button>' +
           '<button type="button" class="btn xs" data-action="quota" data-id="' + esc(a.id) + '">' + (a.quota ? '刷新额度' : '查额度') + '</button>' +
           '<button type="button" class="btn icon-only" aria-label="更多操作" onclick="event.stopPropagation();toggleMoreMenu(\'' + esc(a.id) + '\')">⋯</button>' +
@@ -3207,14 +3333,7 @@ async function refreshAll(manual = false) {
   } catch (err) { showError(err); }
 }
 async function loadAccounts() {
-  try {
-    const data = await api('/admin/api/accounts');
-    state.accounts = data.accounts || [];
-    renderOverview();
-    renderAccounts();
-    renderSubKeyAccounts();
-    renderSidebar();
-  } catch (err) { showError(err); }
+  await refreshAll(true);
 }
 
 /* ---------- Unified Add Account & Seamless Web Token Capture Flow ---------- */
@@ -3699,16 +3818,41 @@ function subKeyAccountName(id) {
 }
 function renderSubKeyAccounts() {
   const options = state.accounts.filter(a => !subKeyOrder.includes(a.id));
-  $('subKeyAccount').innerHTML = options.map(a => '<option value="' + esc(a.id) + '">' + esc(accountName(a)) + '</option>').join('') || '<option value="">无其他账号</option>';
+  $('subKeyAccount').innerHTML = options.map(a => '<option value="' + esc(a.id) + '">' + esc(accountName(a)) + (!a.enabled ? '（已停用）' : '') + '</option>').join('') || '<option value="">无其他账号</option>';
   $('subKeyAdd').disabled = !options.length;
-  $('subKeySave').disabled = !subKeyOrder.length || subKeyOrder.some(id => !state.accounts.some(a => a.id === id));
-  $('subKeyOrder').innerHTML = subKeyOrder.map((id, i) => '<li>' + esc(subKeyAccountName(id)) + ' <button type="button" class="btn xs" onclick="removeSubKeyAccount(' + i + ')">移除</button></li>').join('');
-  $('subKeyList').innerHTML = subKeys.map((key, i) => '<div class="key-item"><div><strong>' + esc(key.name) + '</strong> <span class="muted mono">' + esc(key.preview) + '</span>' +
-    '<div class="muted">' + (key.enabled ? '启用' : '停用') + ' · ' + (key.strategy === 'round_robin' ? '轮换' : '填充优先') + ' · ' + esc((key.accounts || []).map(subKeyAccountName).join(' → ') || '无可用授权账号') + '</div></div>' +
-    '<div class="row-wrap"><button type="button" class="btn xs" onclick="editSubKey(' + i + ')">编辑</button>' +
-    '<button type="button" class="btn xs" onclick="toggleSubKey(' + i + ')">' + (key.enabled ? '停用' : '启用') + '</button>' +
-    '<button type="button" class="btn xs danger" onclick="deleteSubKey(' + i + ')">删除</button></div></div>').join('') ||
-    '<div class="muted" style="padding:12px">尚未创建子 Key。</div>';
+  const hasMissing = subKeyOrder.some(id => !state.accounts.some(a => a.id === id));
+  $('subKeySave').disabled = !subKeyOrder.length || hasMissing;
+  if ($('subKeyCountBadge')) $('subKeyCountBadge').textContent = subKeys.length + ' 个';
+  if ($('subKeyOrderHint')) {
+    $('subKeyOrderHint').textContent = hasMissing
+      ? '包含已删除账号，请移除后再保存'
+      : (subKeyOrder.length ? ('已选 ' + subKeyOrder.length + ' 个账号，按编号顺序调度') : '请先从上方添加至少 1 个允许账号');
+  }
+  $('subKeyOrder').innerHTML = subKeyOrder.map((id, i) =>
+    '<li class="subkey-order-item">' +
+      '<span class="subkey-order-idx">' + (i + 1) + '</span>' +
+      '<span>' + esc(subKeyAccountName(id)) + '</span>' +
+      '<button type="button" class="subkey-order-rm" aria-label="移除" title="移除" onclick="removeSubKeyAccount(' + i + ')">×</button>' +
+    '</li>'
+  ).join('');
+  $('subKeyList').innerHTML = subKeys.map((key, i) =>
+    '<div class="subkey-item">' +
+      '<div class="subkey-meta">' +
+        '<div class="subkey-head">' +
+          '<strong style="font-size:13px">' + esc(key.name) + '</strong>' +
+          '<span class="badge ' + (key.enabled ? 'ok' : 'neutral') + '" style="padding:0 6px;font-size:10px">' + (key.enabled ? '启用' : '停用') + '</span>' +
+          '<span class="badge info" style="padding:0 6px;font-size:10px">' + (key.strategy === 'round_robin' ? '轮换' : '填充优先') + '</span>' +
+          '<span class="muted mono" style="font-size:11px">' + esc(key.preview) + '</span>' +
+        '</div>' +
+        '<div class="subkey-chain">' + esc((key.accounts || []).map(subKeyAccountName).join(' → ') || '无可用授权账号') + '</div>' +
+      '</div>' +
+      '<div class="row-wrap" style="flex-shrink:0">' +
+        '<button type="button" class="btn xs" onclick="editSubKey(' + i + ')">编辑</button>' +
+        '<button type="button" class="btn xs" onclick="toggleSubKey(' + i + ')">' + (key.enabled ? '停用' : '启用') + '</button>' +
+        '<button type="button" class="btn xs danger" onclick="deleteSubKey(' + i + ')">删除</button>' +
+      '</div>' +
+    '</div>'
+  ).join('') || '<div class="muted" style="padding:12px">尚未创建子 Key。可在下方按账号分组创建独立密钥。</div>';
 }
 async function loadSubKeys() {
   subKeys = (await api('/admin/api/sub-keys')).keys || [];
@@ -3720,6 +3864,7 @@ function editSubKey(i) {
   subKeyOrder = key ? [...(key.accounts || [])] : [];
   $('subKeyName').value = key ? key.name : '';
   $('subKeyStrategy').value = key ? key.strategy : 'fill_first';
+  if ($('subKeyFormTitle')) $('subKeyFormTitle').textContent = key ? ('编辑子 API Key · ' + key.name) : '新建子 API Key';
   $('subKeySave').textContent = key ? '保存修改' : '创建子 Key';
   $('subKeyCancel').classList.toggle('hidden', !key);
   renderSubKeyAccounts();
@@ -4059,8 +4204,14 @@ $('editProxyId').addEventListener('change', () => { if ($('editProxyId').value) 
 $('editProxy').addEventListener('input', () => { if ($('editProxy').value.trim()) $('editProxyId').value = ''; });
 $('accounts').addEventListener('click', event => {
   const btn = event.target.closest('button[data-action]');
-  if (!btn) return;
-  accountAction(btn.dataset.action, btn.dataset.id);
+  if (btn) {
+    event.stopPropagation();
+    accountAction(btn.dataset.action, btn.dataset.id);
+    return;
+  }
+  if (event.target.closest('.more-menu')) {
+    event.stopPropagation();
+  }
 });
 $('password').addEventListener('keydown', event => { if (event.key === 'Enter') savePassword(); });
 window.addEventListener('click', () => {
