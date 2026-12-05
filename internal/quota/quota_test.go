@@ -125,3 +125,32 @@ func TestRateWindowAcceptsNumericStringResetAt(t *testing.T) {
 		t.Fatalf("numeric string reset_at = %d, want %d", window.ResetAt.Unix(), reset)
 	}
 }
+
+func TestParseWebTokenInputBearerCurlAndExpiry(t *testing.T) {
+	// JWT payload: {"exp":1900000000,"https://api.openai.com/auth":{"chatgpt_account_id":"acct-jwt"}}
+	payloadB64 := "eyJleHAiOjE5MDAwMDAwMDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0LWp3dCJ9fQ"
+	jwt := "eyJhbGciOiJSUzI1NiJ9." + payloadB64 + ".sig_part"
+
+	parsed, err := ParseWebTokenInput("Bearer " + jwt)
+	if err != nil {
+		t.Fatalf("bearer parse failed: %v", err)
+	}
+	if parsed.AccessToken != jwt || parsed.AccountID != "acct-jwt" {
+		t.Fatalf("unexpected bearer parse: %+v", parsed)
+	}
+	if exp := TokenExpiry(parsed.AccessToken); exp.Unix() != 1900000000 {
+		t.Fatalf("TokenExpiry = %d, want 1900000000", exp.Unix())
+	}
+
+	curlSnippet := "curl 'https://chatgpt.com/backend-api/wham/usage' \\\n" +
+		"  -H 'authorization: Bearer " + jwt + "' \\\n" +
+		"  -H 'chatgpt-account-id: acct-from-header' \\\n" +
+		"  -H 'referer: https://chatgpt.com/settings/usage?tab=overview'"
+	fromCurl, err := ParseWebTokenInput(curlSnippet)
+	if err != nil {
+		t.Fatalf("curl parse failed: %v", err)
+	}
+	if fromCurl.AccessToken != jwt || fromCurl.AccountID != "acct-from-header" {
+		t.Fatalf("unexpected curl parse: %+v", fromCurl)
+	}
+}

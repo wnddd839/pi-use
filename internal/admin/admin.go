@@ -168,6 +168,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.oauthStatus(w, r)
 	case path == "/oauth/complete" && r.Method == http.MethodPost:
 		h.oauthComplete(w, r)
+	case path == "/models" && r.Method == http.MethodGet:
+		h.models(w, r)
+	case path == "/usage" && r.Method == http.MethodGet:
+		h.usage(w, r)
 	case path == "/accounts/import" && r.Method == http.MethodPost:
 		h.importAccounts(w, r)
 	case path == "/accounts/export" && r.Method == http.MethodGet:
@@ -254,6 +258,23 @@ func (h *Handler) overview(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+	if h.Gateway == nil {
+		writeError(w, http.StatusServiceUnavailable, "gateway service unavailable")
+		return
+	}
+	fresh := r.URL.Query().Get("fresh")
+	body, err := h.Gateway.Models(r.Context(), fresh == "1" || fresh == "true")
+	if err != nil {
+		writeError(w, http.StatusBadGateway, adminDiagnostic(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
 func (h *Handler) accounts(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"accounts": publicAccounts(h.Pool)})
 }
@@ -278,7 +299,7 @@ func (h *Handler) oauthStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if resolvedProxy == "" && input.AccountID != "" {
-		if existing, ok := h.Pool.Get(input.AccountID); ok {
+		if existing, found := h.Pool.Get(input.AccountID); found {
 			resolvedProxy = existing.Proxy
 		}
 	}
@@ -493,23 +514,46 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 			patch.WebAccountID = value
 		}
 	}
+	fetchQuota := false
+	if raw, present := fields["fetchQuota"]; present {
+		if err := json.Unmarshal(raw, &fetchQuota); err != nil {
+			writeError(w, http.StatusBadRequest, "fetchQuota must be a boolean")
+			return
+		}
+	}
 	if err := h.Pool.Patch(id, patch); err != nil {
 		writeError(w, http.StatusNotFound, "account not found")
 		return
 	}
+	quotaErr := ""
+	if fetchQuota {
+		if updated, ok := h.Pool.Get(id); ok {
+			if err := h.refreshQuotaForAccount(updated, r); err != nil {
+				quotaErr = err.Error()
+			}
+		}
+	}
 	account, _ := h.Pool.Get(id)
-	writeJSON(w, http.StatusOK, map[string]any{"account": pool.Public(account, egress.Mask(account.Proxy))})
+	resp := map[string]any{"account": pool.Public(account, egress.Mask(account.Proxy))}
+	if quotaErr != "" {
+		resp["quotaError"] = quotaErr
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) webTokenForAccount(account pool.AccountSnapshot) (quota.WebToken, error) {
 	raw := strings.TrimSpace(account.WebSessionToken)
 	if raw == "" {
-		return quota.WebToken{}, errors.New("account has no web session token")
+		return quota.WebToken{}, errors.New("未绑定 ChatGPT 网页 Token：请打开 chatgpt.com/api/auth/session 复制 JSON 后绑定")
 	}
 	if strings.HasPrefix(raw, "{") {
 		return quota.ParseWebTokenInput(raw)
 	}
-	token := quota.WebToken{AccessToken: raw, AccountID: account.WebAccountID, Email: account.Email}
+	accountID := strings.TrimSpace(account.WebAccountID)
+	if accountID == "" {
+		accountID = strings.TrimSpace(account.ChatGPTAccountID)
+	}
+	token := quota.WebToken{AccessToken: raw, AccountID: accountID, Email: account.Email}
 	return token, nil
 }
 

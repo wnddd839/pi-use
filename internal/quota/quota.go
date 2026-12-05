@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,13 +16,38 @@ import (
 
 const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-// WebToken is the parsed result of either a raw accessToken JWT or the full
-// JSON object copied from https://chatgpt.com/api/auth/session.
+// WebToken is the parsed result of a raw accessToken JWT, a Bearer header /
+// DevTools cURL snippet from chatgpt.com/settings/usage, or the full JSON
+// object copied from https://chatgpt.com/api/auth/session.
 type WebToken struct {
 	AccessToken string
 	AccountID   string
 	UserID      string
 	Email       string
+}
+
+// TokenExpiry decodes the unverified exp claim from a JWT access token for UI
+// display purposes only. Returns zero time if absent or not a JWT.
+func TokenExpiry(token string) time.Time {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return time.Time{}
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return time.Time{}
+		}
+	}
+	var claims map[string]any
+	if json.Unmarshal(payload, &claims) != nil {
+		return time.Time{}
+	}
+	if exp, ok := claims["exp"].(float64); ok && exp > 0 {
+		return time.Unix(int64(exp), 0)
+	}
+	return time.Time{}
 }
 
 func accountIDFromJWT(token string) string {
@@ -69,15 +95,31 @@ func validAccountID(value string) bool {
 	return true
 }
 
-// ParseWebTokenInput accepts a raw JWT access token or the complete
-// /api/auth/session JSON object.
+var (
+	bearerJWTExtractPattern  = regexp.MustCompile(`(?i)bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`)
+	accountIDHeaderExtractRe = regexp.MustCompile(`(?i)chatgpt-account-id["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{1,128})`)
+)
+
+// ParseWebTokenInput accepts:
+//  1. Complete JSON copied from https://chatgpt.com/api/auth/session
+//  2. A raw JWT accessToken (with or without a "Bearer " prefix)
+//  3. A DevTools Copy-as-cURL / Copy-as-fetch / raw header snippet captured
+//     from https://chatgpt.com/settings/usage?tab=overview
 func ParseWebTokenInput(input string) (WebToken, error) {
 	input = strings.TrimSpace(input)
 	if input == "" {
 		return WebToken{}, errors.New("quota: web token input is empty")
 	}
 	if !strings.HasPrefix(input, "{") {
-		if len(strings.Split(input, ".")) != 3 {
+		if m := bearerJWTExtractPattern.FindStringSubmatch(input); len(m) == 2 {
+			jwt := strings.TrimSpace(m[1])
+			result := WebToken{AccessToken: jwt, AccountID: accountIDFromJWT(jwt)}
+			if am := accountIDHeaderExtractRe.FindStringSubmatch(input); len(am) == 2 && validAccountID(am[1]) {
+				result.AccountID = am[1]
+			}
+			return result, nil
+		}
+		if len(strings.Split(input, ".")) != 3 || strings.ContainsAny(input, " \t\r\n") {
 			return WebToken{}, errors.New("quota: raw web token is not a JWT")
 		}
 		return WebToken{AccessToken: input, AccountID: accountIDFromJWT(input)}, nil

@@ -35,22 +35,45 @@ var unsupportedSIWCFields = []string{
 // decoding an entire payload into map[string]any round-trips every number
 // through float64 and corrupts large 64-bit integer literals.
 func SanitizeResponsesPayload(body []byte) ([]byte, error) {
+	sanitized, _, err := SanitizeResponsesPayloadReport(body)
+	return sanitized, err
+}
+
+// SanitizeReport lists what sanitization removed from one payload.
+type SanitizeReport struct {
+	StrippedFields []string
+	DroppedTools   []string
+}
+
+func (r *SanitizeReport) dropTool(toolType string) {
+	if r != nil {
+		r.DroppedTools = append(r.DroppedTools, toolType)
+	}
+}
+
+// SanitizeResponsesPayloadReport is SanitizeResponsesPayload plus a report of
+// the removed fields and dropped tool types, for the request journal.
+func SanitizeResponsesPayloadReport(body []byte) ([]byte, SanitizeReport, error) {
+	var report SanitizeReport
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
+		return nil, report, err
 	}
 	if payload == nil {
-		return nil, errors.New("upstream: Responses payload must be a JSON object")
+		return nil, report, errors.New("upstream: Responses payload must be a JSON object")
 	}
 	for _, field := range unsupportedSIWCFields {
-		delete(payload, field)
+		if _, present := payload[field]; present {
+			report.StrippedFields = append(report.StrippedFields, field)
+			delete(payload, field)
+		}
 	}
 	payload["stream"] = json.RawMessage("true")
 	payload["store"] = json.RawMessage("false")
 	if rawTools, present := payload["tools"]; present {
-		tools, ok, err := sanitizeToolList(rawTools)
+		tools, ok, err := sanitizeToolList(rawTools, &report)
 		if err != nil {
-			return nil, err
+			return nil, report, err
 		}
 		if ok {
 			payload["tools"] = tools
@@ -60,18 +83,19 @@ func SanitizeResponsesPayload(body []byte) ([]byte, error) {
 		payload["tool_choice"] = json.RawMessage(`"auto"`)
 	}
 	if rawInput, present := payload["input"]; present {
-		filtered, ok, err := sanitizeInputItems(rawInput)
+		filtered, ok, err := sanitizeInputItems(rawInput, &report)
 		if err != nil {
-			return nil, err
+			return nil, report, err
 		}
 		if ok {
 			payload["input"] = filtered
 		}
 	}
-	return json.Marshal(payload)
+	out, err := json.Marshal(payload)
+	return out, report, err
 }
 
-func sanitizeInputItems(raw json.RawMessage) (json.RawMessage, bool, error) {
+func sanitizeInputItems(raw json.RawMessage, report *SanitizeReport) (json.RawMessage, bool, error) {
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
 		// The Responses API permits bare string input, but the SIWC route
@@ -103,7 +127,7 @@ func sanitizeInputItems(raw json.RawMessage) (json.RawMessage, bool, error) {
 			continue
 		}
 		if probe.Type == "additional_tools" {
-			rewritten, err := sanitizeAdditionalTools(item)
+			rewritten, err := sanitizeAdditionalTools(item, report)
 			if err != nil {
 				return nil, false, err
 			}
@@ -133,7 +157,7 @@ func sanitizeInputItems(raw json.RawMessage) (json.RawMessage, bool, error) {
 // tool_search or image_generation are rejected upstream, so they are dropped,
 // and defer_loading is cleared so tools that relied on tool_search to load
 // are declared directly instead of becoming unreachable.
-func sanitizeToolList(raw json.RawMessage) (json.RawMessage, bool, error) {
+func sanitizeToolList(raw json.RawMessage, report *SanitizeReport) (json.RawMessage, bool, error) {
 	var tools []json.RawMessage
 	if err := json.Unmarshal(raw, &tools); err != nil {
 		return nil, false, nil
@@ -152,7 +176,7 @@ func sanitizeToolList(raw json.RawMessage) (json.RawMessage, bool, error) {
 		case "namespace":
 			delete(fields, "defer_loading")
 			if nested, present := fields["tools"]; present {
-				cleaned, ok, err := sanitizeToolList(nested)
+				cleaned, ok, err := sanitizeToolList(nested, report)
 				if err != nil {
 					return nil, false, err
 				}
@@ -164,6 +188,7 @@ func sanitizeToolList(raw json.RawMessage) (json.RawMessage, bool, error) {
 		case "web_search_preview", "web_search_preview_2025_03_11":
 			fields["type"] = json.RawMessage(`"web_search"`)
 		default:
+			report.dropTool(toolType)
 			continue
 		}
 		out, err := json.Marshal(fields)
@@ -179,7 +204,7 @@ func sanitizeToolList(raw json.RawMessage) (json.RawMessage, bool, error) {
 	return json.RawMessage(out), true, nil
 }
 
-func sanitizeAdditionalTools(item json.RawMessage) (json.RawMessage, error) {
+func sanitizeAdditionalTools(item json.RawMessage, report *SanitizeReport) (json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(item, &fields); err != nil {
 		return item, nil
@@ -188,7 +213,7 @@ func sanitizeAdditionalTools(item json.RawMessage) (json.RawMessage, error) {
 	if !present {
 		return item, nil
 	}
-	cleaned, ok, err := sanitizeToolList(rawTools)
+	cleaned, ok, err := sanitizeToolList(rawTools, report)
 	if err != nil || !ok {
 		return item, err
 	}

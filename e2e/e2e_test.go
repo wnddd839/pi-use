@@ -152,7 +152,7 @@ func serveResponsesStream(w http.ResponseWriter, body map[string]any) {
 		}
 	}
 	mkresp := func(status string, output []any, usage any) map[string]any {
-		return map[string]any{"id": "resp_fake", "object": "response", "status": status, "model": "gpt-5.1", "output": output, "usage": usage}
+		return map[string]any{"id": "resp_fake", "object": "response", "status": status, "model": "gpt-5.1", "output": output, "usage": usage, "reasoning": body["reasoning"]}
 	}
 	send("response.created", map[string]any{"type": "response.created", "response": mkresp("in_progress", nil, nil)})
 	if inputWantsTool(body) {
@@ -176,7 +176,8 @@ func serveResponsesStream(w http.ResponseWriter, body map[string]any) {
 	send("response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": full})
 	doneItem := map[string]any{"id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": full}}}
 	send("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": 0, "item": doneItem})
-	usage := map[string]any{"input_tokens": 12, "output_tokens": 9, "total_tokens": 21}
+	usage := map[string]any{"input_tokens": 12, "output_tokens": 9, "total_tokens": 21,
+		"input_tokens_details": map[string]any{"cached_tokens": 4}, "output_tokens_details": map[string]any{"reasoning_tokens": 3}}
 	send("response.completed", map[string]any{"type": "response.completed", "response": mkresp("completed", []any{doneItem}, usage)})
 }
 
@@ -193,6 +194,7 @@ type gateway struct {
 	base string
 	cmd  *exec.Cmd
 	key  string
+	dir  string
 }
 
 func freePort(t *testing.T) int {
@@ -216,6 +218,7 @@ func startGateway(t *testing.T, fake *fakeUpstream) *gateway {
 		fake: fake,
 		base: fmt.Sprintf("http://127.0.0.1:%d", listenPort),
 		key:  "test-key",
+		dir:  dir,
 	}
 	g.cmd = exec.Command(binaryPath)
 	g.cmd.Env = append(os.Environ(),
@@ -705,6 +708,94 @@ func TestChatReasoningEffortRequestsSummary(t *testing.T) {
 	reasoning, _ := requests[len(requests)-1].Body["reasoning"].(map[string]any)
 	if reasoning["effort"] != "xhigh" || reasoning["summary"] != "auto" {
 		t.Fatalf("reasoning=%v", reasoning)
+	}
+}
+
+func TestUsageJournal(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("quota", "tok-quota"), account("ok", "tok-ok"))
+	chat := map[string]any{"model": "gpt-6.2-sol", "reasoning_effort": "high", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+	for i := 0; i < 2; i++ {
+		if status, body, _ := g.post(t, "/v1/chat/completions", chat, nil); status != 200 {
+			t.Fatalf("chat status=%d body=%s", status, body)
+		}
+	}
+	events, status := g.postSSE(t, "/v1/responses", map[string]any{
+		"model": "gpt-6.2-sol", "stream": true, "temperature": 0.3, "reasoning": map[string]any{"effort": "low"},
+		"input": "hi", "tools": []any{map[string]any{"type": "tool_search"}, map[string]any{"type": "function", "name": "read"}},
+	}, map[string]string{"X-Pi-Codex-Session": "conv-1"})
+	if status != 200 || len(events) == 0 {
+		t.Fatalf("stream status=%d events=%d", status, len(events))
+	}
+
+	req, _ := http.NewRequest("GET", g.base+"/admin/api/usage?range=today", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var view struct {
+		Summary struct {
+			Requests        int64 `json:"requests"`
+			InputTokens     int64 `json:"inputTokens"`
+			CachedTokens    int64 `json:"cachedTokens"`
+			ReasoningTokens int64 `json:"reasoningTokens"`
+		} `json:"summary"`
+		ByEffort []struct {
+			Key string `json:"key"`
+		} `json:"byEffort"`
+		Requests []map[string]any `json:"requests"`
+	}
+	if err := json.Unmarshal(raw, &view); err != nil {
+		t.Fatalf("usage decode: %v: %s", err, raw)
+	}
+	if view.Summary.Requests != 3 || view.Summary.InputTokens != 36 || view.Summary.CachedTokens != 12 || view.Summary.ReasoningTokens != 9 {
+		t.Fatalf("summary wrong: %s", raw)
+	}
+	if len(view.Requests) != 3 {
+		t.Fatalf("want 3 journal entries: %s", raw)
+	}
+	stream := view.Requests[0]
+	if stream["endpoint"] != "responses" || stream["stream"] != true || stream["sentEffort"] != "low" || stream["echoEffort"] != "low" ||
+		stream["status"] != "ok" || stream["session"] == nil || stream["accountLabel"] != "ok" {
+		t.Fatalf("stream entry wrong: %v", stream)
+	}
+	if !strings.Contains(fmt.Sprint(stream["strippedFields"]), "temperature") || !strings.Contains(fmt.Sprint(stream["droppedTools"]), "tool_search") || stream["toolCount"] != float64(1) {
+		t.Fatalf("sanitize report missing: %v", stream)
+	}
+	failedOver := false
+	for _, entry := range view.Requests[1:] {
+		if entry["endpoint"] != "chat.completions" || entry["requestedEffort"] != "high" || entry["sentEffort"] != "high" || entry["sentSummary"] != "auto" || entry["status"] != "ok" {
+			t.Fatalf("chat entry wrong: %v", entry)
+		}
+		if entry["attempts"] == float64(2) && strings.Contains(fmt.Sprint(entry["failovers"]), "quota") {
+			failedOver = true
+		}
+	}
+	if !failedOver {
+		t.Fatalf("no entry recorded the quota failover: %s", raw)
+	}
+	keys := map[string]bool{}
+	for _, row := range view.ByEffort {
+		keys[row.Key] = true
+	}
+	if !keys["high"] || !keys["low"] {
+		t.Fatalf("byEffort wrong: %+v", view.ByEffort)
+	}
+
+	journalPath := filepath.Join(g.dir, "state", "usage.json")
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		data, err := os.ReadFile(journalPath)
+		if err == nil && strings.Contains(string(data), `"sentEffort":"low"`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("journal not persisted to %s", journalPath)
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
 }
 

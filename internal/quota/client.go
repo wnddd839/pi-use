@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,23 @@ import (
 
 	"pi-codex/internal/egress"
 )
+
+// HTTPError is returned when the ChatGPT usage endpoint responds with a non-2xx
+// HTTP status code, allowing callers to distinguish 401 token expiry from other
+// failures.
+type HTTPError struct {
+	StatusCode int
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("quota: usage endpoint HTTP %d", e.StatusCode)
+}
+
+// IsUnauthorized reports whether err is a 401 response from the usage endpoint.
+func IsUnauthorized(err error) bool {
+	var httpErr *HTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusUnauthorized
+}
 
 // Client queries the ChatGPT web usage endpoint.
 type Client struct {
@@ -156,13 +174,13 @@ func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snaps
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("quota: usage request failed: %w", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("quota: read usage response: %w", err)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return Snapshot{}, fmt.Errorf("quota: usage endpoint HTTP %d", response.StatusCode)
+		return Snapshot{}, &HTTPError{StatusCode: response.StatusCode}
 	}
 	snapshot, raw, err := decodeLiveUsage(body)
 	if err != nil {

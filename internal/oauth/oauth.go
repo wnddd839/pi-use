@@ -72,7 +72,7 @@ type HTTPTokenClient struct {
 	ClientForProxy func(proxy string) (*http.Client, error)
 }
 
-// NewHTTPTokenClient constructs a token client for tokenURL.
+// NewHTTPTokenClient constructs a SIWC agent token client for tokenURL.
 func NewHTTPTokenClient(tokenURL string) *HTTPTokenClient {
 	return &HTTPTokenClient{TokenURL: tokenURL, Now: time.Now}
 }
@@ -126,6 +126,14 @@ func identityFromClaims(claims map[string]any) (email, subject, name, accountID 
 	email, _ = claims["email"].(string)
 	subject, _ = claims["sub"].(string)
 	name, _ = claims["name"].(string)
+	if profile, ok := claims["https://api.openai.com/profile"].(map[string]any); ok {
+		if email == "" {
+			email, _ = profile["email"].(string)
+		}
+		if name == "" {
+			name, _ = profile["name"].(string)
+		}
+	}
 	if auth, ok := claims["https://api.openai.com/auth"].(map[string]any); ok {
 		accountID, _ = auth["chatgpt_account_id"].(string)
 	}

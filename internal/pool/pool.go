@@ -1288,6 +1288,7 @@ type PublicAccount struct {
 	SharedProxy            bool            `json:"sharedProxy,omitempty"`
 	HasWebSessionToken     bool            `json:"hasWebSessionToken"`
 	WebTokenHint           string          `json:"webTokenHint,omitempty"`
+	WebTokenExpiresAt      time.Time       `json:"webTokenExpiresAt,omitempty"`
 	WebAccountID           string          `json:"webAccountId,omitempty"`
 	WebTokenVersion        uint64          `json:"webTokenVersion,omitempty"`
 	Enabled                bool            `json:"enabled"`
@@ -1317,6 +1318,11 @@ func secretHint(secret string) string {
 
 // Public converts an account snapshot into a secret-free admin view.
 func Public(account AccountSnapshot, maskedProxy string) PublicAccount {
+	hasWeb := account.WebSessionToken != ""
+	var webExpiresAt time.Time
+	if hasWeb {
+		webExpiresAt = quota.TokenExpiry(account.WebSessionToken)
+	}
 	return PublicAccount{
 		ID:                     account.ID,
 		Label:                  account.Label,
@@ -1333,8 +1339,9 @@ func Public(account AccountSnapshot, maskedProxy string) PublicAccount {
 		TokenExpiresAt:         account.TokenExpiresAt,
 		CredentialGeneration:   account.CredentialGeneration,
 		Proxy:                  maskedProxy,
-		HasWebSessionToken:     account.WebSessionToken != "",
+		HasWebSessionToken:     hasWeb,
 		WebTokenHint:           secretHint(account.WebSessionToken),
+		WebTokenExpiresAt:      webExpiresAt,
 		WebAccountID:           account.WebAccountID,
 		WebTokenVersion:        account.WebTokenVersion,
 		Enabled:                account.Enabled,

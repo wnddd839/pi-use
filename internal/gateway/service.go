@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"pi-codex/internal/oauth"
 	"pi-codex/internal/pool"
 	"pi-codex/internal/upstream"
+	"pi-codex/internal/usage"
 )
 
 // Service coordinates pool selection, refresh serialization, failover, model
@@ -26,6 +28,7 @@ type Service struct {
 	KeepAliveInterval   time.Duration
 	ModelsCacheTTL      time.Duration
 	UpstreamIdleTimeout time.Duration
+	Journal             *usage.Journal
 
 	modelsMu       sync.Mutex
 	modelsCachedAt time.Time
@@ -131,6 +134,8 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 			}
 			return openResult{err: err}
 		}
+		trace := traceFrom(ctx)
+		trace.attempt(account)
 		started := s.now()
 		accessToken, err := s.Pool.EnsureFreshToken(ctx, account.ID, 3*time.Minute, s.Refresh)
 		if err != nil {
@@ -140,6 +145,7 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 			latency := time.Since(started)
 			authErr := &upstream.Error{Kind: upstream.KindAuth, StatusCode: 401, Transport: err, Header: make(http.Header)}
 			s.cooldownAndRecord(account.ID, authErr, latency)
+			trace.failover(account, authErr)
 			if sessionID != "" {
 				s.Pool.UnpinSession(sessionID)
 			}
@@ -190,6 +196,7 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 			s.Pool.UnpinSession(sessionID)
 		}
 		s.cooldownAndRecord(account.ID, upstreamErr, latency)
+		trace.failover(account, upstreamErr)
 		lastErr = upstreamErr
 	}
 	if lastErr == nil {
@@ -228,6 +235,7 @@ func (s *Service) aggregateResponses(ctx context.Context, payload []byte, sessio
 				if sessionID != "" && (failure.Kind == upstream.KindQuota || failure.Kind == upstream.KindAccount) {
 					s.Pool.UnpinSession(sessionID)
 				}
+				traceFrom(ctx).failover(opened.account, failure)
 				if failure.Kind == upstream.KindQuota || failure.Kind == upstream.KindTransient || failure.Kind == upstream.KindAccount {
 					s.cooldownAndRecord(opened.account.ID, failure, 0)
 					if budget > 0 {
@@ -249,6 +257,7 @@ func (s *Service) aggregateResponses(ctx context.Context, payload []byte, sessio
 		streamErr := upstream.TransportError(err)
 		s.Pool.RecordFailure(opened.account.ID, "transient", 0, 0, streamErr.Diagnostic())
 		_ = s.Pool.SetCooldown(opened.account.ID, "upstream", streamErr.CooldownUntil(s.now()), streamErr.Diagnostic())
+		traceFrom(ctx).failover(opened.account, streamErr)
 		lastErr = streamErr
 	}
 	if lastErr == nil {
@@ -264,6 +273,61 @@ type ProxyInput struct {
 	Body            []byte
 	SessionID       string
 	ClientRequestID string
+	UserAgent       string
+}
+
+// proxyMode is what differs between the Responses and Chat Completions
+// endpoints: how a committed stream is rendered and how a final response
+// object is converted for non-stream clients.
+type proxyMode struct {
+	endpoint string
+	stream   func(ctx context.Context, w http.ResponseWriter, body io.ReadCloser) (StreamOutcome, error)
+	render   func(response map[string]any) any
+}
+
+// proxy runs one downstream request through account selection, failover, and
+// streaming or aggregation, and records it in the request journal.
+func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyInput, downstream map[string]any, payload []byte, stream bool, mode proxyMode) {
+	ctx, trace, payload := s.beginTrace(ctx, mode.endpoint, stream, input, downstream, payload)
+	sw := &statusWriter{ResponseWriter: w}
+	defer func() { s.finishTrace(trace, sw.status) }()
+	if stream {
+		result := s.openResponsesStream(ctx, payload, input.SessionID, input.ClientRequestID)
+		if result.clientErr != nil {
+			trace.setResult(string(upstream.KindClient), result.clientErr, nil)
+			writeVerbatimUpstreamError(sw, result.clientErr)
+			return
+		}
+		if result.err != nil {
+			trace.setOutcomeFromError(result.err)
+			s.writePoolExhaustedError(sw, result.err)
+			return
+		}
+		writeSSEHeaders(sw)
+		outcome, err := mode.stream(ctx, sw, result.response.Body)
+		recordStreamOutcome(s.Pool, result.account.ID, err, outcome)
+		trace.setStreamOutcome(outcome, err)
+		return
+	}
+	aggregated := s.aggregateResponses(ctx, payload, input.SessionID, input.ClientRequestID)
+	switch {
+	case aggregated.clientErr != nil:
+		trace.setResult(string(upstream.KindClient), aggregated.clientErr, nil)
+		writeVerbatimUpstreamError(sw, aggregated.clientErr)
+	case aggregated.failureErr != nil:
+		trace.setResult(string(aggregated.failureErr.Kind), aggregated.failureErr, nil)
+		writeVerbatimUpstreamError(sw, aggregated.failureErr)
+	case aggregated.err != nil:
+		trace.setOutcomeFromError(aggregated.err)
+		if aggregated.truncated {
+			writeOpenAIError(sw, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
+			return
+		}
+		s.writePoolExhaustedError(sw, aggregated.err)
+	default:
+		trace.setResult(terminalStatus(aggregated.result.TerminalType), nil, aggregated.result.Response)
+		writeJSON(sw, http.StatusOK, mode.render(aggregated.result.Response))
+	}
 }
 
 // ProxyResponses proxies POST /responses. Non-stream downstream requests are
@@ -279,39 +343,13 @@ func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, inp
 		return
 	}
 	stream, _ := payload["stream"].(bool)
-	if stream {
-		result := s.openResponsesStream(ctx, input.Body, input.SessionID, input.ClientRequestID)
-		if result.clientErr != nil {
-			writeVerbatimUpstreamError(w, result.clientErr)
-			return
-		}
-		if result.err != nil {
-			s.writePoolExhaustedError(w, result.err)
-			return
-		}
-		writeSSEHeaders(w)
-		outcome, err := StreamResponsesPassThroughOutcome(ctx, w, result.response.Body, s.KeepAliveInterval, s.UpstreamIdleTimeout)
-		recordStreamOutcome(s.Pool, result.account.ID, err, outcome)
-		return
-	}
-	aggregated := s.aggregateResponses(ctx, input.Body, input.SessionID, input.ClientRequestID)
-	if aggregated.clientErr != nil {
-		writeVerbatimUpstreamError(w, aggregated.clientErr)
-		return
-	}
-	if aggregated.failureErr != nil {
-		writeVerbatimUpstreamError(w, aggregated.failureErr)
-		return
-	}
-	if aggregated.err != nil {
-		if aggregated.truncated {
-			writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
-			return
-		}
-		s.writePoolExhaustedError(w, aggregated.err)
-		return
-	}
-	writeJSON(w, http.StatusOK, aggregated.result.Response)
+	s.proxy(ctx, w, input, payload, input.Body, stream, proxyMode{
+		endpoint: "responses",
+		stream: func(ctx context.Context, w http.ResponseWriter, body io.ReadCloser) (StreamOutcome, error) {
+			return StreamResponsesPassThroughOutcome(ctx, w, body, s.KeepAliveInterval, s.UpstreamIdleTimeout)
+		},
+		render: func(response map[string]any) any { return response },
+	})
 }
 
 // writePoolExhaustedError renders the failure of every retry-budget attempt.
@@ -376,40 +414,13 @@ func (s *Service) ProxyChatCompletions(ctx context.Context, w http.ResponseWrite
 			includeUsage = false
 		}
 	}
-	if stream {
-		result := s.openResponsesStream(ctx, translated, input.SessionID, input.ClientRequestID)
-		if result.clientErr != nil {
-			writeVerbatimUpstreamError(w, result.clientErr)
-			return
-		}
-		if result.err != nil {
-			s.writePoolExhaustedError(w, result.err)
-			return
-		}
-		writeSSEHeaders(w)
-		outcome, err := StreamChatCompletionOutcome(ctx, w, result.response.Body, s.KeepAliveInterval, s.UpstreamIdleTimeout, includeUsage)
-		recordStreamOutcome(s.Pool, result.account.ID, err, outcome)
-		return
-	}
-	aggregated := s.aggregateResponses(ctx, translated, input.SessionID, input.ClientRequestID)
-	if aggregated.clientErr != nil {
-		writeVerbatimUpstreamError(w, aggregated.clientErr)
-		return
-	}
-	if aggregated.failureErr != nil {
-		writeVerbatimUpstreamError(w, aggregated.failureErr)
-		return
-	}
-	if aggregated.err != nil {
-		if aggregated.truncated {
-			writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
-			return
-		}
-		s.writePoolExhaustedError(w, aggregated.err)
-		return
-	}
-	chat := ResponseObjectToChatCompletion(aggregated.result.Response)
-	writeJSON(w, http.StatusOK, chat)
+	s.proxy(ctx, w, input, original, translated, stream, proxyMode{
+		endpoint: "chat.completions",
+		stream: func(ctx context.Context, w http.ResponseWriter, body io.ReadCloser) (StreamOutcome, error) {
+			return StreamChatCompletionOutcome(ctx, w, body, s.KeepAliveInterval, s.UpstreamIdleTimeout, includeUsage)
+		},
+		render: func(response map[string]any) any { return ResponseObjectToChatCompletion(response) },
+	})
 }
 
 func writeSSEHeaders(w http.ResponseWriter) {

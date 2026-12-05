@@ -273,3 +273,60 @@ func TestCallbackErrorMarksSessionFailed(t *testing.T) {
 		t.Fatal("failed callback session must remain single-use")
 	}
 }
+
+func TestCallbackPageIncludesBindWebLinkAndSessionShortcut(t *testing.T) {
+	var expectedNonce string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := testJWT(map[string]any{
+			"sub":   "user-cb",
+			"email": "cb@example.com",
+			"nonce": expectedNonce,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "access-cb",
+			"refresh_token": "refresh-cb",
+			"id_token":      tok,
+			"expires_in":    3600,
+			"scope":         Scope,
+		})
+	}))
+	defer server.Close()
+
+	client := NewHTTPTokenClient(server.URL)
+	client.ClientForProxy = testHTTPClient
+	manager := NewManager(ManagerConfig{
+		AuthorizeURL: "https://auth.test/authorize",
+		Resource:     "https://api.openai.com/v1",
+		RedirectURI:  "http://127.0.0.1:1455/auth/callback",
+		AgentName:    "Pi",
+		HostID:       "123e4567-e89b-42d3-a456-426614174000",
+		AdminURL:     "http://127.0.0.1:8787/admin/",
+		Tokens:       client,
+	})
+	manager.OnComplete = func(ctx context.Context, completion Completion) (string, error) {
+		return "acct_42", nil
+	}
+	session, _, err := manager.Start("Main", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedNonce = session.Nonce
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:1455/auth/callback?code=code-cb&state="+url.QueryEscape(session.State)+"&client_id=oaiapp_cb", nil)
+	rec := httptest.NewRecorder()
+	manager.CallbackHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, needle := range []string{
+		"http://127.0.0.1:8787/admin/#bind-web=acct_42",
+		"https://chatgpt.com/api/auth/session",
+		"https://chatgpt.com/settings/usage?tab=overview",
+	} {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("callback page missing %q", needle)
+		}
+	}
+}

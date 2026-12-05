@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -78,6 +80,7 @@ type Manager struct {
 	redirectURI  string
 	agentHint    string
 	hostID       string
+	adminURL     string
 	tokens       TokenClient
 	now          func() time.Time
 
@@ -93,6 +96,7 @@ type ManagerConfig struct {
 	RedirectURI  string
 	AgentName    string
 	HostID       string
+	AdminURL     string
 	Tokens       TokenClient
 	Now          func() time.Time
 }
@@ -110,6 +114,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		redirectURI:  cfg.RedirectURI,
 		agentHint:    cfg.AgentName,
 		hostID:       normalizeHostID(cfg.HostID),
+		adminURL:     strings.TrimSpace(cfg.AdminURL),
 		tokens:       cfg.Tokens,
 		now:          now,
 	}
@@ -198,9 +203,9 @@ func (m *Manager) Start(label, proxy, accountID string, allowIdentityReplace ...
 	m.mu.Lock()
 	m.expireLocked(now)
 	m.sessions[session.ID] = session
-	copy := *session
+	copied := *session
 	m.mu.Unlock()
-	return &copy, authorize, nil
+	return &copied, authorize, nil
 }
 
 func validateRedirectURI(raw string) error {
@@ -297,12 +302,29 @@ func (m *Manager) pruneTerminalLocked(now time.Time) {
 	}
 }
 
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func sameLoopbackAuthority(actualHost, expectedHost string) bool {
+	if strings.EqualFold(actualHost, expectedHost) {
+		return true
+	}
+	aHost, aPort, aErr := net.SplitHostPort(actualHost)
+	eHost, ePort, eErr := net.SplitHostPort(expectedHost)
+	if aErr != nil || eErr != nil {
+		return false
+	}
+	return aPort == ePort && isLoopbackHostname(aHost) && isLoopbackHostname(eHost)
+}
+
 func (m *Manager) validateCallbackLocation(parsed *url.URL) error {
 	expected, err := url.Parse(m.redirectURI)
 	if err != nil || expected.Scheme == "" || expected.Host == "" {
 		return errors.New("oauth: configured redirect URI is malformed")
 	}
-	if !strings.EqualFold(parsed.Scheme, expected.Scheme) || !strings.EqualFold(parsed.Host, expected.Host) || parsed.Path != expected.Path {
+	if !strings.EqualFold(parsed.Scheme, expected.Scheme) || !sameLoopbackAuthority(parsed.Host, expected.Host) || parsed.Path != expected.Path {
 		return fmt.Errorf("oauth: callback URL must start with %s", m.redirectURI)
 	}
 	return nil
@@ -410,7 +432,7 @@ func (m *Manager) CompleteCallbackURL(ctx context.Context, sessionID, rawCallbac
 		session.CompletedAt = m.now()
 		session.retireSecrets()
 	}
-	result := SessionSnapshot{}
+	var result SessionSnapshot
 	if ok {
 		result = snapshot(session)
 	}
@@ -503,20 +525,169 @@ func (m *Manager) CallbackHandler() http.Handler {
 			http.Error(w, "callback base URL is invalid", http.StatusInternalServerError)
 			return
 		}
-		if !strings.EqualFold(r.Host, base.Host) {
+		if !sameLoopbackAuthority(r.Host, base.Host) {
 			http.Error(w, "callback host is invalid", http.StatusBadRequest)
 			return
 		}
-		base.RawQuery = r.URL.RawQuery
-		_, completeErr := m.CompleteCallbackURL(r.Context(), "", base.String())
+		callbackURL := *base
+		callbackURL.Host = r.Host
+		callbackURL.RawQuery = r.URL.RawQuery
+		snap, completeErr := m.CompleteCallbackURL(r.Context(), "", callbackURL.String())
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		returnBase := m.adminURL
+		if returnBase == "" {
+			returnBase = "http://127.0.0.1:8787/admin/"
+		}
 		if completeErr != nil {
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`<!doctype html><meta charset="utf-8"><title>pi-codex sign-in failed</title><body style="font-family:system-ui;margin:3rem"><h1>Sign-in could not be completed</h1><p>Return to the pi-codex admin dashboard for details. You can also paste the full redirect URL there.</p></body>`))
+			_, _ = w.Write([]byte(renderLaunchPage(
+				"认证未完成",
+				"SIWC 授权未能完成，请返回 pi-codex 控制台查看详情，或在弹窗中粘贴完整回调 URL 重试。",
+				false,
+				returnBase+"#accounts",
+				"",
+			)))
 			return
 		}
-		_, _ = w.Write([]byte(`<!doctype html><meta charset="utf-8"><title>pi-codex sign-in complete</title><body style="font-family:system-ui;margin:3rem"><h1>Sign-in complete</h1><p>You can close this tab and return to the pi-codex admin dashboard.</p></body>`))
+		returnURL := returnBase + "#accounts"
+		if snap.AccountID != "" {
+			returnURL = returnBase + "#bind-web=" + url.QueryEscape(snap.AccountID)
+		}
+		_, _ = w.Write([]byte(renderLaunchPage(
+			"官方 SIWC 登录完成",
+			"智能体 API 凭据已入池（直连 api.openai.com/v1）。如需在控制台查看 5 小时 / 7 天独立额度，可直接点击下方打开 chatgpt.com/api/auth/session 复制当前登录态 JSON，返回控制台粘贴即可完成（全程不走 Codex 授权）。",
+			true,
+			returnURL,
+			"https://chatgpt.com/api/auth/session",
+		)))
 	})
 	return mux
+}
+
+func renderLaunchPage(title, message string, success bool, returnURL, sessionURL string) string {
+	toneClass := "err"
+	stateLabel := "认证未完成"
+	if success {
+		toneClass = "ok"
+		stateLabel = "认证成功"
+	}
+	extraActions := ""
+	if success && sessionURL != "" {
+		extraActions = `<a class="btn ghost" href="` + html.EscapeString(sessionURL) + `" target="_blank" rel="noreferrer">打开 session JSON ↗</a>`
+	}
+	usageHint := ""
+	if success {
+		usageHint = `<div class="tip">提示：浏览器已处于登录态，打开 <code>chatgpt.com/api/auth/session</code> 后直接全选复制（Ctrl+A / Ctrl+C），再切回控制台粘贴即可同步 5 小时与 7 天额度；官网明细页位于 <a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer">chatgpt.com/settings/usage</a>。</div>`
+	}
+	return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>pi-codex · OAuth</title>
+<style>
+:root{
+  --canvas:#F5F2EB;
+  --surface:#FCFBF8;
+  --surface-2:#F3EFE6;
+  --border:rgba(32,28,24,.12);
+  --border-strong:rgba(32,28,24,.24);
+  --fg:#1D1A17;
+  --fg-2:#575049;
+  --fg-3:#8C8378;
+  --accent:#1D1A17;
+  --accent-fg:#FCFBF8;
+  --ok:#1E7A56;
+  --ok-bg:rgba(30,122,86,.10);
+  --err:#B83A3A;
+  --err-bg:rgba(184,58,58,.10);
+  --serif:Georgia,"Iowan Old Style","Palatino Linotype",Palatino,"Songti SC","Noto Serif SC",serif;
+  --sans:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --canvas:#141311;
+    --surface:#1E1D1A;
+    --surface-2:#262420;
+    --border:rgba(242,236,225,.10);
+    --border-strong:rgba(242,236,225,.22);
+    --fg:#EFECE5;
+    --fg-2:#C4BCB0;
+    --fg-3:#8A8277;
+    --accent:#EAE3D5;
+    --accent-fg:#161513;
+    --ok:#4DC492;
+    --ok-bg:rgba(77,196,146,.14);
+    --err:#E66C6C;
+    --err-bg:rgba(230,108,108,.14);
+  }
+}
+*{box-sizing:border-box}
+body{
+  margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px;
+  font-family:var(--sans);font-size:14px;line-height:1.6;
+  color:var(--fg);background:var(--canvas);-webkit-font-smoothing:antialiased;
+}
+.card{
+  width:min(520px,100%);padding:28px 30px;
+  background:var(--surface);border:1px solid var(--border);border-radius:6px;
+  box-shadow:0 8px 30px rgba(0,0,0,.06);
+}
+.head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:10px;font-family:var(--serif);font-size:15px}
+.logo{
+  width:28px;height:28px;border-radius:5px;border:1px solid var(--border-strong);
+  display:grid;place-items:center;
+}
+.badge{
+  display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;
+  font-size:11px;font-weight:500;
+}
+.badge.ok{background:var(--ok-bg);color:var(--ok)}
+.badge.err{background:var(--err-bg);color:var(--err)}
+.dot{width:6px;height:6px;border-radius:999px;background:currentColor}
+h1{margin:0 0 10px;font-family:var(--serif);font-weight:400;font-size:24px;letter-spacing:-.02em}
+p{margin:0 0 18px;color:var(--fg-2);font-size:13px;word-break:break-word}
+.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+a.btn{
+  display:inline-flex;align-items:center;justify-content:center;
+  padding:8px 16px;border-radius:4px;text-decoration:none;font-size:13px;font-weight:500;
+  background:var(--accent);color:var(--accent-fg);border:1px solid var(--accent);transition:opacity 150ms ease;
+}
+a.btn:hover{opacity:.88}
+a.btn.ghost{background:transparent;color:var(--fg);border-color:var(--border-strong)}
+.tip{
+  margin-top:16px;padding:10px 12px;border-radius:4px;
+  background:var(--surface-2);border:1px solid var(--border);
+  font-size:12px;color:var(--fg-2);line-height:1.55;
+}
+.tip code{font-family:var(--mono);font-size:11.5px;color:var(--fg)}
+.tip a{color:var(--fg);text-decoration:underline;text-underline-offset:2px}
+.foot{margin-top:18px;padding-top:14px;border-top:1px solid var(--border);font-family:var(--mono);font-size:11px;color:var(--fg-3)}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="head">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"><path d="M52 72h152"/><path d="M96 72v112"/><path d="M164 72v84c0 16 10 28 24 28"/></svg>
+      </div>
+      <span>pi-codex</span>
+    </div>
+    <span class="badge ` + toneClass + `"><span class="dot"></span>` + stateLabel + `</span>
+  </div>
+  <h1>` + html.EscapeString(title) + `</h1>
+  <p>` + html.EscapeString(message) + `</p>
+  <div class="actions">
+    <a class="btn" href="` + html.EscapeString(returnURL) + `">返回控制台</a>
+    ` + extraActions + `
+  </div>
+  ` + usageHint + `
+  <div class="foot">siwc_direct · OAuth Callback</div>
+</div>
+</body>
+</html>`
 }

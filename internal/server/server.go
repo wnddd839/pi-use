@@ -206,7 +206,7 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool)
 }
 
 func sessionMetadata(r *http.Request, body []byte) gateway.ProxyInput {
-	input := gateway.ProxyInput{Body: body}
+	input := gateway.ProxyInput{Body: body, UserAgent: r.UserAgent()}
 	input.SessionID = strings.TrimSpace(r.Header.Get("X-Pi-Codex-Session"))
 	if input.SessionID == "" {
 		input.SessionID = strings.TrimSpace(r.Header.Get("session-id"))

@@ -26,6 +26,7 @@ import (
 	"pi-codex/internal/quota"
 	"pi-codex/internal/server"
 	"pi-codex/internal/upstream"
+	"pi-codex/internal/usage"
 )
 
 func main() {
@@ -70,6 +71,7 @@ func run() error {
 		RedirectURI:  cfg.OAuthRedirectURI,
 		AgentName:    cfg.AgentNameHint,
 		HostID:       accountPool.HostID(),
+		AdminURL:     adminBaseURL(cfg.ListenAddr),
 		Tokens:       tokenClient,
 	})
 	oauthManager.OnComplete = func(ctx context.Context, completion oauth.Completion) (string, error) {
@@ -101,6 +103,12 @@ func run() error {
 	upstreamClient := upstream.NewClient(cfg.UpstreamBaseURL)
 	gatewayService := gateway.NewService(accountPool, upstreamClient, refresh, cfg.RetryBudget, cfg.ModelsCacheTTL)
 	gatewayService.UpstreamIdleTimeout = cfg.UpstreamIdleTimeout
+	journal, err := usage.Open(filepath.Join(filepath.Dir(cfg.StatePath), "usage.json"))
+	if err != nil {
+		log.Printf("pi-codex: request journal unreadable, keeping this session in memory only: %v", err)
+		journal, _ = usage.Open("")
+	}
+	gatewayService.Journal = journal
 	adminHandler := &admin.Handler{
 		Pool:          accountPool,
 		OAuth:         oauthManager,
@@ -184,6 +192,9 @@ func run() error {
 	}()
 	shutdownWG.Wait()
 	upstreamClient.CloseIdleConnections()
+	if err := journal.Close(); err != nil {
+		log.Printf("pi-codex: request journal flush failed: %v", err)
+	}
 	poolCloseErr := accountPool.Close()
 	if serveErr != nil {
 		return serveErr
@@ -195,4 +206,15 @@ func run() error {
 		return poolCloseErr
 	}
 	return nil
+}
+
+func adminBaseURL(listenAddr string) string {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return "/admin/"
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/admin/"
 }
