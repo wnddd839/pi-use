@@ -24,6 +24,7 @@ type streamToolState struct {
 // objects only; the caller writes the surrounding "data: ...\n\n" framing.
 type ChatStreamTranslator struct {
 	id              string
+	includeUsage    bool
 	model           string
 	created         int64
 	roleSent        bool
@@ -38,8 +39,9 @@ type ChatStreamTranslator struct {
 }
 
 // NewChatStreamTranslator constructs a stateful translator for one upstream stream.
-func NewChatStreamTranslator() *ChatStreamTranslator {
+func NewChatStreamTranslator(includeUsage bool) *ChatStreamTranslator {
 	return &ChatStreamTranslator{
+		includeUsage:  includeUsage,
 		created:       time.Now().Unix(),
 		toolsByOutput: make(map[int]*streamToolState),
 		toolsByItemID: make(map[string]*streamToolState),
@@ -303,8 +305,10 @@ func (t *ChatStreamTranslator) finishChunks(data map[string]any) [][]byte {
 	}
 	finishReason := chatFinishReason(response, len(extracted.ToolCalls) > 0 || len(t.orderedTools) > 0)
 	chunks = append(chunks, t.chunk(map[string]any{}, finishReason, nil))
-	if usage := ConvertResponsesUsage(response); usage != nil {
-		chunks = append(chunks, t.usageChunk(usage))
+	if t.includeUsage {
+		if usage := ConvertResponsesUsage(response); usage != nil {
+			chunks = append(chunks, t.usageChunk(usage))
+		}
 	}
 	return chunks
 }

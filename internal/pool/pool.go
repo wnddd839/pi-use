@@ -532,6 +532,10 @@ func (p *Pool) upsertOAuthLocked(completion oauth.Completion, targetID, prospect
 		staged.Scope = completion.Token.Scope
 	}
 	staged.TokenExpiresAt = completion.Token.ExpiresAt
+	// A successful sign-in is proof of fresh credentials: upstream/auth
+	// cooldowns from the previous token set must not keep the account parked.
+	staged.UpstreamCooldownUntil = time.Time{}
+	staged.UpstreamCooldownReason = ""
 	staged.CredentialGeneration = p.nextCredentialGenerationLocked()
 	if completion.Proxy != "" && !egress.IsMaskedProxy(completion.Proxy) {
 		staged.Proxy = completion.Proxy
@@ -871,6 +875,33 @@ func (p *Pool) UnpinSession(sessionKey string) {
 	p.mu.Lock()
 	delete(p.sessions, sessionKey)
 	p.mu.Unlock()
+}
+
+// EarliestEnabledCooldownEnd returns the earliest moment at which an enabled
+// credential-bearing account leaves cooldown. ok is false when no enabled
+// account is cooling (either because some account is available right now or
+// because there are no enabled accounts at all).
+func (p *Pool) EarliestEnabledCooldownEnd() (time.Time, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := p.now()
+	var earliest time.Time
+	for _, account := range p.accounts {
+		if account == nil || !account.Enabled || account.AccessToken == "" {
+			continue
+		}
+		until := effectiveCooldownUntil(account)
+		if !until.After(now) {
+			return time.Time{}, false
+		}
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	if earliest.IsZero() {
+		return time.Time{}, false
+	}
+	return earliest, true
 }
 
 // RecordSuccess marks the most recent upstream interaction successful.

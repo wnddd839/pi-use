@@ -22,8 +22,8 @@ func TranslateChatCompletionsRequest(body []byte) ([]byte, error) {
 	}
 	out := make(map[string]any)
 	for _, key := range []string{
-		"model", "instructions", "metadata", "parallel_tool_calls", "prompt_cache_key",
-		"service_tier", "include", "stream", "store", "truncation", "background",
+		"model", "instructions", "parallel_tool_calls", "prompt_cache_key",
+		"service_tier", "include", "stream",
 	} {
 		if value, ok := request[key]; ok {
 			out[key] = value
@@ -52,18 +52,27 @@ func TranslateChatCompletionsRequest(body []byte) ([]byte, error) {
 			if callID == "" {
 				return nil, errors.New("gateway: tool message requires tool_call_id")
 			}
+			output := any(stringifyContent(message["content"]))
+			if items, rich := translateToolOutputContent(message["content"]); rich {
+				output = items
+			}
 			input = append(input, map[string]any{
 				"type":    "function_call_output",
 				"call_id": callID,
-				"output":  stringifyContent(message["content"]),
+				"output":  output,
 			})
 			continue
 		}
 		contentItems := translateContent(role, message["content"])
 		if len(contentItems) > 0 {
+			outRole := role
+			if outRole == "system" {
+				// SIWC rejects explicit system messages; developer is the supported equivalent.
+				outRole = "developer"
+			}
 			item := map[string]any{
 				"type":    "message",
-				"role":    role,
+				"role":    outRole,
 				"content": contentItems,
 			}
 			if role == "assistant" {
@@ -191,24 +200,24 @@ func translateContent(role string, content any) []any {
 				out = append(out, partOut)
 			}
 		case "image_url":
-			image := map[string]any{"type": "input_image"}
-			switch value := part["image_url"].(type) {
-			case string:
-				image["image_url"] = value
-			case map[string]any:
-				if url, _ := value["url"].(string); url != "" {
-					image["image_url"] = url
-				}
-				if detail, _ := value["detail"].(string); detail != "" {
-					image["detail"] = detail
-				}
-			}
-			if image["image_url"] != nil || image["file_id"] != nil {
+			if image := translateImagePart(part); image != nil {
 				out = append(out, image)
 			}
 		case "input_image":
-			copy := map[string]any{"type": "input_image"}
+			copy := map[string]any{"type": "input_image", "detail": "auto"}
 			for _, key := range []string{"image_url", "file_id", "detail"} {
+				if value, present := part[key]; present {
+					copy[key] = value
+				}
+			}
+			out = append(out, copy)
+		case "file":
+			if file := translateFilePart(part); file != nil {
+				out = append(out, file)
+			}
+		case "input_file":
+			copy := map[string]any{"type": "input_file"}
+			for _, key := range []string{"file_data", "filename", "file_id"} {
 				if value, present := part[key]; present {
 					copy[key] = value
 				}
@@ -221,6 +230,101 @@ func translateContent(role string, content any) []any {
 		}
 	}
 	return out
+}
+
+// translateImagePart converts a chat image_url part (string or object form,
+// including data:image/...;base64 URLs) into a Responses input_image part. The
+// detail field is mandatory upstream and defaults to "auto".
+func translateImagePart(part map[string]any) map[string]any {
+	image := map[string]any{"type": "input_image", "detail": "auto"}
+	switch value := part["image_url"].(type) {
+	case string:
+		image["image_url"] = value
+	case map[string]any:
+		if url, _ := value["url"].(string); url != "" {
+			image["image_url"] = url
+		}
+		if detail, _ := value["detail"].(string); detail != "" {
+			image["detail"] = detail
+		}
+	}
+	if fileID, _ := part["file_id"].(string); fileID != "" {
+		image["file_id"] = fileID
+	}
+	if image["image_url"] != nil || image["file_id"] != nil {
+		return image
+	}
+	return nil
+}
+
+// translateFilePart converts a chat file part into a Responses input_file
+// part, keeping whichever of file_data/filename/file_id is present.
+func translateFilePart(part map[string]any) map[string]any {
+	file, _ := part["file"].(map[string]any)
+	if file == nil {
+		return nil
+	}
+	out := map[string]any{"type": "input_file"}
+	present := false
+	for _, key := range []string{"file_data", "filename", "file_id"} {
+		if value, ok := file[key]; ok && value != nil && value != "" {
+			out[key] = value
+			present = true
+		}
+	}
+	if !present {
+		return nil
+	}
+	return out
+}
+
+// translateToolOutputContent converts a tool message content array containing
+// image or file parts into Responses function_call_output content items.
+// Text-only or string content keeps the legacy stringified form.
+func translateToolOutputContent(content any) ([]any, bool) {
+	parts, ok := content.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]any, 0, len(parts))
+	rich := false
+	for _, rawPart := range parts {
+		part, ok := rawPart.(map[string]any)
+		if !ok {
+			continue
+		}
+		partType, _ := part["type"].(string)
+		switch partType {
+		case "text", "input_text", "output_text":
+			text, _ := part["text"].(string)
+			if text != "" {
+				out = append(out, map[string]any{"type": "input_text", "text": text})
+			}
+		case "image_url", "input_image":
+			if image := translateImagePart(part); image != nil {
+				rich = true
+				out = append(out, image)
+			}
+		case "file":
+			if file := translateFilePart(part); file != nil {
+				rich = true
+				out = append(out, file)
+			}
+		case "input_file":
+			copy := map[string]any{"type": "input_file"}
+			for _, key := range []string{"file_data", "filename", "file_id"} {
+				if value, present := part[key]; present {
+					copy[key] = value
+				}
+			}
+			rich = true
+			out = append(out, copy)
+		}
+	}
+	if !rich {
+		return nil, false
+	}
+	return out, true
 }
 
 func stringifyContent(content any) string {

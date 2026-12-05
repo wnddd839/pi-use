@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"pi-codex/internal/oauth"
 	"pi-codex/internal/pool"
 	"pi-codex/internal/upstream"
 )
@@ -75,8 +76,14 @@ func classifyUnexpected(err error) *upstream.Error {
 func (s *Service) cooldownAndRecord(accountID string, upstreamErr *upstream.Error, latency time.Duration) {
 	category := string(upstreamErr.Kind)
 	diagnostic := upstreamErr.Diagnostic()
+	until := upstreamErr.CooldownUntil(s.now())
+	if upstreamErr.Kind == upstream.KindAuth && upstreamErr.Transport != nil && oauth.IsTerminalRefreshError(upstreamErr.Transport) {
+		// The refresh token is dead; retrying it every 5 minutes is pointless.
+		diagnostic = "refresh token invalid; sign in again"
+		until = s.now().Add(24 * time.Hour)
+	}
 	s.Pool.RecordFailure(accountID, category, upstreamErr.StatusCode, latency, diagnostic)
-	_ = s.Pool.SetCooldown(accountID, "upstream", upstreamErr.CooldownUntil(s.now()), diagnostic)
+	_ = s.Pool.SetCooldown(accountID, "upstream", until, diagnostic)
 }
 
 func validAffinityIDs(sessionID, clientRequestID string) bool {
@@ -108,6 +115,9 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 		*budget = *budget - 1
 		account, err := s.Pool.Acquire(sessionID)
 		if err != nil {
+			if lastErr != nil {
+				return openResult{err: lastErr}
+			}
 			return openResult{err: err}
 		}
 		started := s.now()
@@ -164,10 +174,7 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 			s.Pool.RecordFailure(account.ID, "client", upstreamErr.StatusCode, latency, upstreamErr.Diagnostic())
 			return openResult{clientErr: upstreamErr, account: account}
 		}
-		if upstreamErr.Kind == upstream.KindQuota && sessionID != "" {
-			s.Pool.UnpinSession(sessionID)
-		}
-		if upstreamErr.Kind == upstream.KindAuth && sessionID != "" {
+		if sessionID != "" && (upstreamErr.Kind == upstream.KindQuota || upstreamErr.Kind == upstream.KindAuth || upstreamErr.Kind == upstream.KindAccount) {
 			s.Pool.UnpinSession(sessionID)
 		}
 		s.cooldownAndRecord(account.ID, upstreamErr, latency)
@@ -184,6 +191,7 @@ type aggregateOutcome struct {
 	clientErr  *upstream.Error
 	failureErr *upstream.Error
 	err        error
+	truncated  bool
 }
 
 // aggregateResponses opens the forced-upstream-streaming Responses call and
@@ -205,10 +213,10 @@ func (s *Service) aggregateResponses(ctx context.Context, payload []byte, sessio
 		if err == nil {
 			if aggregated.Failure != nil {
 				failure := aggregated.Failure
-				if failure.Kind == upstream.KindQuota && sessionID != "" {
+				if sessionID != "" && (failure.Kind == upstream.KindQuota || failure.Kind == upstream.KindAccount) {
 					s.Pool.UnpinSession(sessionID)
 				}
-				if failure.Kind == upstream.KindQuota || failure.Kind == upstream.KindTransient {
+				if failure.Kind == upstream.KindQuota || failure.Kind == upstream.KindTransient || failure.Kind == upstream.KindAccount {
 					s.cooldownAndRecord(opened.account.ID, failure, 0)
 					if budget > 0 {
 						lastErr = failure
@@ -234,7 +242,9 @@ func (s *Service) aggregateResponses(ctx context.Context, payload []byte, sessio
 	if lastErr == nil {
 		lastErr = errors.New("gateway: upstream retry budget exhausted")
 	}
-	return aggregateOutcome{err: lastErr}
+	var upstreamErr *upstream.Error
+	truncated := !errors.As(lastErr, &upstreamErr) || upstreamErr.Transport != nil || len(upstreamErr.Body) == 0
+	return aggregateOutcome{err: lastErr, truncated: truncated}
 }
 
 // ProxyInput is a downstream API request plus optional affinity metadata.
@@ -264,7 +274,7 @@ func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, inp
 			return
 		}
 		if result.err != nil {
-			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "no upstream account could complete the request")
+			s.writePoolExhaustedError(w, result.err)
 			return
 		}
 		writeSSEHeaders(w)
@@ -282,10 +292,52 @@ func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, inp
 		return
 	}
 	if aggregated.err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
+		if aggregated.truncated {
+			writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
+			return
+		}
+		s.writePoolExhaustedError(w, aggregated.err)
 		return
 	}
 	writeJSON(w, http.StatusOK, aggregated.result.Response)
+}
+
+// writePoolExhaustedError renders the failure of every retry-budget attempt.
+// A real upstream error response (for example the usage-limit 429) is forwarded
+// verbatim with its status and a Retry-After header. When no account was ever
+// selectable, the client instead learns when the earliest cooldown ends.
+func (s *Service) writePoolExhaustedError(w http.ResponseWriter, err error) {
+	var upstreamErr *upstream.Error
+	if errors.As(err, &upstreamErr) && len(upstreamErr.Body) > 0 {
+		delay := upstreamErr.RetryAfter
+		if delay <= 0 {
+			delay = time.Until(upstreamErr.CooldownUntil(s.now()))
+		}
+		writeRetryAfterHeader(w, delay)
+		writeVerbatimUpstreamError(w, upstreamErr)
+		return
+	}
+	if until, ok := s.Pool.EarliestEnabledCooldownEnd(); ok {
+		writeRetryAfterHeader(w, time.Until(until))
+	}
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{
+		"message": "no upstream account is currently available",
+		"type":    "server_error",
+		"code":    "no_available_account",
+	}})
+}
+
+func writeRetryAfterHeader(w http.ResponseWriter, delay time.Duration) {
+	if delay < 0 {
+		delay = 0
+	}
+	seconds := int(delay.Round(time.Second).Seconds())
+	if seconds < 1 && delay > 0 {
+		seconds = 1
+	}
+	if seconds > 0 {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
+	}
 }
 
 // ProxyChatCompletions proxies POST /chat/completions through the official
@@ -306,6 +358,12 @@ func (s *Service) ProxyChatCompletions(ctx context.Context, w http.ResponseWrite
 		return
 	}
 	stream, _ := original["stream"].(bool)
+	includeUsage := true
+	if options, ok := original["stream_options"].(map[string]any); ok {
+		if value, present := options["include_usage"].(bool); present && !value {
+			includeUsage = false
+		}
+	}
 	if stream {
 		result := s.openResponsesStream(ctx, translated, input.SessionID, input.ClientRequestID)
 		if result.clientErr != nil {
@@ -313,11 +371,11 @@ func (s *Service) ProxyChatCompletions(ctx context.Context, w http.ResponseWrite
 			return
 		}
 		if result.err != nil {
-			writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "no upstream account could complete the request")
+			s.writePoolExhaustedError(w, result.err)
 			return
 		}
 		writeSSEHeaders(w)
-		outcome, err := StreamChatCompletionOutcome(ctx, w, result.response.Body, s.KeepAliveInterval, s.UpstreamIdleTimeout)
+		outcome, err := StreamChatCompletionOutcome(ctx, w, result.response.Body, s.KeepAliveInterval, s.UpstreamIdleTimeout, includeUsage)
 		recordStreamOutcome(s.Pool, result.account.ID, err, outcome)
 		return
 	}
@@ -331,7 +389,11 @@ func (s *Service) ProxyChatCompletions(ctx context.Context, w http.ResponseWrite
 		return
 	}
 	if aggregated.err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
+		if aggregated.truncated {
+			writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
+			return
+		}
+		s.writePoolExhaustedError(w, aggregated.err)
 		return
 	}
 	chat := ResponseObjectToChatCompletion(aggregated.result.Response)
@@ -436,10 +498,12 @@ func (s *Service) TestAccount(ctx context.Context, accountID string) error {
 
 // Models returns the upstream model list with a 60-second-style cache and
 // singleflight collapse. If every account fails, a curated static OpenAI list
-// keeps compatible clients functional.
-func (s *Service) Models(ctx context.Context) ([]byte, error) {
+// keeps compatible clients functional. fresh bypasses the cache (but still
+// shares an in-flight fetch).
+func (s *Service) Models(ctx context.Context, fresh ...bool) ([]byte, error) {
+	bypassCache := len(fresh) > 0 && fresh[0]
 	s.modelsMu.Lock()
-	if len(s.modelsCache) > 0 && s.now().Before(s.modelsCachedAt.Add(s.ModelsCacheTTL)) {
+	if !bypassCache && len(s.modelsCache) > 0 && s.now().Before(s.modelsCachedAt.Add(s.ModelsCacheTTL)) {
 		data := append([]byte(nil), s.modelsCache...)
 		s.modelsMu.Unlock()
 		return data, nil
@@ -485,33 +549,17 @@ func (s *Service) loadModels(ctx context.Context) ([]byte, error) {
 			body, err = s.Upstream.Models(ctx, upstream.Request{AccessToken: token, Proxy: account.Proxy})
 			if err == nil {
 				s.Pool.RecordSuccess(account.ID, time.Since(started))
-				return body, nil
+				return ConvertModelsList(body), nil
 			}
 		}
 		if callerCancellation(ctx, err) {
 			return nil, err
 		}
+		// Models probing must never park an account: the failure is recorded
+		// for diagnostics and rotation moves on because Acquire marked the
+		// account most-recently-used.
 		upstreamErr := classifyUnexpected(err)
-		if upstreamErr.Kind == upstream.KindAuth {
-			if refreshed, refreshErr := s.Pool.ForceRefreshToken(ctx, account.ID, token, s.Refresh); refreshErr == nil {
-				if body, retryErr := s.Upstream.Models(ctx, upstream.Request{AccessToken: refreshed, Proxy: account.Proxy}); retryErr == nil {
-					s.Pool.RecordSuccess(account.ID, time.Since(started))
-					return body, nil
-				} else {
-					if callerCancellation(ctx, retryErr) {
-						return nil, retryErr
-					}
-					upstreamErr = classifyUnexpected(retryErr)
-				}
-			} else if callerCancellation(ctx, refreshErr) {
-				return nil, refreshErr
-			}
-		}
-		if upstreamErr.Kind != upstream.KindClient {
-			s.cooldownAndRecord(account.ID, upstreamErr, time.Since(started))
-		} else {
-			s.Pool.RecordFailure(account.ID, "client", upstreamErr.StatusCode, time.Since(started), upstreamErr.Diagnostic())
-		}
+		s.Pool.RecordFailure(account.ID, string(upstreamErr.Kind), upstreamErr.StatusCode, time.Since(started), upstreamErr.Diagnostic())
 		lastErr = upstreamErr
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -524,11 +572,65 @@ func (s *Service) loadModels(ctx context.Context) ([]byte, error) {
 	return FallbackModels(), nil
 }
 
+// ConvertModelsList converts the SIWC model inventory shape
+// {"models":[{"slug":..,"display_name":..,"visibility":..}]} into the OpenAI
+// list shape. Entries with an explicit visibility other than "list" are
+// hidden; server order is preserved. Bodies already carrying a "data" array
+// pass through unchanged.
+func ConvertModelsList(body []byte) []byte {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil {
+		return body
+	}
+	if _, hasData := root["data"]; hasData {
+		return body
+	}
+	rawModels, hasModels := root["models"]
+	if !hasModels {
+		return body
+	}
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(rawModels, &entries); err != nil {
+		return body
+	}
+	data := make([]any, 0, len(entries))
+	for _, entry := range entries {
+		var visibility string
+		if raw, present := entry["visibility"]; present {
+			_ = json.Unmarshal(raw, &visibility)
+			if visibility != "list" {
+				continue
+			}
+		}
+		var slug string
+		if raw, present := entry["slug"]; present {
+			_ = json.Unmarshal(raw, &slug)
+		}
+		if slug == "" {
+			continue
+		}
+		model := map[string]any{"id": slug, "object": "model", "created": 0, "owned_by": "openai"}
+		var displayName string
+		if raw, present := entry["display_name"]; present {
+			_ = json.Unmarshal(raw, &displayName)
+		}
+		if displayName != "" {
+			model["display_name"] = displayName
+		}
+		data = append(data, model)
+	}
+	encoded, err := json.Marshal(map[string]any{"object": "list", "data": data})
+	if err != nil {
+		return body
+	}
+	return encoded
+}
+
 // FallbackModels is intentionally small and static; it is a compatibility
 // fallback, not a claim about real-time upstream inventory.
 func FallbackModels() []byte {
 	now := int64(1_700_000_000)
-	ids := []string{"gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-4.1", "gpt-4.1-mini", "o4-mini"}
+	ids := []string{"gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex"}
 	data := make([]any, 0, len(ids))
 	for _, id := range ids {
 		data = append(data, map[string]any{"id": id, "object": "model", "created": now, "owned_by": "openai"})

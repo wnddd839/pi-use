@@ -3,6 +3,7 @@ package oauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,40 @@ type tokenEndpointResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	Error        string `json:"error"`
 	ErrorDesc    string `json:"error_description"`
+}
+
+// TerminalError marks a refresh-token rejection that no retry can fix; the
+// user must sign in again. It is never returned for transient HTTP failures.
+type TerminalError struct {
+	Status int
+	Code   string
+}
+
+func (e *TerminalError) Error() string {
+	return fmt.Sprintf("oauth: terminal token endpoint error (HTTP %d): %s", e.Status, e.Code)
+}
+
+var terminalRefreshErrorCodes = map[string]bool{
+	"invalid_grant":             true,
+	"invalid_refresh_token":     true,
+	"token_expired":             true,
+	"refresh_token_expired":     true,
+	"refresh_token_invalidated": true,
+	"refresh_token_reused":      true,
+}
+
+// IsTerminalRefreshError reports whether err is a terminal refresh-token
+// rejection carrying one of the known non-recoverable error codes.
+func IsTerminalRefreshError(err error) bool {
+	var terminal *TerminalError
+	return errors.As(err, &terminal)
+}
+
+func terminalErrorOrNil(status int, code string) error {
+	if terminalRefreshErrorCodes[code] {
+		return &TerminalError{Status: status, Code: code}
+	}
+	return nil
 }
 
 // safeOAuthErrorCode accepts standard machine-readable OAuth error codes but
@@ -101,6 +136,9 @@ func (c *HTTPTokenClient) do(ctx context.Context, proxy string, form url.Values,
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		message := safeOAuthErrorCode(decoded.Error)
+		if terminal := terminalErrorOrNil(response.StatusCode, message); terminal != nil {
+			return TokenSet{}, terminal
+		}
 		if message == "" {
 			message = http.StatusText(response.StatusCode)
 		}
@@ -108,6 +146,9 @@ func (c *HTTPTokenClient) do(ctx context.Context, proxy string, form url.Values,
 	}
 	if decoded.Error != "" {
 		message := safeOAuthErrorCode(decoded.Error)
+		if terminal := terminalErrorOrNil(response.StatusCode, message); terminal != nil {
+			return TokenSet{}, terminal
+		}
 		if message == "" {
 			message = "token endpoint error"
 		}

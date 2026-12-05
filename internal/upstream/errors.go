@@ -18,6 +18,10 @@ const (
 	KindQuota     ErrorKind = "quota"
 	KindTransient ErrorKind = "transient"
 	KindClient    ErrorKind = "client"
+	// KindAccount marks account-level non-retryable-on-this-account failures
+	// (user not eligible, missing scope, policy rejection). Fail over to
+	// another account without touching the token.
+	KindAccount ErrorKind = "account"
 )
 
 // Error is a classified upstream failure. Body is truncated and is intended
@@ -91,7 +95,9 @@ func ClassifyHTTP(status int, body []byte, header http.Header) *Error {
 	lower := strings.ToLower(string(body))
 	kind := KindClient
 	switch {
-	case status == http.StatusUnauthorized:
+	case isAccountLevelHTTP(status, lower, body):
+		kind = KindAccount
+	case status == http.StatusUnauthorized || strings.Contains(lower, "subscription_sharing_invalid_user"):
 		kind = KindAuth
 	case status == http.StatusTooManyRequests ||
 		strings.Contains(lower, "subscription_sharing_usage_limit_exceeded") ||
@@ -111,6 +117,27 @@ func ClassifyHTTP(status int, body []byte, header http.Header) *Error {
 		ResetAt:    findResetAt(body),
 	}
 	return err
+}
+
+// isAccountLevelHTTP detects SIWC account-level failures: explicit account
+// error codes, or a direct-admission 403 carrying only a {"detail": ...}
+// policy message without a structured error object.
+func isAccountLevelHTTP(status int, lower string, body []byte) bool {
+	if strings.Contains(lower, "subscription_sharing_user_not_eligible") ||
+		strings.Contains(lower, "chatpass_v2_scope_not_authorized") ||
+		strings.Contains(lower, "chatpass_v2_invalid_authorization_context") {
+		return true
+	}
+	if status != http.StatusForbidden {
+		return false
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(body, &object); err != nil {
+		return false
+	}
+	_, hasDetail := object["detail"]
+	_, hasError := object["error"]
+	return hasDetail && !hasError
 }
 
 func parseRetryAfter(value string) time.Duration {
@@ -275,7 +302,9 @@ func intFromAny(value any) int {
 
 func classifyInBand(status int, text string) ErrorKind {
 	switch {
-	case status == http.StatusUnauthorized || strings.Contains(text, "authentication") || strings.Contains(text, "invalid_api_key") || strings.Contains(text, "unauthorized"):
+	case strings.Contains(text, "subscription_sharing_user_not_eligible") || strings.Contains(text, "chatpass_v2_scope_not_authorized") || strings.Contains(text, "chatpass_v2_invalid_authorization_context"):
+		return KindAccount
+	case status == http.StatusUnauthorized || strings.Contains(text, "subscription_sharing_invalid_user") || strings.Contains(text, "authentication") || strings.Contains(text, "invalid_api_key") || strings.Contains(text, "unauthorized"):
 		return KindAuth
 	case status == http.StatusTooManyRequests || strings.Contains(text, "rate_limit") || strings.Contains(text, "usage_limit") || strings.Contains(text, "quota") || strings.Contains(text, "subscription_sharing_usage_limit"):
 		return KindQuota
@@ -296,6 +325,8 @@ func (e *Error) CooldownUntil(now time.Time) time.Time {
 		fallback = time.Minute
 	case KindAuth:
 		fallback = 5 * time.Minute
+	case KindAccount:
+		fallback = 30 * time.Minute
 	default:
 		return now
 	}

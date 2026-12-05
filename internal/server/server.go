@@ -193,7 +193,8 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	body, err := s.Gateway.Models(r.Context())
+	fresh := r.URL.Query().Get("fresh")
+	body, err := s.Gateway.Models(r.Context(), fresh == "1" || fresh == "true")
 	if err != nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "models could not be loaded")
 		return

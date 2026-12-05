@@ -221,17 +221,17 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 
 // StreamChatCompletion preserves the legacy error-only signature.
 func StreamChatCompletion(ctx context.Context, w http.ResponseWriter, body io.ReadCloser, keepAlive time.Duration) error {
-	_, err := StreamChatCompletionOutcome(ctx, w, body, keepAlive, 0)
+	_, err := StreamChatCompletionOutcome(ctx, w, body, keepAlive, 0, true)
 	return err
 }
 
 // StreamChatCompletionOutcome converts Responses SSE into chat chunks. Failed
 // upstream terminal events surface as an SSE error frame and never emit [DONE].
-func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, body io.ReadCloser, keepAlive, upstreamIdle time.Duration) (StreamOutcome, error) {
+func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, body io.ReadCloser, keepAlive, upstreamIdle time.Duration, includeUsage bool) (StreamOutcome, error) {
 	defer body.Close()
 	events, stop := pumpSSE(body)
 	defer stop()
-	translator := NewChatStreamTranslator()
+	translator := NewChatStreamTranslator(includeUsage)
 	var ticker *time.Ticker
 	var ticks <-chan time.Time
 	if keepAlive > 0 {

@@ -46,7 +46,7 @@ func TestTranslateChatCompletionsRequestComprehensive(t *testing.T) {
 		t.Fatalf("input item count = %d, want 4: %+v", len(items), items)
 	}
 	system := items[0].(map[string]any)
-	if system["role"] != "system" || system["content"].([]any)[0].(map[string]any)["type"] != "input_text" {
+	if system["role"] != "developer" || system["content"].([]any)[0].(map[string]any)["type"] != "input_text" {
 		t.Fatalf("system message conversion wrong: %+v", system)
 	}
 	user := items[1].(map[string]any)
