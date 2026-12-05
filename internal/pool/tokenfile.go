@@ -12,6 +12,9 @@ const tokenFileFormat = "pi-codex-tokens"
 // ErrInvalidTokenFile means the input is not a supported login-state export.
 var ErrInvalidTokenFile = errors.New("expected a pi-codex-tokens JSON file (version 1)")
 
+// ErrUseTokenImport tells the admin handler to apply the migration rules.
+var ErrUseTokenImport = errors.New("login-state file requires token import")
+
 type tokenFile struct {
 	Format   string        `json:"format"`
 	Version  int           `json:"version"`

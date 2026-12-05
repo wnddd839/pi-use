@@ -1468,11 +1468,14 @@ func (p *Pool) ImportAccounts(raw []byte) (ImportResult, error) {
 			Format   string            `json:"format"`
 			Accounts []json.RawMessage `json:"accounts"`
 		}
-		if err := json.Unmarshal(raw, &object); err != nil || object.Accounts == nil {
+		if err := json.Unmarshal(raw, &object); err != nil {
 			return ImportResult{}, errors.New("pool: import must be an account array or an object with accounts")
 		}
 		if object.Format == tokenFileFormat {
-			return ImportResult{}, errors.New("登录态文件请使用登录态 JSON 文件导入")
+			return ImportResult{}, ErrUseTokenImport
+		}
+		if object.Accounts == nil {
+			return ImportResult{}, errors.New("pool: import must be an account array or an object with accounts")
 		}
 		items = object.Accounts
 	}

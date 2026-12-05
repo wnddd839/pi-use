@@ -2216,17 +2216,18 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             <div><button id="importTokenButton" type="submit" class="btn primary">导入登录态文件</button></div>
           </form>
         </div>
-        <div class="muted" style="line-height:1.6">支持粘贴完整备份 JSON 或账号数组，按 OpenAI Subject、ChatGPT Account ID、邮箱或账户 ID 自动去重更新。</div>
+        <div class="muted" style="line-height:1.6">也可以粘贴登录态 JSON。旧格式的完整备份或账号数组仍支持去重更新。</div>
         <div class="field">
           <label class="field-label" for="importJson">账户 JSON</label>
           <textarea id="importJson" class="textarea" style="min-height:150px" spellcheck="false" placeholder='[{"label":"Backup account","email":"user@example.com","accessToken":"...","refreshToken":"..."}]'></textarea>
         </div>
         <div class="notice-bar" style="border-left-color:var(--accent);background:var(--surface-2)">管理 API 列表永远只返回 Token 尾部提示，不会回显原始凭据；完整备份需在配置管理密码后导出。</div>
+        <div id="importError" class="notice-bar hidden" role="alert"></div>
         <div class="row-between">
           <span></span>
           <div class="row-wrap">
             <button type="button" class="btn" onclick="closeAddModal()">取消</button>
-            <button type="button" class="btn primary" onclick="importAccounts()">执行导入</button>
+            <button type="button" class="btn primary" onclick="importAccounts(this)">导入粘贴内容</button>
           </div>
         </div>
       </div>
@@ -3263,6 +3264,9 @@ function openWebBindModal(accountId) {
 function closeAddModal() {
   $('addAccountModal').classList.remove('open');
   $('importTokenFile').value = '';
+  $('importJson').value = '';
+  $('importError').classList.add('hidden');
+  $('importError').textContent = '';
   if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
   if (state.webBindDebounce) { clearTimeout(state.webBindDebounce); state.webBindDebounce = null; }
   if (window.location.hash.startsWith('#bind-web=')) {
@@ -3577,28 +3581,35 @@ async function refreshQuotaAll() {
     await refreshAll();
   } catch (err) { showError(err); }
 }
-async function importAccounts() {
+async function importAccounts(button) {
   const text = $('importJson').value.trim();
-  if (!text) { showError('请先粘贴账户 JSON'); return; }
-  try {
-    const result = await api('/admin/api/accounts/import', { method: 'POST', body: text });
-    toast('导入完成：新增 ' + result.added + '，更新 ' + result.updated + '，跳过 ' + result.skipped);
-    $('importJson').value = '';
-    closeAddModal();
-    await refreshAll();
-  } catch (err) { showError(err); }
+  if (!text) { showImportError('请先粘贴账户 JSON'); return; }
+  await submitAccountImport(button, '/admin/api/accounts/import', () => text);
 }
 async function importTokens(event) {
   event.preventDefault();
-  const file = $('importTokenFile').files[0], button = $('importTokenButton');
-  if (!file || button.disabled) return;
+  const file = $('importTokenFile').files[0];
+  if (file) await submitAccountImport($('importTokenButton'), '/admin/api/accounts/tokens', () => file.text());
+}
+function showImportError(message) {
+  const notice = $('importError');
+  notice.textContent = message === 'cross-origin admin mutations are rejected'
+    ? '当前访问地址未通过管理台同源校验。请从同一个管理台地址重新打开页面后重试。'
+    : message;
+  notice.classList.remove('hidden');
+  notice.scrollIntoView({ block: 'nearest' });
+}
+async function submitAccountImport(button, path, read) {
+  if (button.disabled) return;
   button.disabled = true;
+  $('importError').classList.add('hidden');
   try {
-    const result = await api('/admin/api/accounts/tokens', { method: 'POST', body: await file.text() });
-    toast('登录态导入：新增 ' + result.added + '（默认停用），跳过 ' + result.skipped);
+    const result = await api(path, { method: 'POST', body: await read() });
+    const added = result.added + (result.tokenFile && result.added ? '（默认停用）' : '');
+    toast('导入完成：新增 ' + added + '，更新 ' + result.updated + '，跳过 ' + result.skipped);
     closeAddModal();
     await refreshAll();
-  } catch (err) { showError(err); }
+  } catch (err) { showImportError(err.message); }
   finally { button.disabled = false; }
 }
 async function exportTokens() {

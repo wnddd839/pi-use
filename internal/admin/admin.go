@@ -107,18 +107,26 @@ func (h *Handler) loopbackBrowserRequestAllowed(r *http.Request) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 		return true
 	}
-	return !crossOriginMutation(r)
+	return !crossOriginMutation(r, false)
 }
 
 // crossOriginMutation reports whether a mutating request carries browser
 // provenance metadata proving it did not originate from this admin origin.
-func crossOriginMutation(r *http.Request) bool {
+func crossOriginMutation(r *http.Request, authenticatedBearer bool) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 		return false
 	}
+	fetchSite := strings.ToLower(r.Header.Get("Sec-Fetch-Site"))
+	switch fetchSite {
+	case "", "same-origin", "none":
+	default:
+		return true
+	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		originURL, err := url.Parse(origin)
-		if err != nil || originURL.Scheme == "" || originURL.Host == "" {
+		if err != nil || (originURL.Scheme != "http" && originURL.Scheme != "https") ||
+			originURL.Hostname() == "" || originURL.User != nil || originURL.Path != "" ||
+			originURL.RawQuery != "" || originURL.ForceQuery || originURL.Fragment != "" {
 			return true
 		}
 		requestScheme := "http"
@@ -126,15 +134,13 @@ func crossOriginMutation(r *http.Request) bool {
 			requestScheme = "https"
 		}
 		if !strings.EqualFold(originURL.Scheme, requestScheme) || !strings.EqualFold(originURL.Host, r.Host) {
-			return true
+			// The admin UI sends an explicit bearer and browsers determine
+			// Sec-Fetch-Site before a reverse proxy rewrites scheme or Host.
+			// Do not infer trust from X-Forwarded-* or ambient Basic auth.
+			return !authenticatedBearer || fetchSite != "same-origin"
 		}
 	}
-	switch strings.ToLower(r.Header.Get("Sec-Fetch-Site")) {
-	case "", "same-origin", "none":
-		return false
-	default:
-		return true
-	}
+	return false
 }
 
 // ServeHTTP handles the API subtree. Authentication is mandatory whenever an
@@ -146,7 +152,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "loopback host and same-origin browser context required when admin authentication is disabled")
 		return
 	}
-	if crossOriginMutation(r) {
+	bearer, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if crossOriginMutation(r, hasBearer && constantTimeEqual(h.adminPassword(), strings.TrimSpace(bearer))) {
 		writeError(w, http.StatusForbidden, "cross-origin admin mutations are rejected")
 		return
 	}
@@ -638,6 +645,10 @@ func (h *Handler) importAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := h.Pool.ImportAccounts(body)
+	if errors.Is(err, pool.ErrUseTokenImport) {
+		h.importTokenData(w, body)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

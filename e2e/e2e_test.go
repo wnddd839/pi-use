@@ -225,7 +225,15 @@ func startGatewayIn(t *testing.T, fake *fakeUpstream, dir string) *gateway {
 		dir:  dir,
 	}
 	g.cmd = exec.Command(binaryPath)
-	g.cmd.Env = append(os.Environ(),
+	g.cmd.Dir = dir
+	for _, variable := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(variable), "PI_CODEX_") {
+			g.cmd.Env = append(g.cmd.Env, variable)
+		}
+	}
+	g.cmd.Env = append(g.cmd.Env,
+		"HOME="+dir,
+		"USERPROFILE="+dir,
 		"PI_CODEX_ENV_FILE="+filepath.Join(dir, "pi.env"),
 		"PI_CODEX_STATE_FILE="+filepath.Join(dir, "state", "state.json"),
 		fmt.Sprintf("PI_CODEX_LISTEN_ADDR=127.0.0.1:%d", listenPort),

@@ -34,6 +34,14 @@ func (h *Handler) accountTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无法读取登录态文件")
 		return
 	}
+	h.importTokenData(w, body)
+}
+
+func (h *Handler) importTokenData(w http.ResponseWriter, body []byte) {
+	if h.adminPassword() == "" {
+		writeError(w, http.StatusForbidden, "登录态迁移需要先设置管理密码")
+		return
+	}
 	result, err := h.Pool.ImportTokens(body)
 	switch {
 	case errors.Is(err, pool.ErrInvalidTokenFile):
@@ -41,6 +49,9 @@ func (h *Handler) accountTokens(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		writeError(w, http.StatusInternalServerError, "导入未完成，检查账号列表后可重试")
 	default:
-		writeJSON(w, http.StatusOK, result)
+		writeJSON(w, http.StatusOK, struct {
+			pool.ImportResult
+			TokenFile bool `json:"tokenFile"`
+		}{ImportResult: result, TokenFile: true})
 	}
 }

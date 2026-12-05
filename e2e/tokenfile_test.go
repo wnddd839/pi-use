@@ -3,6 +3,11 @@ package e2e
 import (
 	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -15,6 +20,9 @@ func TestLoginStateFileMigration(t *testing.T) {
 
 	source.call(t, "GET", path, "", nil, 403)
 	target.call(t, "POST", path, "", map[string]any{}, 403)
+	target.call(t, "POST", "/admin/api/accounts/import", "", map[string]any{
+		"format": "pi-codex-tokens", "version": 1, "accounts": []any{},
+	}, 403)
 	original := account("portable", "tok-portable")
 	original["proxy"] = "http://proxy-user:proxy-password@127.0.0.1:1"
 	original["idToken"] = "example-id-token"
@@ -52,11 +60,50 @@ func TestLoginStateFileMigration(t *testing.T) {
 		}
 	}
 
-	target.call(t, "POST", "/admin/api/accounts/import", password, json.RawMessage(export), 400)
 	target.call(t, "POST", path, password, map[string]any{"format": file.Format, "version": 99, "accounts": file.Accounts}, 400)
-	imported, _ := target.call(t, "POST", path, password, json.RawMessage(export), 200)
-	if !bytes.Contains(imported, []byte(`"added":1`)) || bytes.Contains(imported, []byte("tok-portable")) {
-		t.Fatal("wrong import result")
+
+	backend, err := url.Parse(target.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(backend) }}
+	front := httptest.NewTLSServer(proxy)
+	defer front.Close()
+	importThroughProxy := func(endpoint, origin, fetchSite, auth string, body []byte, status int) []byte {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, front.URL+endpoint, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		if fetchSite != "" {
+			req.Header.Set("Sec-Fetch-Site", fetchSite)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		res, err := front.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		data, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != status {
+			t.Fatalf("import through proxy: HTTP %d, want %d (%v)", res.StatusCode, status, err)
+		}
+		return data
+	}
+	bearer := "Bearer " + password
+	for _, endpoint := range []string{path, "/admin/api/accounts/import"} {
+		importThroughProxy(endpoint, "https://unrelated.example", "cross-site", bearer, export, 403)
+		importThroughProxy(endpoint, front.URL, "", bearer, export, 403)
+		importThroughProxy(endpoint, front.URL, "same-origin", "", export, 403)
+	}
+	imported := importThroughProxy(path, front.URL, "same-origin", bearer, export, 200)
+	if !bytes.Contains(imported, []byte(`"added":1`)) || !bytes.Contains(imported, []byte(`"tokenFile":true`)) ||
+		bytes.Contains(imported, []byte("tok-portable")) {
+		t.Fatal("wrong file import result")
 	}
 	input := map[string]any{"model": "gpt-5.1", "input": "hello"}
 	target.call(t, "POST", "/v1/responses", target.key, input, 503)
@@ -74,8 +121,12 @@ func TestLoginStateFileMigration(t *testing.T) {
 	}
 
 	record["accessToken"], record["refreshToken"], record["id"] = "tok-old", "refresh-old", "another-id"
-	repeated, _ := target.call(t, "POST", path, password, file, 200)
-	if !bytes.Contains(repeated, []byte(`"skipped":1`)) {
+	stale, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repeated := importThroughProxy("/admin/api/accounts/import", front.URL, "same-origin", bearer, stale, 200)
+	if !bytes.Contains(repeated, []byte(`"skipped":1`)) || !bytes.Contains(repeated, []byte(`"tokenFile":true`)) {
 		t.Fatal("existing account was not skipped by identity")
 	}
 	mark = fake.mark()
