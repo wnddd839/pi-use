@@ -62,6 +62,9 @@ type Entry struct {
 	PromptCacheKey  bool       `json:"promptCacheKey,omitempty"`
 	Session         string     `json:"session,omitempty"`
 	ClientUA        string     `json:"clientUa,omitempty"`
+	KeyID           string     `json:"keyId,omitempty"`
+	KeyName         string     `json:"keyName,omitempty"`
+	KeyStrategy     string     `json:"keyStrategy,omitempty"`
 	AccountID       string     `json:"accountId,omitempty"`
 	AccountLabel    string     `json:"accountLabel,omitempty"`
 	Attempts        int        `json:"attempts"`
@@ -146,10 +149,11 @@ type Bucket struct {
 	ByModel   map[string]*Counter `json:"byModel,omitempty"`
 	ByAccount map[string]*Counter `json:"byAccount,omitempty"`
 	ByEffort  map[string]*Counter `json:"byEffort,omitempty"`
+	ByKey     map[string]*Counter `json:"byKey,omitempty"`
 }
 
 func newBucket() *Bucket {
-	return &Bucket{ByModel: map[string]*Counter{}, ByAccount: map[string]*Counter{}, ByEffort: map[string]*Counter{}}
+	return &Bucket{ByModel: map[string]*Counter{}, ByAccount: map[string]*Counter{}, ByEffort: map[string]*Counter{}, ByKey: map[string]*Counter{}}
 }
 
 func addKey(m map[string]*Counter, key string, e Entry) {
@@ -166,14 +170,16 @@ func (b *Bucket) add(e Entry) {
 	addKey(b.ByModel, e.Model, e)
 	addKey(b.ByAccount, e.AccountID, e)
 	addKey(b.ByEffort, e.EffortKey(), e)
+	addKey(b.ByKey, e.KeyID, e)
 }
 
 type persisted struct {
-	Version int                `json:"version"`
-	Entries []Entry            `json:"entries"`
-	Days    map[string]*Bucket `json:"days"`
-	Hours   map[string]*Bucket `json:"hours"`
-	Labels  map[string]string  `json:"labels,omitempty"`
+	Version   int                `json:"version"`
+	Entries   []Entry            `json:"entries"`
+	Days      map[string]*Bucket `json:"days"`
+	Hours     map[string]*Bucket `json:"hours"`
+	Labels    map[string]string  `json:"labels,omitempty"`
+	KeyLabels map[string]string  `json:"keyLabels,omitempty"`
 }
 
 // Journal is safe for concurrent use. A nil *Journal ignores every call.
@@ -182,12 +188,13 @@ type Journal struct {
 	capacity int
 	now      func() time.Time
 
-	mu      sync.Mutex
-	entries []Entry
-	days    map[string]*Bucket
-	hours   map[string]*Bucket
-	labels  map[string]string
-	dirty   bool
+	mu        sync.Mutex
+	entries   []Entry
+	days      map[string]*Bucket
+	hours     map[string]*Bucket
+	labels    map[string]string
+	keyLabels map[string]string
+	dirty     bool
 
 	stop      chan struct{}
 	done      chan struct{}
@@ -198,14 +205,15 @@ type Journal struct {
 // An empty path keeps the journal in memory only.
 func Open(path string) (*Journal, error) {
 	j := &Journal{
-		path:     path,
-		capacity: defaultCapacity,
-		now:      time.Now,
-		days:     map[string]*Bucket{},
-		hours:    map[string]*Bucket{},
-		labels:   map[string]string{},
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
+		path:      path,
+		capacity:  defaultCapacity,
+		now:       time.Now,
+		days:      map[string]*Bucket{},
+		hours:     map[string]*Bucket{},
+		labels:    map[string]string{},
+		keyLabels: map[string]string{},
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 	if path != "" {
 		data, err := os.ReadFile(path)
@@ -224,6 +232,9 @@ func Open(path string) (*Journal, error) {
 			}
 			for id, label := range state.Labels {
 				j.labels[id] = label
+			}
+			for id, label := range state.KeyLabels {
+				j.keyLabels[id] = label
 			}
 		case !errors.Is(err, os.ErrNotExist):
 			return nil, err
@@ -245,6 +256,9 @@ func normalizeBucket(b *Bucket) *Bucket {
 	}
 	if b.ByEffort == nil {
 		b.ByEffort = map[string]*Counter{}
+	}
+	if b.ByKey == nil {
+		b.ByKey = map[string]*Counter{}
 	}
 	return b
 }
@@ -277,6 +291,9 @@ func (j *Journal) Record(e Entry) {
 	}
 	if e.AccountID != "" && e.AccountLabel != "" {
 		j.labels[e.AccountID] = e.AccountLabel
+	}
+	if e.KeyID != "" && e.KeyName != "" {
+		j.keyLabels[e.KeyID] = e.KeyName
 	}
 	j.pruneLocked()
 	j.dirty = true
@@ -322,7 +339,7 @@ func (j *Journal) Flush() error {
 		j.mu.Unlock()
 		return nil
 	}
-	data, err := json.Marshal(persisted{Version: 1, Entries: j.entries, Days: j.days, Hours: j.hours, Labels: j.labels})
+	data, err := json.Marshal(persisted{Version: 1, Entries: j.entries, Days: j.days, Hours: j.hours, Labels: j.labels, KeyLabels: j.keyLabels})
 	j.dirty = false
 	j.mu.Unlock()
 	if err != nil {
@@ -423,6 +440,7 @@ type View struct {
 	ByModel       []Stat  `json:"byModel"`
 	ByAccount     []Stat  `json:"byAccount"`
 	ByEffort      []Stat  `json:"byEffort"`
+	ByKey         []Stat  `json:"byKey"`
 	Filters       Filters `json:"filters"`
 	Requests      []Entry `json:"requests"`
 	RequestsTotal int     `json:"requestsTotal"`
@@ -433,7 +451,7 @@ type View struct {
 // Query builds the admin view. Summary, series, and breakdowns come from the
 // hour/day aggregates and are unaffected by the request-list filters.
 func (j *Journal) Query(q Query) View {
-	view := View{Range: q.Range, Series: []Point{}, ByModel: []Stat{}, ByAccount: []Stat{}, ByEffort: []Stat{}, Requests: []Entry{}, Filters: Filters{Accounts: []AccountRef{}, Models: []string{}}}
+	view := View{Range: q.Range, Series: []Point{}, ByModel: []Stat{}, ByAccount: []Stat{}, ByEffort: []Stat{}, ByKey: []Stat{}, Requests: []Entry{}, Filters: Filters{Accounts: []AccountRef{}, Models: []string{}}}
 	if j == nil {
 		return view
 	}
@@ -464,6 +482,7 @@ func (j *Journal) Query(q Query) View {
 	view.From, view.To = from.UnixMilli(), now.UnixMilli()
 	var total Counter
 	byModel, byAccount, byEffort := map[string]*Counter{}, map[string]*Counter{}, map[string]*Counter{}
+	byKey := map[string]*Counter{}
 	for _, key := range keys {
 		point := Point{Label: key}
 		if at, err := time.ParseInLocation(parseLayout, key, now.Location()); err == nil {
@@ -480,6 +499,7 @@ func (j *Journal) Query(q Query) View {
 			mergeInto(byModel, bucket.ByModel)
 			mergeInto(byAccount, bucket.ByAccount)
 			mergeInto(byEffort, bucket.ByEffort)
+			mergeInto(byKey, bucket.ByKey)
 		}
 		view.Series = append(view.Series, point)
 	}
@@ -487,6 +507,7 @@ func (j *Journal) Query(q Query) View {
 	view.ByModel = stats(byModel, nil)
 	view.ByAccount = stats(byAccount, j.labels)
 	view.ByEffort = stats(byEffort, nil)
+	view.ByKey = stats(byKey, j.keyLabels)
 
 	seenAccounts, seenModels := map[string]bool{}, map[string]bool{}
 	var matched []Entry

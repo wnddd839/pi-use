@@ -19,8 +19,8 @@ The implementation uses only the Go 1.26 standard library. `go.mod` intentionall
   - synchronous durable credential persistence (`temp + fsync + rename`, mode `0600`)
 - Account pool
   - enable/disable, labels, per-account proxy
-  - least-recently-used selection
-  - session affinity with automatic unpinning on quota/auth failures
+  - fill-first selection for new conversations, with least-recently-used rotation as a sub-key option
+  - API-key-scoped session affinity with automatic failover when the pinned account becomes unavailable
   - quota, auth, and transient-upstream cooldowns
 - Official upstream sanitization
   - forces `stream:true` and `store:false`
@@ -42,6 +42,8 @@ The implementation uses only the Go 1.26 standard library. `go.mod` intentionall
   - no CDN, no fonts, no JavaScript dependencies
   - light/dark mode, OAuth flow, manual callback, quota, import/export
   - hot API-key and admin-password generation/rotation persisted to `.env`
+  - sub API keys restricted to an ordered set of accounts
+  - cache hit rate (cached input tokens divided by all input tokens), including an API key breakdown
 - IP pool and proxy subscriptions
   - persisted `proxies.json` candidate pool with single/batch import
   - plain lines, `ip:port:user:pass`, Base64, JSON, and Clash/Mihomo YAML parsing
@@ -166,14 +168,15 @@ Streaming Chat Completions returns standard `chat.completion.chunk` events and e
 
 ### Session affinity
 
-Use any one of:
+Send a stable `X-Pi-Codex-Session`, `X-Session-Id`, `X-Opencode-Session`, `X-Conversation-Id`, `Conversation-Id`, or `Session-Id` header. Without a header, the gateway tries `prompt_cache_key`, `metadata.session_id`, a fingerprint of the instructions and first user turn for requests carrying message history, then `user` as a compatibility fallback. Use a different explicit ID for unrelated conversations.
 
-- `X-Pi-Codex-Session: your-conversation-id`
-- `session-id: your-conversation-id`
-- Responses `prompt_cache_key`
-- Chat Completions `user`
+An existing healthy per-key pin takes priority. Otherwise, main keys fill older accounts first and sub keys use their configured order or rotate. When the client has not supplied a `prompt_cache_key`, the gateway derives a stable one from the API key identity and conversation ID. This helps upstream cache routing; actual cache hits depend on the upstream and matching prompt prefixes.
 
-Quota/auth failure automatically unpins the conversation so a later request can fail over to another healthy account.
+### Sub API keys
+
+In **客户端接入与安全 → 子 API Keys**, choose one or more accounts in priority order and create a key. Copy the full secret when it is shown; later views only show a masked value. Send it like a main key. Responses, Chat Completions, model lookups, and retries never use accounts outside the allow-list. If every assigned account is unavailable, generation fails without falling back to the global pool. Changes apply to new requests without a restart.
+
+The admin API lists and creates keys at `/admin/api/sub-keys` and updates or deletes them at `/admin/api/sub-keys/{id}`. Sub keys persist separately from the main keys in `api-keys.json` next to `state.json`.
 
 ## HTTP API summary
 

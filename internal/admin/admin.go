@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"pi-codex/internal/apikeys"
 	"pi-codex/internal/config"
 	"pi-codex/internal/egress"
 	"pi-codex/internal/gateway"
@@ -42,6 +43,7 @@ type Handler struct {
 	MaxBodyBytes      int64
 	Runtime           *config.Runtime
 	Proxies           *proxies.File
+	SubKeys           *apikeys.Store
 	ProbeEndpoint     string
 	envMu             sync.Mutex
 	passwordMu        sync.RWMutex
@@ -184,6 +186,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.generateAPIKey(w, r)
 	case path == "/client-config/keys" && r.Method == http.MethodDelete:
 		h.deleteAPIKey(w, r)
+	case path == "/sub-keys" || strings.HasPrefix(path, "/sub-keys/"):
+		h.subKeyAction(w, r, strings.TrimPrefix(path, "/sub-keys"))
 	case path == "/admin-password" && r.Method == http.MethodGet:
 		h.adminPasswordStatus(w, r)
 	case path == "/admin-password" && r.Method == http.MethodPost:

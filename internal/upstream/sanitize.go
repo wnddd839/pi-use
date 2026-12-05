@@ -54,6 +54,12 @@ func (r *SanitizeReport) dropTool(toolType string) {
 // SanitizeResponsesPayloadReport is SanitizeResponsesPayload plus a report of
 // the removed fields and dropped tool types, for the request journal.
 func SanitizeResponsesPayloadReport(body []byte) ([]byte, SanitizeReport, error) {
+	return SanitizeResponsesPayloadWithCacheKey(body, "")
+}
+
+// SanitizeResponsesPayloadWithCacheKey supplies a fallback routing hint without
+// replacing a nonempty client-provided prompt_cache_key.
+func SanitizeResponsesPayloadWithCacheKey(body []byte, cacheKey string) ([]byte, SanitizeReport, error) {
 	var report SanitizeReport
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
@@ -61,6 +67,9 @@ func SanitizeResponsesPayloadReport(body []byte) ([]byte, SanitizeReport, error)
 	}
 	if payload == nil {
 		return nil, report, errors.New("upstream: Responses payload must be a JSON object")
+	}
+	if raw := payload["prompt_cache_key"]; cacheKey != "" && (raw == nil || string(raw) == `""` || string(raw) == "null") {
+		payload["prompt_cache_key"], _ = json.Marshal(cacheKey)
 	}
 	for _, field := range unsupportedSIWCFields {
 		if _, present := payload[field]; present {

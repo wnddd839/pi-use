@@ -1727,6 +1727,10 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             </div>
             <div id="usageByAccount"></div>
           </div>
+          <div class="stack-sm" style="margin-top:22px">
+            <div class="section-head"><h3 class="section-kicker">按 API Key</h3></div>
+            <div id="usageByKey"></div>
+          </div>
         </section>
 
         <!-- ==================== 请求日志 ==================== -->
@@ -1958,7 +1962,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
               </div>
               <div class="page-actions">
                 <button type="button" class="btn" onclick="loadAccess()">刷新接入信息</button>
-                <button type="button" class="btn" onclick="generateApiKey('add')">添加新 Key</button>
+                <button type="button" class="btn" onclick="generateApiKey('add')">添加主 Key</button>
                 <button type="button" class="btn primary" onclick="generateApiKey('replace')">轮换主 Key</button>
               </div>
             </div>
@@ -1976,10 +1980,35 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
 
                 <div class="surface card-pad">
                   <div class="row-between">
-                    <h2 class="card-title">下游 API Keys</h2>
-                    <span class="muted">支持多 Key 并存与热更新</span>
+                    <h2 class="card-title">主 API Keys</h2>
+                    <span class="muted">可调度全部账号</span>
                   </div>
                   <div id="apiKeyList" class="surface-2 key-list"></div>
+                </div>
+
+                <div class="surface card-pad stack-sm">
+                  <h2 class="card-title">子 API Keys</h2>
+                  <p class="muted">只调度所选账号。填充优先按添加顺序选号，有效会话优先跟随原账号。</p>
+                  <div id="subKeyList" class="surface-2 key-list"></div>
+                  <form class="stack-sm" onsubmit="saveSubKey(event)">
+                    <label class="field-label" for="subKeyName">名称</label>
+                    <input id="subKeyName" class="input" maxlength="64" placeholder="例如：研发组">
+                    <label class="field-label" for="subKeyStrategy">调度策略</label>
+                    <select id="subKeyStrategy" class="select">
+                      <option value="fill_first">填充优先</option>
+                      <option value="round_robin">轮换</option>
+                    </select>
+                    <label class="field-label" for="subKeyAccount">允许账号（按添加顺序）</label>
+                    <div class="input-copy-row">
+                      <select id="subKeyAccount" class="select"></select>
+                      <button id="subKeyAdd" type="button" class="btn" onclick="addSubKeyAccount()">添加</button>
+                    </div>
+                    <ol id="subKeyOrder" class="stack-sm"></ol>
+                    <div class="row-wrap">
+                      <button id="subKeySave" type="submit" class="btn primary" disabled>创建子 Key</button>
+                      <button id="subKeyCancel" type="button" class="btn hidden" onclick="editSubKey()">取消编辑</button>
+                    </div>
+                  </form>
                 </div>
 
                 <div class="surface card-pad">
@@ -3161,6 +3190,7 @@ async function refreshAll(manual = false) {
     state.accounts = overview.accounts || [];
     renderOverview();
     renderAccounts();
+    renderSubKeyAccounts();
     renderSidebar();
     if (manual) toast('状态已刷新');
   } catch (err) { showError(err); }
@@ -3171,6 +3201,7 @@ async function loadAccounts() {
     state.accounts = data.accounts || [];
     renderOverview();
     renderAccounts();
+    renderSubKeyAccounts();
     renderSidebar();
   } catch (err) { showError(err); }
 }
@@ -3616,6 +3647,85 @@ async function loadAccess() {
     $('envFilePath').textContent = '配置 env 文件：' + (data.envFile || '');
     renderSnippet();
     if (state.overview) renderOverview();
+    await loadSubKeys();
+  } catch (err) { showError(err); }
+}
+let subKeys = [], subKeyEditing = '', subKeyOrder = [];
+function subKeyAccountName(id) {
+  const account = state.accounts.find(a => a.id === id);
+  return account ? accountName(account) : '已删除账号：' + id;
+}
+function renderSubKeyAccounts() {
+  const options = state.accounts.filter(a => !subKeyOrder.includes(a.id));
+  $('subKeyAccount').innerHTML = options.map(a => '<option value="' + esc(a.id) + '">' + esc(accountName(a)) + '</option>').join('') || '<option value="">无其他账号</option>';
+  $('subKeyAdd').disabled = !options.length;
+  $('subKeySave').disabled = !subKeyOrder.length || subKeyOrder.some(id => !state.accounts.some(a => a.id === id));
+  $('subKeyOrder').innerHTML = subKeyOrder.map((id, i) => '<li>' + esc(subKeyAccountName(id)) + ' <button type="button" class="btn xs" onclick="removeSubKeyAccount(' + i + ')">移除</button></li>').join('');
+  $('subKeyList').innerHTML = subKeys.map((key, i) => '<div class="key-item"><div><strong>' + esc(key.name) + '</strong> <span class="muted mono">' + esc(key.preview) + '</span>' +
+    '<div class="muted">' + (key.enabled ? '启用' : '停用') + ' · ' + (key.strategy === 'round_robin' ? '轮换' : '填充优先') + ' · ' + esc((key.accounts || []).map(subKeyAccountName).join(' → ') || '无可用授权账号') + '</div></div>' +
+    '<div class="row-wrap"><button type="button" class="btn xs" onclick="editSubKey(' + i + ')">编辑</button>' +
+    '<button type="button" class="btn xs" onclick="toggleSubKey(' + i + ')">' + (key.enabled ? '停用' : '启用') + '</button>' +
+    '<button type="button" class="btn xs danger" onclick="deleteSubKey(' + i + ')">删除</button></div></div>').join('') ||
+    '<div class="muted" style="padding:12px">尚未创建子 Key。</div>';
+}
+async function loadSubKeys() {
+  subKeys = (await api('/admin/api/sub-keys')).keys || [];
+  renderSubKeyAccounts();
+}
+function editSubKey(i) {
+  const key = subKeys[i];
+  subKeyEditing = key ? key.id : '';
+  subKeyOrder = key ? [...(key.accounts || [])] : [];
+  $('subKeyName').value = key ? key.name : '';
+  $('subKeyStrategy').value = key ? key.strategy : 'fill_first';
+  $('subKeySave').textContent = key ? '保存修改' : '创建子 Key';
+  $('subKeyCancel').classList.toggle('hidden', !key);
+  renderSubKeyAccounts();
+  if (key) $('subKeyName').focus();
+}
+function addSubKeyAccount() {
+  const id = $('subKeyAccount').value;
+  if (id) subKeyOrder.push(id);
+  renderSubKeyAccounts();
+}
+function removeSubKeyAccount(i) {
+  subKeyOrder.splice(i, 1);
+  renderSubKeyAccounts();
+}
+async function saveSubKey(event) {
+  event.preventDefault();
+  const id = subKeyEditing, button = $('subKeySave');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const result = await api('/admin/api/sub-keys' + (id ? '/' + encodeURIComponent(id) : ''), {
+      method: id ? 'PATCH' : 'POST',
+      body: JSON.stringify({ name: $('subKeyName').value, accounts: subKeyOrder, strategy: $('subKeyStrategy').value })
+    });
+    if (result.generatedKey) {
+      showGeneratedSecret('新子 API Key', result.generatedKey);
+      $('generatedPasswordBox').scrollIntoView({ block: 'nearest' });
+    }
+    editSubKey();
+    await loadSubKeys();
+    toast(id ? '子 Key 已更新' : '子 Key 已创建');
+  } catch (err) { showError(err); }
+  finally { renderSubKeyAccounts(); }
+}
+async function toggleSubKey(i) {
+  const key = subKeys[i];
+  try {
+    await api('/admin/api/sub-keys/' + encodeURIComponent(key.id), { method: 'PATCH', body: JSON.stringify({ enabled: !key.enabled }) });
+    await loadSubKeys();
+  } catch (err) { showError(err); }
+}
+async function deleteSubKey(i) {
+  const key = subKeys[i];
+  if (!confirm('确定删除子 Key「' + key.name + '」吗？')) return;
+  try {
+    await api('/admin/api/sub-keys/' + encodeURIComponent(key.id), { method: 'DELETE' });
+    if (subKeyEditing === key.id) editSubKey();
+    await loadSubKeys();
   } catch (err) { showError(err); }
 }
 function toggleKeyVisibility(id) { state.keyVisible[id] = !state.keyVisible[id]; loadAccess(); }
@@ -4016,13 +4126,14 @@ function renderUsage() {
   $('usageMetrics').innerHTML =
     metric('请求与成功率', fmtNum(s.requests), s.requests ? '成功率 ' + fmtPct(s.successRate) : '暂无请求', '失败 ' + fmtNum(s.failed)) +
     metric('Token 消耗', fmtNum(s.totalTokens), '输入 + 输出', '输入 ' + fmtNum(s.inputTokens) + ' · 输出 ' + fmtNum(s.outputTokens)) +
-    metric('缓存与推理', fmtPct(s.cacheHitRate), '缓存命中率', '缓存 ' + fmtNum(s.cachedTokens) + ' · 推理 ' + fmtNum(s.reasoningTokens)) +
+    metric('缓存命中率', s.inputTokens ? fmtPct(s.cacheHitRate) : '—', '缓存输入 / 全部输入', '缓存 ' + fmtNum(s.cachedTokens) + ' / 输入 ' + fmtNum(s.inputTokens)) +
     metric('平均耗时', fmtMs(s.avgDurationMs), '每请求', '平均首字 ' + fmtMs(s.avgFirstTokenMs));
   $('usageChartTitle').textContent = d.range === 'today' ? 'Token 趋势（今日 · 按小时）' : 'Token 趋势（按天）';
   $('usageChart').innerHTML = usageChartSVG(d.series || []);
   $('usageByEffort').innerHTML = usageStatTable(d.byEffort, '推理等级', k => effortLabel(k));
   $('usageByModel').innerHTML = usageStatTable(d.byModel, '模型', k => k || '—');
   $('usageByAccount').innerHTML = usageStatTable(d.byAccount, '账号', (k, row) => row.label || k || '—');
+  $('usageByKey').innerHTML = usageStatTable(d.byKey, 'API Key', (k, row) => row.label || k || '—');
   renderUsageLogs();
 }
 
@@ -4075,7 +4186,7 @@ function usageStatTable(rows, keyLabel, keyFmt) {
       '<td class="mono">' + fmtNum(r.requests) + '</td>' +
       '<td class="mono">' + (r.failed ? '<span style="color:var(--err)">' + fmtNum(r.failed) + '</span>' : '0') + '</td>' +
       '<td class="mono">' + fmtNum(r.inputTokens) + '</td>' +
-      '<td class="mono">' + fmtPct(r.cacheHitRate) + '</td>' +
+      '<td class="mono">' + (r.inputTokens ? fmtPct(r.cacheHitRate) : '—') + '</td>' +
       '<td class="mono">' + fmtNum(r.outputTokens) + '</td>' +
       '<td class="mono">' + fmtNum(r.reasoningTokens) + '</td>' +
       '<td class="mono">' + fmtMs(r.avgDurationMs) + '</td>' +
@@ -4161,6 +4272,7 @@ function openUsageDetail(i) {
     row('上游请求体大小', fmtBytes(e.requestBytes)),
     row('prompt_cache_key', e.promptCacheKey ? '有' : '无'),
     row('会话指纹', esc(e.session || '—')),
+    row('API Key / 策略', esc((e.keyName || e.keyId || '—') + (e.keyStrategy ? ' · ' + e.keyStrategy : ''))),
     row('账号', esc(e.accountLabel || e.accountId || '—')),
     row('尝试次数', String(e.attempts || 0)),
     row('失败切换', failovers),

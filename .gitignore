@@ -8,6 +8,7 @@
 .env
 data/
 accounts.json
+api-keys.json
 pool.json
 *.tmp
 

@@ -213,12 +213,17 @@ func (s *Service) beginTrace(ctx context.Context, endpoint string, stream bool, 
 		Stream:          stream,
 		RequestedEffort: requestedEffort(downstream),
 		ClientUA:        truncate(input.UserAgent, 120),
+		KeyID:           input.KeyID,
+		KeyName:         input.KeyName,
+		KeyStrategy:     input.Selection.Strategy,
 	}
+	var cacheKey string
 	if input.SessionID != "" {
-		sum := sha256.Sum256([]byte(input.SessionID))
-		trace.entry.Session = hex.EncodeToString(sum[:4])
+		sum := sha256.Sum256([]byte(input.KeyID + "\x00" + input.SessionID))
+		cacheKey = hex.EncodeToString(sum[:])
+		trace.entry.Session = cacheKey[:8]
 	}
-	sanitized, report, err := upstream.SanitizeResponsesPayloadReport(payload)
+	sanitized, report, err := upstream.SanitizeResponsesPayloadWithCacheKey(payload, cacheKey)
 	if err != nil {
 		sanitized = payload
 	}

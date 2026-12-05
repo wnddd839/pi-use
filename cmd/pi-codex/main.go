@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"pi-codex/internal/admin"
+	"pi-codex/internal/apikeys"
 	"pi-codex/internal/config"
 	"pi-codex/internal/gateway"
 	"pi-codex/internal/oauth"
@@ -62,6 +63,11 @@ func run() error {
 		return fmt.Errorf("open account pool: %w", err)
 	}
 	proxyStore := proxies.Open(filepath.Join(filepath.Dir(cfg.StatePath), "proxies.json"))
+	subKeys, err := apikeys.Open(filepath.Join(filepath.Dir(cfg.StatePath), "api-keys.json"))
+	if err != nil {
+		_ = accountPool.Close()
+		return fmt.Errorf("open sub API keys: %w", err)
+	}
 	runtimeCfg := config.NewRuntime(cfg)
 
 	tokenClient := oauth.NewHTTPTokenClient(cfg.TokenURL)
@@ -119,6 +125,7 @@ func run() error {
 		MaxBodyBytes:  cfg.MaxBodyBytes,
 		Runtime:       runtimeCfg,
 		Proxies:       proxyStore,
+		SubKeys:       subKeys,
 		CallbackListening: func() bool {
 			return callbackActive.Load()
 		},

@@ -210,7 +210,11 @@ func freePort(t *testing.T) int {
 
 func startGateway(t *testing.T, fake *fakeUpstream) *gateway {
 	t.Helper()
-	dir := t.TempDir()
+	return startGatewayIn(t, fake, t.TempDir())
+}
+
+func startGatewayIn(t *testing.T, fake *fakeUpstream, dir string) *gateway {
+	t.Helper()
 	listenPort := freePort(t)
 	callbackPort := freePort(t)
 	g := &gateway{

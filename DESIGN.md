@@ -27,6 +27,7 @@ Reference verified from installed official `@earendil-works/pi-ai`:
 - `internal/config` loads, but does not export into the process environment, dotenv candidates in this order: `PI_CODEX_ENV_FILE`, `./.env`, `../.env`, executable-adjacent `.env`, then `~/.pi-codex/pi-codex.env`.
 - `UpsertEnvFile` preserves unrelated keys/comments and atomically writes secret-bearing env files with `0600` permissions. Persistence simulates post-write resolution and returns `ErrEnvConflict` instead of writing a value that would be shadowed on restart.
 - On first run `cmd/pi-codex` generates a `picx_` downstream API key, persists it, and never prints it. `config.Runtime` hot-swaps API keys/admin password under locks; the Admin UI rotates them without process restart.
+- Admin-created sub keys are persisted separately in `api-keys.json`. Each key has a nonempty ordered account allow-list, enforced for requests, retries, and model discovery. Deleting an account never expands the scope of any existing key.
 - Windows double-click startup binds the TCP listener first, then opens only the strictly constructed loopback/admin URL. Non-loopback listeners remain fail-closed without an admin password.
 
 ### IP pool, probing, and subscriptions
@@ -145,6 +146,7 @@ Reference verified from installed official `@earendil-works/pi-ai`:
   - Translate Chat Completions request → Responses API payload (supporting system/developer/user/assistant/tool messages, multimodal `image_url`, function `tools`, `tool_choice`, `reasoning_effort`, `response_format`).
   - Translate Responses SSE stream → standard Chat Completions SSE chunks (`content`, `reasoning_content`, `tool_calls`, final usage chunk, `[DONE]`) or non-stream `chat.completion` JSON.
 - `GET /admin/` (and `/admin`, `/direct-admin`, `/direct-admin/`, `/`) — Embedded single-file Admin UI (`//go:embed`).
+- Generation prefers a valid per-key session pin before fill-first (oldest account first for main keys, configured account order for sub keys). Sub keys can opt into least-recently-used rotation. Explicit client `prompt_cache_key` values are preserved; otherwise a stable session ID yields a key-scoped cache routing hint.
 - `/admin/api/*` — JSON management endpoints:
   - `GET /admin/api/overview` — pool summary, global stats, server config info (masked), host ID, callback status
   - `GET /admin/api/accounts` — list accounts (NEVER expose raw `accessToken`, `refreshToken`, or `webSessionToken`; only masked hints / booleans / metadata / quota / stats)
@@ -159,6 +161,8 @@ Reference verified from installed official `@earendil-works/pi-ai`:
   - `POST /admin/api/accounts/{id}/test` — quick live connectivity probe (`GET /v1/models` or tiny `/v1/responses`)
   - `POST /admin/api/accounts/import` — batch import accounts JSON (dedup by `sub`/`email`/`id`)
   - `GET /admin/api/accounts/export` — export sanitized or full backup (admin-auth gated)
+  - `GET` and `POST /admin/api/sub-keys` and `PATCH` and `DELETE /admin/api/sub-keys/{id}` — manage scoped keys; only creation returns the full secret.
+  - `GET /admin/api/usage` — request and token stats, including cached input tokens divided by all input tokens, with an API key breakdown.
 
 ---
 

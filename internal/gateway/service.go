@@ -127,7 +127,8 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 	var lastErr error
 	for *budget > 0 {
 		*budget = *budget - 1
-		account, err := s.Pool.Acquire(sessionID)
+		routing := routingFrom(ctx)
+		account, err := s.Pool.AcquireWith(routing.pin(sessionID), routing.selection)
 		if err != nil {
 			if lastErr != nil {
 				return openResult{err: lastErr}
@@ -146,9 +147,7 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 			authErr := &upstream.Error{Kind: upstream.KindAuth, StatusCode: 401, Transport: err, Header: make(http.Header)}
 			s.cooldownAndRecord(account.ID, authErr, latency)
 			trace.failover(account, authErr)
-			if sessionID != "" {
-				s.Pool.UnpinSession(sessionID)
-			}
+			s.Pool.UnpinSession(routing.pin(sessionID), account.ID)
 			lastErr = err
 			continue
 		}
@@ -192,10 +191,10 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 			logClientError(account.ID, upstreamErr)
 			return openResult{clientErr: upstreamErr, account: account}
 		}
-		if sessionID != "" && (upstreamErr.Kind == upstream.KindQuota || upstreamErr.Kind == upstream.KindAuth || upstreamErr.Kind == upstream.KindAccount) {
-			s.Pool.UnpinSession(sessionID)
-		}
 		s.cooldownAndRecord(account.ID, upstreamErr, latency)
+		if upstreamErr.Kind == upstream.KindQuota || upstreamErr.Kind == upstream.KindAuth || upstreamErr.Kind == upstream.KindAccount {
+			s.Pool.UnpinSession(routing.pin(sessionID), account.ID)
+		}
 		trace.failover(account, upstreamErr)
 		lastErr = upstreamErr
 	}
@@ -232,12 +231,12 @@ func (s *Service) aggregateResponses(ctx context.Context, payload []byte, sessio
 		if err == nil {
 			if aggregated.Failure != nil {
 				failure := aggregated.Failure
-				if sessionID != "" && (failure.Kind == upstream.KindQuota || failure.Kind == upstream.KindAccount) {
-					s.Pool.UnpinSession(sessionID)
-				}
 				traceFrom(ctx).failover(opened.account, failure)
 				if failure.Kind == upstream.KindQuota || failure.Kind == upstream.KindTransient || failure.Kind == upstream.KindAccount {
 					s.cooldownAndRecord(opened.account.ID, failure, 0)
+					if failure.Kind != upstream.KindTransient {
+						s.Pool.UnpinSession(routingFrom(ctx).pin(sessionID), opened.account.ID)
+					}
 					if budget > 0 {
 						lastErr = failure
 						continue
@@ -274,6 +273,30 @@ type ProxyInput struct {
 	SessionID       string
 	ClientRequestID string
 	UserAgent       string
+	// KeyID and KeyName identify the downstream API key; Selection limits
+	// and orders the accounts that key may use.
+	KeyID     string
+	KeyName   string
+	Selection pool.Selection
+}
+
+type routingKey struct{}
+
+type requestRouting struct {
+	keyID     string
+	selection pool.Selection
+}
+
+func routingFrom(ctx context.Context) requestRouting {
+	routing, _ := ctx.Value(routingKey{}).(requestRouting)
+	return routing
+}
+
+func (r requestRouting) pin(sessionID string) string {
+	if sessionID == "" || r.keyID == "" {
+		return sessionID
+	}
+	return r.keyID + "\x00" + sessionID
 }
 
 // proxyMode is what differs between the Responses and Chat Completions
@@ -288,7 +311,9 @@ type proxyMode struct {
 // proxy runs one downstream request through account selection, failover, and
 // streaming or aggregation, and records it in the request journal.
 func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyInput, downstream map[string]any, payload []byte, stream bool, mode proxyMode) {
+	ctx = context.WithValue(ctx, routingKey{}, requestRouting{keyID: input.KeyID, selection: input.Selection})
 	ctx, trace, payload := s.beginTrace(ctx, mode.endpoint, stream, input, downstream, payload)
+	allowed := input.Selection.Accounts
 	sw := &statusWriter{ResponseWriter: w}
 	defer func() { s.finishTrace(trace, sw.status) }()
 	if stream {
@@ -300,7 +325,7 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 		}
 		if result.err != nil {
 			trace.setOutcomeFromError(result.err)
-			s.writePoolExhaustedError(sw, result.err)
+			s.writePoolExhaustedError(sw, result.err, allowed)
 			return
 		}
 		writeSSEHeaders(sw)
@@ -323,7 +348,7 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 			writeOpenAIError(sw, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
 			return
 		}
-		s.writePoolExhaustedError(sw, aggregated.err)
+		s.writePoolExhaustedError(sw, aggregated.err, allowed)
 	default:
 		trace.setResult(terminalStatus(aggregated.result.TerminalType), nil, aggregated.result.Response)
 		writeJSON(sw, http.StatusOK, mode.render(aggregated.result.Response))
@@ -356,7 +381,7 @@ func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, inp
 // A real upstream error response (for example the usage-limit 429) is forwarded
 // verbatim with its status and a Retry-After header. When no account was ever
 // selectable, the client instead learns when the earliest cooldown ends.
-func (s *Service) writePoolExhaustedError(w http.ResponseWriter, err error) {
+func (s *Service) writePoolExhaustedError(w http.ResponseWriter, err error, allowed []string) {
 	var upstreamErr *upstream.Error
 	if errors.As(err, &upstreamErr) && len(upstreamErr.Body) > 0 {
 		delay := upstreamErr.RetryAfter
@@ -367,7 +392,7 @@ func (s *Service) writePoolExhaustedError(w http.ResponseWriter, err error) {
 		writeVerbatimUpstreamError(w, upstreamErr)
 		return
 	}
-	if until, ok := s.Pool.EarliestEnabledCooldownEnd(); ok {
+	if until, ok := s.Pool.EarliestEnabledCooldownEnd(allowed...); ok {
 		writeRetryAfterHeader(w, time.Until(until))
 	}
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{
@@ -544,7 +569,7 @@ func (s *Service) Models(ctx context.Context, fresh ...bool) ([]byte, error) {
 	s.modelsInFlight = flight
 	s.modelsMu.Unlock()
 
-	data, err := s.loadModels(ctx)
+	data, err := s.loadModels(ctx, pool.Selection{})
 	s.modelsMu.Lock()
 	if err == nil {
 		s.modelsCache = append([]byte(nil), data...)
@@ -558,10 +583,14 @@ func (s *Service) Models(ctx context.Context, fresh ...bool) ([]byte, error) {
 	return data, err
 }
 
-func (s *Service) loadModels(ctx context.Context) ([]byte, error) {
-	var lastErr error
+// ScopedModels avoids the shared model cache and probes only allowed accounts.
+func (s *Service) ScopedModels(ctx context.Context, selection pool.Selection) ([]byte, error) {
+	return s.loadModels(ctx, pool.Selection{Accounts: selection.Accounts})
+}
+
+func (s *Service) loadModels(ctx context.Context, selection pool.Selection) ([]byte, error) {
 	for attempt := 0; attempt < s.RetryBudget; attempt++ {
-		account, err := s.Pool.Acquire("")
+		account, err := s.Pool.AcquireWith("", selection)
 		if err != nil {
 			break
 		}
@@ -583,7 +612,6 @@ func (s *Service) loadModels(ctx context.Context) ([]byte, error) {
 		// account most-recently-used.
 		upstreamErr := classifyUnexpected(err)
 		s.Pool.RecordFailure(account.ID, string(upstreamErr.Kind), upstreamErr.StatusCode, time.Since(started), upstreamErr.Diagnostic())
-		lastErr = upstreamErr
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -591,7 +619,6 @@ func (s *Service) loadModels(ctx context.Context) ([]byte, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	_ = lastErr
 	return FallbackModels(), nil
 }
 

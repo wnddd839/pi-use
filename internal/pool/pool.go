@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -805,9 +806,54 @@ func (p *Pool) evictOneSessionLocked() {
 	}
 }
 
+// StrategyFillFirst keeps using the first available account of the ordered
+// allow-list until it cools down or runs out of quota, then moves on.
+const StrategyFillFirst = "fill_first"
+
+// StrategyRoundRobin spreads requests by least-recent use.
+const StrategyRoundRobin = "round_robin"
+
+// Selection restricts and orders account choice for one API key.
+type Selection struct {
+	// Accounts is an ordered allow-list. Nil is unrestricted; an empty
+	// non-nil list does not allow any account.
+	Accounts []string
+	// Strategy is StrategyFillFirst or StrategyRoundRobin (the default).
+	Strategy string
+}
+
+func (s Selection) allows(id string) bool {
+	return s.Accounts == nil || slices.Contains(s.Accounts, id)
+}
+
 // Acquire atomically selects an account, increments its request counter, and
 // pins the session key to it.
 func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
+	return p.AcquireWith(sessionKey, Selection{})
+}
+
+// candidatesLocked returns selectable accounts in allow-list order when
+// restricted, or all selectable accounts otherwise.
+func (p *Pool) candidatesLocked(sel Selection, now time.Time) []*Account {
+	candidates := make([]*Account, 0, len(p.accounts))
+	if sel.Accounts != nil {
+		for _, id := range sel.Accounts {
+			if account := p.accounts[id]; selectable(account, now) && !slices.Contains(candidates, account) {
+				candidates = append(candidates, account)
+			}
+		}
+		return candidates
+	}
+	for _, account := range p.accounts {
+		if selectable(account, now) {
+			candidates = append(candidates, account)
+		}
+	}
+	return candidates
+}
+
+// AcquireWith is Acquire limited to sel's accounts and using sel's strategy.
+func (p *Pool) AcquireWith(sessionKey string, sel Selection) (AccountSnapshot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
@@ -819,7 +865,7 @@ func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
 		if pin, ok := p.sessions[sessionKey]; ok {
 			if !pin.ExpiresAt.After(now) {
 				delete(p.sessions, sessionKey)
-			} else if account := p.accounts[pin.AccountID]; selectable(account, now) {
+			} else if account := p.accounts[pin.AccountID]; selectable(account, now) && sel.allows(account.ID) {
 				chosen = account
 			} else {
 				delete(p.sessions, sessionKey)
@@ -827,19 +873,24 @@ func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
 		}
 	}
 	if chosen == nil {
-		candidates := make([]*Account, 0, len(p.accounts))
-		for _, account := range p.accounts {
-			if selectable(account, now) {
-				candidates = append(candidates, account)
-			}
-		}
+		candidates := p.candidatesLocked(sel, now)
 		if len(candidates) == 0 {
 			return AccountSnapshot{}, ErrNoAvailableAccounts
 		}
-		sort.Slice(candidates, func(i, j int) bool {
+		fillFirst := sel.Strategy == StrategyFillFirst
+		sort.SliceStable(candidates, func(i, j int) bool {
 			iEmpty, jEmpty := quotaEmpty(candidates[i]), quotaEmpty(candidates[j])
 			if iEmpty != jEmpty {
 				return !iEmpty
+			}
+			if fillFirst {
+				if sel.Accounts != nil {
+					return false // Keep precedence from the allow-list.
+				}
+				if !candidates[i].CreatedAt.Equal(candidates[j].CreatedAt) {
+					return candidates[i].CreatedAt.Before(candidates[j].CreatedAt)
+				}
+				return candidates[i].ID < candidates[j].ID
 			}
 			iLast, jLast := candidates[i].LastUsedAt, candidates[j].LastUsedAt
 			if !iLast.Equal(jLast) {
@@ -867,27 +918,31 @@ func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
 	return copyAccount(chosen), nil
 }
 
-// UnpinSession removes affinity, normally after a quota exhaustion signal.
-func (p *Pool) UnpinSession(sessionKey string) {
+// UnpinSession removes affinity, optionally only for the failing account.
+func (p *Pool) UnpinSession(sessionKey string, accountID ...string) {
 	if sessionKey == "" {
 		return
 	}
 	p.mu.Lock()
-	delete(p.sessions, sessionKey)
+	if len(accountID) == 0 || p.sessions[sessionKey].AccountID == accountID[0] {
+		delete(p.sessions, sessionKey)
+	}
 	p.mu.Unlock()
 }
 
 // EarliestEnabledCooldownEnd returns the earliest moment at which an enabled
 // credential-bearing account leaves cooldown. ok is false when no enabled
 // account is cooling (either because some account is available right now or
-// because there are no enabled accounts at all).
-func (p *Pool) EarliestEnabledCooldownEnd() (time.Time, bool) {
+// because there are no enabled accounts at all). A non-nil allow-list
+// limits the scan to those accounts.
+func (p *Pool) EarliestEnabledCooldownEnd(allowed ...string) (time.Time, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := p.now()
 	var earliest time.Time
+	sel := Selection{Accounts: allowed}
 	for _, account := range p.accounts {
-		if account == nil || !account.Enabled || account.AccessToken == "" {
+		if account == nil || !account.Enabled || account.AccessToken == "" || !sel.allows(account.ID) {
 			continue
 		}
 		until := effectiveCooldownUntil(account)
