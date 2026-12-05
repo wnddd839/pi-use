@@ -161,6 +161,7 @@ Reference verified from installed official `@earendil-works/pi-ai`:
   - `POST /admin/api/accounts/{id}/test` — quick live connectivity probe (`GET /v1/models` or tiny `/v1/responses`)
   - `POST /admin/api/accounts/import` — batch import accounts JSON (dedup by `sub`/`email`/`id`)
   - `GET /admin/api/accounts/export` — export sanitized or full backup (admin-auth gated)
+  - `GET` and `POST /admin/api/accounts/tokens` — download and import versioned login-state JSON. Requires a configured admin password. Only account identity and OAuth/optional web quota credentials are portable; existing destination accounts are skipped and newly imported accounts start disabled.
   - `GET` and `POST /admin/api/sub-keys` and `PATCH` and `DELETE /admin/api/sub-keys/{id}` — manage scoped keys; only creation returns the full secret.
   - `GET /admin/api/usage` — request and token stats, including cached input tokens divided by all input tokens, with an API key breakdown.
 

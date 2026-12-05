@@ -178,6 +178,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.importAccounts(w, r)
 	case path == "/accounts/export" && r.Method == http.MethodGet:
 		h.exportAccounts(w, r)
+	case path == "/accounts/tokens" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
+		h.accountTokens(w, r)
 	case path == "/accounts/quota-refresh" && r.Method == http.MethodPost:
 		h.refreshAllQuota(w, r)
 	case path == "/client-config" && r.Method == http.MethodGet:
@@ -658,6 +660,10 @@ func (h *Handler) exportAccounts(w http.ResponseWriter, r *http.Request) {
 	if full {
 		filename = "pi-codex-accounts-full-backup.json"
 	}
+	writeJSONAttachment(w, filename, body)
+}
+
+func writeJSONAttachment(w http.ResponseWriter, filename string, body []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename=%q`, filename))

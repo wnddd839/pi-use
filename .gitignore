@@ -9,6 +9,7 @@
 data/
 accounts.json
 api-keys.json
+pi-codex-tokens*.json
 pool.json
 *.tmp
 

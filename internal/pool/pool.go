@@ -1465,10 +1465,14 @@ func (p *Pool) ImportAccounts(raw []byte) (ImportResult, error) {
 		}
 	} else {
 		var object struct {
+			Format   string            `json:"format"`
 			Accounts []json.RawMessage `json:"accounts"`
 		}
 		if err := json.Unmarshal(raw, &object); err != nil || object.Accounts == nil {
 			return ImportResult{}, errors.New("pool: import must be an account array or an object with accounts")
+		}
+		if object.Format == tokenFileFormat {
+			return ImportResult{}, errors.New("登录态文件请使用登录态 JSON 文件导入")
 		}
 		items = object.Accounts
 	}
@@ -1485,7 +1489,7 @@ func (p *Pool) ImportAccounts(raw []byte) (ImportResult, error) {
 			result.Skipped++
 			continue
 		}
-		updated, err := p.mergeImported(account, presence)
+		updated, err := p.mergeImported(account, presence, false)
 		if err != nil {
 			return result, err
 		}
@@ -1528,7 +1532,7 @@ func (p *Pool) findImportTargetIDLocked(imported Account) string {
 	return ""
 }
 
-func (p *Pool) mergeImported(imported Account, presence map[string]any) (bool, error) {
+func (p *Pool) mergeImported(imported Account, presence map[string]any, keepExisting bool) (bool, error) {
 	for {
 		p.mu.RLock()
 		targetID := p.findImportTargetIDLocked(imported)
@@ -1552,6 +1556,11 @@ func (p *Pool) mergeImported(imported Account, presence map[string]any) (bool, e
 			p.mu.Unlock()
 			lock.Unlock()
 			continue
+		}
+		if keepExisting && currentTargetID != "" {
+			p.mu.Unlock()
+			lock.Unlock()
+			return true, nil
 		}
 		updated, err := p.mergeImportedLocked(imported, presence, currentTargetID, prospectiveID)
 		p.mu.Unlock()

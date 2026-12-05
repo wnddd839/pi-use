@@ -1774,7 +1774,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             </div>
             <div class="page-actions">
               <button type="button" class="btn" onclick="refreshQuotaAll()">刷新全部额度</button>
-              <button type="button" class="btn" onclick="openAddModal('import')">批量导入</button>
+              <button type="button" class="btn" onclick="openAddModal('import')">迁移登录态 / 导入</button>
               <button type="button" class="btn primary" onclick="openAddModal('oauth')">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
                 <span>添加账号</span>
@@ -2206,6 +2206,16 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
 
       <!-- Tab 2: 批量 JSON 导入 -->
       <div id="addPaneImport" class="stack-md hidden">
+        <div class="surface-2 card-pad stack-sm">
+          <strong>在不同实例之间迁移登录态</strong>
+          <p class="muted">两端都需要设置管理密码。文件包含明文 Token，不包含代理或网关 Key。导入会跳过已有账号，新账号默认停用；请先停用源端同一账号，再配置并启用目标端。</p>
+          <button type="button" class="btn" onclick="exportTokens()">下载登录态 JSON</button>
+          <form class="stack-sm" onsubmit="importTokens(event)">
+            <label class="field-label" for="importTokenFile">选择登录态 JSON 文件</label>
+            <input id="importTokenFile" class="input" type="file" accept=".json,application/json" required>
+            <div><button id="importTokenButton" type="submit" class="btn primary">导入登录态文件</button></div>
+          </form>
+        </div>
         <div class="muted" style="line-height:1.6">支持粘贴完整备份 JSON 或账号数组，按 OpenAI Subject、ChatGPT Account ID、邮箱或账户 ID 自动去重更新。</div>
         <div class="field">
           <label class="field-label" for="importJson">账户 JSON</label>
@@ -3252,6 +3262,7 @@ function openWebBindModal(accountId) {
 }
 function closeAddModal() {
   $('addAccountModal').classList.remove('open');
+  $('importTokenFile').value = '';
   if (state.oauthTimer) { clearInterval(state.oauthTimer); state.oauthTimer = null; }
   if (state.webBindDebounce) { clearTimeout(state.webBindDebounce); state.webBindDebounce = null; }
   if (window.location.hash.startsWith('#bind-web=')) {
@@ -3577,10 +3588,30 @@ async function importAccounts() {
     await refreshAll();
   } catch (err) { showError(err); }
 }
+async function importTokens(event) {
+  event.preventDefault();
+  const file = $('importTokenFile').files[0], button = $('importTokenButton');
+  if (!file || button.disabled) return;
+  button.disabled = true;
+  try {
+    const result = await api('/admin/api/accounts/tokens', { method: 'POST', body: await file.text() });
+    toast('登录态导入：新增 ' + result.added + '（默认停用），跳过 ' + result.skipped);
+    closeAddModal();
+    await refreshAll();
+  } catch (err) { showError(err); }
+  finally { button.disabled = false; }
+}
+async function exportTokens() {
+  if (!confirm('登录态 JSON 包含明文 Token。请仅在可信设备之间传输，不要公开或提交到 Git。确定下载吗？')) return;
+  await downloadAccounts('/admin/api/accounts/tokens', 'pi-codex-tokens-v1.json');
+}
 async function exportAccounts(full) {
   if (full && !confirm('完整备份包含原始 access、refresh 与额度 Token。确定继续吗？')) return;
+  await downloadAccounts('/admin/api/accounts/export?full=' + full, full ? 'pi-codex-accounts-full-backup.json' : 'pi-codex-accounts-sanitized.json');
+}
+async function downloadAccounts(path, filename) {
   try {
-    const response = await fetch('/admin/api/accounts/export?full=' + (full ? 'true' : 'false'), {
+    const response = await fetch(path, {
       headers: password() ? { Authorization: 'Bearer ' + password() } : {}
     });
     if (!response.ok) {
@@ -3591,7 +3622,7 @@ async function exportAccounts(full) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = full ? 'pi-codex-accounts-full-backup.json' : 'pi-codex-accounts-sanitized.json';
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
   } catch (err) { showError(err); }

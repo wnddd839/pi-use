@@ -1,0 +1,86 @@
+package e2e
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestLoginStateFileMigration(t *testing.T) {
+	fake := newFakeUpstream(t)
+	source, target := startGateway(t, fake), startGateway(t, fake)
+	const path = "/admin/api/accounts/tokens"
+	const password = "test-admin-migration-password"
+
+	source.call(t, "GET", path, "", nil, 403)
+	target.call(t, "POST", path, "", map[string]any{}, 403)
+	original := account("portable", "tok-portable")
+	original["proxy"] = "http://proxy-user:proxy-password@127.0.0.1:1"
+	original["idToken"] = "example-id-token"
+	original["webSessionToken"] = "example-web-token"
+	original["webAccountId"] = "example-web-account"
+	source.importAccounts(t, original)
+	for _, g := range []*gateway{source, target} {
+		g.call(t, "POST", "/admin/api/admin-password", "", map[string]any{"password": password}, 200)
+	}
+	source.call(t, "GET", path, source.key, nil, 401)
+	target.call(t, "POST", path, "", map[string]any{}, 401)
+
+	export, headers := source.call(t, "GET", path, password, nil, 200)
+	if !strings.Contains(headers.Get("Content-Disposition"), `filename="pi-codex-tokens-v1.json"`) ||
+		headers.Get("Cache-Control") != "no-store" {
+		t.Fatalf("wrong download headers: %v", headers)
+	}
+	var file struct {
+		Format   string
+		Version  int
+		Accounts []map[string]any
+	}
+	if err := json.Unmarshal(export, &file); err != nil || file.Format != "pi-codex-tokens" || file.Version != 1 || len(file.Accounts) != 1 {
+		t.Fatalf("invalid login-state export: %v", err)
+	}
+	record := file.Accounts[0]
+	for _, key := range []string{"clientId", "accessToken", "refreshToken", "idToken", "tokenExpiresAt", "webSessionToken", "webAccountId"} {
+		if record[key] != original[key] {
+			t.Errorf("export did not preserve %s", key)
+		}
+	}
+	for _, field := range []string{`"proxy"`, `"hostId"`, `"stats"`, `"enabled"`, "proxy-password", source.key, password} {
+		if bytes.Contains(export, []byte(field)) {
+			t.Fatal("non-portable data included in login-state export")
+		}
+	}
+
+	target.call(t, "POST", "/admin/api/accounts/import", password, json.RawMessage(export), 400)
+	target.call(t, "POST", path, password, map[string]any{"format": file.Format, "version": 99, "accounts": file.Accounts}, 400)
+	imported, _ := target.call(t, "POST", path, password, json.RawMessage(export), 200)
+	if !bytes.Contains(imported, []byte(`"added":1`)) || bytes.Contains(imported, []byte("tok-portable")) {
+		t.Fatal("wrong import result")
+	}
+	input := map[string]any{"model": "gpt-5.1", "input": "hello"}
+	target.call(t, "POST", "/v1/responses", target.key, input, 503)
+
+	id, ok := record["id"].(string)
+	if !ok || id == "" {
+		t.Fatal("missing exported account ID")
+	}
+	source.call(t, "POST", "/admin/api/accounts/"+id+"/disable", password, nil, 200)
+	target.call(t, "POST", "/admin/api/accounts/"+id+"/enable", password, nil, 200)
+	mark := fake.mark()
+	target.call(t, "POST", "/v1/responses", target.key, input, 200)
+	if calls := fake.since(mark); len(calls) != 1 || calls[0].Auth != "Bearer tok-portable" {
+		t.Fatal("destination could not use the imported login state")
+	}
+
+	record["accessToken"], record["refreshToken"], record["id"] = "tok-old", "refresh-old", "another-id"
+	repeated, _ := target.call(t, "POST", path, password, file, 200)
+	if !bytes.Contains(repeated, []byte(`"skipped":1`)) {
+		t.Fatal("existing account was not skipped by identity")
+	}
+	mark = fake.mark()
+	target.call(t, "POST", "/v1/responses", target.key, input, 200)
+	if calls := fake.since(mark); len(calls) != 1 || calls[0].Auth != "Bearer tok-portable" {
+		t.Fatal("existing destination credentials were overridden")
+	}
+}
