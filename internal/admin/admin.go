@@ -105,24 +105,33 @@ func (h *Handler) loopbackBrowserRequestAllowed(r *http.Request) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
 		return true
 	}
+	return !crossOriginMutation(r)
+}
+
+// crossOriginMutation reports whether a mutating request carries browser
+// provenance metadata proving it did not originate from this admin origin.
+func crossOriginMutation(r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return false
+	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		originURL, err := url.Parse(origin)
 		if err != nil || originURL.Scheme == "" || originURL.Host == "" {
-			return false
+			return true
 		}
 		requestScheme := "http"
 		if r.TLS != nil {
 			requestScheme = "https"
 		}
 		if !strings.EqualFold(originURL.Scheme, requestScheme) || !strings.EqualFold(originURL.Host, r.Host) {
-			return false
+			return true
 		}
 	}
 	switch strings.ToLower(r.Header.Get("Sec-Fetch-Site")) {
-	case "", "same-origin":
-		return true
-	default:
+	case "", "same-origin", "none":
 		return false
+	default:
+		return true
 	}
 }
 
@@ -133,6 +142,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if h.adminPassword() == "" && !h.loopbackBrowserRequestAllowed(r) {
 		writeError(w, http.StatusForbidden, "loopback host and same-origin browser context required when admin authentication is disabled")
+		return
+	}
+	if crossOriginMutation(r) {
+		writeError(w, http.StatusForbidden, "cross-origin admin mutations are rejected")
 		return
 	}
 	if !h.authorized(r) {

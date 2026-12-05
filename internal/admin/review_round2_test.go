@@ -31,7 +31,7 @@ func TestUnauthenticatedCSRFGuardRejectsSameSiteAndDifferentPort(t *testing.T) {
 	}{
 		"different port origin": {origin: "http://127.0.0.1:9999", want: http.StatusForbidden},
 		"same-site fetch":       {fetch: "same-site", want: http.StatusForbidden},
-		"none fetch":            {fetch: "none", want: http.StatusForbidden},
+		"none fetch":            {fetch: "none", want: http.StatusNotFound},
 		"exact origin":          {origin: "http://127.0.0.1:8080", fetch: "same-origin", want: http.StatusNotFound},
 		"non browser absent":    {want: http.StatusNotFound},
 	} {

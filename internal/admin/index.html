@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -87,135 +87,135 @@ tr:last-child td{border-bottom:0}
 <body>
 <div id="auth" class="auth hidden">
   <div class="card stack">
-    <div class="brand"><div class="logo">π</div><div><h1>pi-codex admin</h1><div class="subtitle">Enter the admin password to manage this instance.</div></div></div>
-    <label>Admin password<input id="password" type="password" autocomplete="current-password" placeholder="PI_CODEX_ADMIN_PASSWORD"></label>
-    <button class="primary" onclick="savePassword()">Unlock dashboard</button>
-    <div class="small">The password is stored only in this browser tab's session storage and sent as a bearer token.</div>
+    <div class="brand"><div class="logo">π</div><div><h1>pi-codex admin</h1><div class="subtitle">输入管理密码以管理此实例。</div></div></div>
+    <label>管理密码<input id="password" type="password" autocomplete="current-password" placeholder="PI_CODEX_ADMIN_PASSWORD"></label>
+    <button class="primary" onclick="savePassword()">解锁仪表盘</button>
+    <div class="small">密码仅保存在此浏览器标签页的会话存储中，并作为 Bearer Token 发送。</div>
   </div>
 </div>
 
 <main id="app" class="shell hidden">
   <div class="top">
-    <div class="brand"><div class="logo">π</div><div><h1>pi-codex</h1><div class="subtitle">ChatGPT subscription pool · official SIWC OpenAI gateway</div></div></div>
+    <div class="brand"><div class="logo">π</div><div><h1>pi-codex</h1><div class="subtitle">ChatGPT 订阅账号池 · 官方 SIWC OpenAI 网关</div></div></div>
     <div class="top-actions">
-      <button class="ghost" onclick="toggleTheme()">Theme</button>
-      <button class="ghost" onclick="refreshAll()">Refresh</button>
-      <button class="ghost" onclick="exportAccounts(false)">Export sanitized</button>
-      <button class="danger" onclick="exportAccounts(true)">Export full backup</button>
+      <button class="ghost" onclick="toggleTheme()">主题</button>
+      <button class="ghost" onclick="refreshAll()">刷新</button>
+      <button class="ghost" onclick="exportAccounts(false)">导出脱敏备份</button>
+      <button class="danger" onclick="exportAccounts(true)">导出完整备份</button>
     </div>
   </div>
   <div id="error" class="errorbox"></div>
 
   <section class="grid" style="margin-bottom:16px">
-    <div class="card span3 stat"><div class="label">Accounts</div><div id="statTotal" class="value">0</div></div>
-    <div class="card span3 stat"><div class="label">Enabled</div><div id="statEnabled" class="value">0</div></div>
-    <div class="card span3 stat"><div class="label">Healthy</div><div id="statHealthy" class="value">0</div></div>
-    <div class="card span3 stat"><div class="label">Cooling down</div><div id="statCooling" class="value">0</div></div>
+    <div class="card span3 stat"><div class="label">账户总数</div><div id="statTotal" class="value">0</div></div>
+    <div class="card span3 stat"><div class="label">已启用</div><div id="statEnabled" class="value">0</div></div>
+    <div class="card span3 stat"><div class="label">健康</div><div id="statHealthy" class="value">0</div></div>
+    <div class="card span3 stat"><div class="label">冷却中</div><div id="statCooling" class="value">0</div></div>
   </section>
 
 
   <section class="grid" style="margin-bottom:16px">
     <div id="accessCard" class="card span6 stack">
-      <h2>Access &amp; Security</h2>
-      <div class="small">Use these OpenAI-compatible endpoints with any downstream API key.</div>
+      <h2>访问与安全</h2>
+      <div class="small">以下 OpenAI 兼容端点可配合任意下游 API Key 使用。</div>
       <div id="endpointList" class="stack"></div>
       <div class="inline">
-        <button onclick="generateApiKey('add')">Add new key</button>
-        <button class="primary" onclick="generateApiKey('replace')">Rotate primary key</button>
+        <button onclick="generateApiKey('add')">添加新 Key</button>
+        <button class="primary" onclick="generateApiKey('replace')">轮换主 Key</button>
       </div>
       <div id="apiKeyList" class="stack"></div>
-      <h2>Admin password</h2>
-      <div class="inline"><span id="adminPasswordState" class="badge">unknown</span><button onclick="generateAdminPassword()">Generate &amp; enable random password</button></div>
+      <h2>管理密码</h2>
+      <div class="inline"><span id="adminPasswordState" class="badge">未知</span><button onclick="generateAdminPassword()">生成并启用随机密码</button></div>
       <div id="generatedPasswordBox" class="notice hidden"></div>
-      <label>Set custom password<input id="customAdminPassword" type="password" autocomplete="new-password" placeholder="New admin password"></label>
-      <div class="inline"><button onclick="setCustomAdminPassword()">Set password</button><button id="disableAdminPassword" class="danger" onclick="disableAdminPassword()">Disable password (loopback only)</button></div>
+      <label>设置自定义密码<input id="customAdminPassword" type="password" autocomplete="new-password" placeholder="新管理密码"></label>
+      <div class="inline"><button onclick="setCustomAdminPassword()">设置密码</button><button id="disableAdminPassword" class="danger" onclick="disableAdminPassword()">禁用密码（仅回环地址）</button></div>
       <div class="small mono" id="envFilePath"></div>
     </div>
 
     <div id="proxyCard" class="card span6 stack">
-      <h2>IP Pool &amp; Proxy Subscriptions</h2>
+      <h2>IP 池与代理订阅</h2>
       <div id="proxySummary" class="inline"></div>
       <div class="notice hidden" id="proxyNotice"></div>
-      <h2>Subscriptions</h2>
+      <h2>订阅</h2>
       <div class="formrow">
-        <label>Name<input id="subscriptionName" placeholder="My provider"></label>
-        <label>Default scheme<select id="subscriptionScheme"><option value="http">http</option><option value="socks5h">socks5h</option></select></label>
+        <label>名称<input id="subscriptionName" placeholder="我的提供商"></label>
+        <label>默认协议<select id="subscriptionScheme"><option value="http">http</option><option value="socks5h">socks5h</option></select></label>
       </div>
-      <label>Subscription URL<input id="subscriptionUrl" placeholder="https://provider.example/subscription?token=..."></label>
+      <label>订阅 URL<input id="subscriptionUrl" placeholder="https://provider.example/subscription?token=..."></label>
       <div class="formrow">
-        <label>Fetch through pool IP (optional)<select id="subscriptionFetchProxyId"><option value="">direct / custom only</option></select></label>
-        <label>Custom fetch proxy (optional)<input id="subscriptionFetchProxy" placeholder="http://user:pass@host:8080"></label>
+        <label>通过池内 IP 拉取（可选）<select id="subscriptionFetchProxyId"><option value="">直连 / 仅自定义</option></select></label>
+        <label>自定义拉取代理（可选）<input id="subscriptionFetchProxy" placeholder="http://user:pass@host:8080"></label>
       </div>
-      <label class="inline"><input id="subscriptionReplace" type="checkbox" style="width:auto"><span>Replace this subscription's nodes on every sync</span></label>
-      <div class="inline"><button onclick="addSubscription()">Add &amp; sync subscription</button></div>
+      <label class="inline"><input id="subscriptionReplace" type="checkbox" style="width:auto"><span>每次同步时替换此订阅的节点</span></label>
+      <div class="inline"><button onclick="addSubscription()">添加并同步订阅</button></div>
       <div id="subscriptionList" class="stack"></div>
-      <h2>Batch import</h2>
-      <label>Proxy text — plain URLs, ip:port:user:pass, Base64, JSON, or Clash YAML<textarea id="proxyImportText" placeholder="http://user:pass@host:8080&#10;1.2.3.4:8080:user:pass&#10;proxies:&#10;  - {name: US, type: socks5, server: 1.2.3.4, port: 1080}"></textarea></label>
-      <div class="inline"><select id="proxyImportScheme" style="width:auto"><option value="http">http</option><option value="https">https</option><option value="socks5h">socks5h</option></select><button onclick="importProxyBatch()">Import</button></div>
+      <h2>批量导入</h2>
+      <label>代理文本 —— 支持普通 URL、ip:port:user:pass、Base64、JSON 或 Clash YAML<textarea id="proxyImportText" placeholder="http://user:pass@host:8080&#10;1.2.3.4:8080:user:pass&#10;proxies:&#10;  - {name: US, type: socks5, server: 1.2.3.4, port: 1080}"></textarea></label>
+      <div class="inline"><select id="proxyImportScheme" style="width:auto"><option value="http">http</option><option value="https">https</option><option value="socks5h">socks5h</option></select><button onclick="importProxyBatch()">导入</button></div>
       <div class="inline">
-        <button onclick="probeAllProxies()">Probe All</button>
-        <button class="primary" onclick="autoAssignProxies()">Auto-assign Distinct IPs</button>
-        <button class="danger" onclick="clearFailedProxies()">Clear Failed</button>
-        <label class="inline"><input id="assignOnlyUnassigned" type="checkbox" checked style="width:auto"><span>Only unassigned</span></label>
-        <label class="inline"><input id="assignAllowReuse" type="checkbox" style="width:auto"><span>Allow reuse if pool smaller</span></label>
+        <button onclick="probeAllProxies()">全部探测</button>
+        <button class="primary" onclick="autoAssignProxies()">自动分配不同 IP</button>
+        <button class="danger" onclick="clearFailedProxies()">清理失败项</button>
+        <label class="inline"><input id="assignOnlyUnassigned" type="checkbox" checked style="width:auto"><span>仅未分配</span></label>
+        <label class="inline"><input id="assignAllowReuse" type="checkbox" style="width:auto"><span>池不足时允许复用</span></label>
       </div>
-      <div class="tablewrap"><table style="min-width:920px"><thead><tr><th>Label</th><th>Masked URL</th><th>Source</th><th>Exit IP / latency</th><th>Bound accounts</th><th>Actions</th></tr></thead><tbody id="proxyRows"></tbody></table></div>
+      <div class="tablewrap"><table style="min-width:920px"><thead><tr><th>标签</th><th>脱敏 URL</th><th>来源</th><th>出口 IP / 延迟</th><th>绑定账户</th><th>操作</th></tr></thead><tbody id="proxyRows"></tbody></table></div>
     </div>
   </section>
 
   <section class="grid" style="margin-bottom:16px">
     <div class="card span5 stack">
-      <h2>Add account with Sign in with ChatGPT</h2>
+      <h2>通过 Sign in with ChatGPT 添加账户</h2>
       <div class="formrow">
-        <label>Label<input id="oauthLabel" placeholder="Personal Plus"></label>
-        <label>IP Pool (optional)<select id="oauthProxyId"><option value="">direct or custom</option></select></label>
+        <label>标签<input id="oauthLabel" placeholder="个人 Plus"></label>
+        <label>IP 池（可选）<select id="oauthProxyId"><option value="">直连或自定义</option></select></label>
       </div>
-      <label>Custom proxy (optional)<input id="oauthProxy" placeholder="socks5h://127.0.0.1:1080"></label>
-      <div class="small">Choose either an IP Pool entry or a custom proxy. A pool selection takes precedence.</div>
+      <label>自定义代理（可选）<input id="oauthProxy" placeholder="socks5h://127.0.0.1:1080"></label>
+      <div class="small">IP 池条目与自定义代理二选一；选择池条目时优先使用池条目。</div>
       <div class="inline">
-        <button class="primary" onclick="startOAuth()">Start OAuth sign-in</button>
-        <span id="callbackState" class="badge">callback listener unknown</span>
+        <button class="primary" onclick="startOAuth()">开始 OAuth 登录</button>
+        <span id="callbackState" class="badge">回调监听器状态未知</span>
       </div>
       <div id="oauthBox" class="stack hidden">
-        <div class="small">1. Open the authorize URL and finish sign-in. 2. If the loopback listener is unavailable, paste the final redirect URL below.</div>
+        <div class="small">1. 打开授权 URL 并完成登录。2. 如果回环监听器不可用，请在下方粘贴最终的跳转 URL。</div>
         <div class="oauth-url mono" id="authorizeUrl"></div>
-        <div class="inline"><a id="authorizeLink" target="_blank" rel="noreferrer" href="#">Open authorize URL</a><span class="small mono" id="oauthSession"></span></div>
-        <label>Paste callback URL manually<textarea id="manualCallback" placeholder="http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=oaiapp_..."></textarea></label>
-        <div class="inline"><button onclick="completeOAuth()">Complete manually</button><span id="oauthStatus" class="badge">pending</span></div>
+        <div class="inline"><a id="authorizeLink" target="_blank" rel="noreferrer" href="#">打开授权 URL</a><span class="small mono" id="oauthSession"></span></div>
+        <label>手动粘贴回调 URL<textarea id="manualCallback" placeholder="http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=oaiapp_..."></textarea></label>
+        <div class="inline"><button onclick="completeOAuth()">手动完成</button><span id="oauthStatus" class="badge">等待中</span></div>
       </div>
     </div>
     <div class="card span7 stack">
-      <h2>Import accounts</h2>
-      <label>Accounts JSON<textarea id="importJson" placeholder='[{"label":"Backup account","email":"...","accessToken":"..."}]'></textarea></label>
-      <div class="inline"><button onclick="importAccounts()">Import batch</button><span class="small">Deduplicates by OpenAI subject, ChatGPT account ID, email, or account ID. Full backups round-trip.</span></div>
-      <div class="notice"><b>Security:</b> account listings only expose token suffix hints. Raw access, refresh, and web session tokens are never returned by the admin API except in an authenticated full backup export.</div>
+      <h2>导入账户</h2>
+      <label>账户 JSON<textarea id="importJson" placeholder='[{"label":"Backup account","email":"...","accessToken":"..."}]'></textarea></label>
+      <div class="inline"><button onclick="importAccounts()">批量导入</button><span class="small">按 OpenAI subject、ChatGPT 账户 ID、邮箱或账户 ID 去重。完整备份可原样往返导入。</span></div>
+      <div class="notice"><b>安全说明：</b>账户列表仅显示 Token 尾部提示。除经过身份验证的完整备份导出外，管理 API 永远不会返回原始 access、refresh 或 web session Token。</div>
     </div>
   </section>
 
   <section class="card">
     <div class="inline" style="justify-content:space-between;margin-bottom:12px">
-      <h2 style="margin:0">Account pool</h2>
-      <div class="inline"><button onclick="refreshQuotaAll()">Refresh all quota</button><button onclick="loadAccounts()">Reload</button></div>
+      <h2 style="margin:0">账户池</h2>
+      <div class="inline"><button onclick="refreshQuotaAll()">刷新全部额度</button><button onclick="loadAccounts()">重新加载</button></div>
     </div>
     <div class="tablewrap"><table>
-      <thead><tr><th>Account</th><th>Status</th><th>Quota</th><th>Cooldown</th><th>Usage / errors</th><th>Proxy</th><th>Actions</th></tr></thead>
-      <tbody id="accounts"><tr><td colspan="7" class="small">Loading…</td></tr></tbody>
+      <thead><tr><th>账户</th><th>状态</th><th>额度</th><th>冷却</th><th>用量 / 错误</th><th>代理</th><th>操作</th></tr></thead>
+      <tbody id="accounts"><tr><td colspan="7" class="small">加载中…</td></tr></tbody>
     </table></div>
   </section>
 </main>
 
 <div id="drawer" class="drawer">
   <div class="drawerpanel stack">
-    <div class="inline" style="justify-content:space-between"><h2>Edit account</h2><button class="ghost" onclick="closeDrawer()">Close</button></div>
+    <div class="inline" style="justify-content:space-between"><h2>编辑账户</h2><button class="ghost" onclick="closeDrawer()">关闭</button></div>
     <input id="editId" type="hidden">
-    <label>Label<input id="editLabel"></label>
-    <label>IP Pool<select id="editProxyId"><option value="">no pool entry / custom</option></select></label>
-    <label>Custom proxy<input id="editProxy" placeholder="http://user:pass@host:8080 or socks5h://host:1080"></label>
-    <label class="inline"><input id="clearProxy" type="checkbox" style="width:auto"><span>Clear configured proxy</span></label>
-    <label>ChatGPT web session token or /api/auth/session JSON<textarea id="editWebToken" placeholder="Paste raw accessToken JWT or the full session JSON"></textarea></label>
-    <label>Web account ID (optional)<input id="editWebAccountId" placeholder="usually extracted automatically"></label>
-    <div class="inline"><button class="primary" onclick="saveAccountPatch()">Save changes</button><button onclick="refreshQuotaOne()">Refresh quota</button></div>
-    <div class="small">Paste the JSON shown at chatgpt.com/api/auth/session while logged in. Only the accessToken and account.id are stored.</div>
+    <label>标签<input id="editLabel"></label>
+    <label>IP 池<select id="editProxyId"><option value="">无池条目 / 自定义</option></select></label>
+    <label>自定义代理<input id="editProxy" placeholder="http://user:pass@host:8080 or socks5h://host:1080"></label>
+    <label class="inline"><input id="clearProxy" type="checkbox" style="width:auto"><span>清除已配置的代理</span></label>
+    <label>ChatGPT 网页会话 Token 或 /api/auth/session JSON<textarea id="editWebToken" placeholder="粘贴原始 accessToken JWT 或完整会话 JSON"></textarea></label>
+    <label>网页账户 ID（可选）<input id="editWebAccountId" placeholder="通常会自动提取"></label>
+    <div class="inline"><button class="primary" onclick="saveAccountPatch()">保存更改</button><button onclick="refreshQuotaOne()">刷新额度</button></div>
+    <div class="small">登录状态下粘贴 chatgpt.com/api/auth/session 显示的 JSON。仅保存 accessToken 和 account.id。</div>
   </div>
 </div>
 <div id="toast" class="toast"></div>
@@ -225,7 +225,8 @@ const $=id=>document.getElementById(id);
 const state={accounts:[],proxies:{entries:[],subscriptions:[]},apiKeys:[],keyVisible:{},generatedSecret:'',oauthTimer:null,sessionId:null};
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function toast(text){const node=document.createElement('div');node.textContent=text;$('toast').appendChild(node);setTimeout(()=>node.remove(),4200)}
-function showError(err){$('error').style.display='block';$('error').textContent=String(err&&err.message||err||'Unknown error')}
+function zhOAuthStatus(st){return {pending:'等待中',completed:'已完成',failed:'失败'}[st]||st}
+function showError(err){$('error').style.display='block';$('error').textContent=String(err&&err.message||err||'未知错误')}
 function clearError(){$('error').style.display='none';$('error').textContent=''}
 function password(){return sessionStorage.getItem('piCodexAdminPassword')||''}
 function savePassword(){sessionStorage.setItem('piCodexAdminPassword',$('password').value);$('password').value='';boot()}
@@ -234,7 +235,7 @@ async function api(path,options={}){
   if(password())headers.Authorization='Bearer '+password();
   if(options.body&&!headers['Content-Type'])headers['Content-Type']='application/json';
   const response=await fetch(path,Object.assign({},options,{headers}));
-  if(response.status===401){showAuth();throw new Error('Admin authentication required')}
+  if(response.status===401){showAuth();throw new Error('需要管理密码验证')}
   const type=response.headers.get('content-type')||'';
   const body=type.includes('json')?await response.json():await response.text();
   if(!response.ok){throw new Error(body&&body.error&&body.error.message||body||('HTTP '+response.status))}
@@ -246,15 +247,15 @@ function toggleTheme(){const current=document.documentElement.dataset.theme==='d
 function fmtTime(v){if(!v||v.startsWith('0001-'))return '—';const d=new Date(v);return Number.isNaN(d.getTime())?'—':d.toLocaleString()}
 function fmtPct(v){return typeof v==='number'?Math.round(v)+'%':'—'}
 function quotaHtml(account){
-  if(!account.quota)return '<span class="small">not measured</span>';
+  if(!account.quota)return '<span class="small">未测量</span>';
   const remaining=Math.max(0,Math.min(100,account.quota.remaining_percent??0));
   const color=remaining<15?'var(--danger)':remaining<45?'var(--warn)':'var(--accent)';
   return `<div class="quota"><b>${Math.round(remaining)}%</b> <span class="small">${esc(account.quota.plan_type||'')}</span></div><div class="meter"><i style="width:${remaining}%;background:${color}"></i></div>`;
 }
 function statusHtml(account){
-  if(!account.enabled)return '<span class="badge bad">disabled</span>';
-  if(account.cooldownUntil&&new Date(account.cooldownUntil)>new Date())return '<span class="badge warn">cooldown</span>';
-  return '<span class="badge ok">ready</span>';
+  if(!account.enabled)return '<span class="badge bad">已禁用</span>';
+  if(account.cooldownUntil&&new Date(account.cooldownUntil)>new Date())return '<span class="badge warn">冷却中</span>';
+  return '<span class="badge ok">就绪</span>';
 }
 function cooldownHtml(account){
   if(!account.cooldownUntil||!(new Date(account.cooldownUntil)>new Date()))return '<span class="small">—</span>';
@@ -262,26 +263,26 @@ function cooldownHtml(account){
 }
 function statsHtml(account){
   const s=account.stats||{};
-  return `<div>req <b>${s.requests||0}</b> · ok <b>${s.successes||0}</b> · fail <b>${s.failures||0}</b></div><div class="small">tokens ${s.inputTokens||0} in / ${s.outputTokens||0} out</div>${s.lastError?`<div class="small" style="color:var(--danger)">${esc(s.lastError)}</div>`:''}`;
+  return `<div>请求 <b>${s.requests||0}</b> · 成功 <b>${s.successes||0}</b> · 失败 <b>${s.failures||0}</b></div><div class="small">输入 ${s.inputTokens||0} / 输出 ${s.outputTokens||0} tokens</div>${s.lastError?`<div class="small" style="color:var(--danger)">${esc(s.lastError)}</div>`:''}`;
 }
 function accountName(a){return a.label||a.email||a.name||a.id}
 function renderAccounts(){
   const tbody=$('accounts');
-  if(!state.accounts.length){tbody.innerHTML='<tr><td colspan="7" class="small">No accounts yet. Start OAuth sign-in or import a backup.</td></tr>';return}
+  if(!state.accounts.length){tbody.innerHTML='<tr><td colspan="7" class="small">还没有账户。请开始 OAuth 登录或导入备份。</td></tr>';return}
   tbody.innerHTML=state.accounts.map(a=>`<tr>
     <td><b>${esc(accountName(a))}</b><div class="small">${esc(a.email||'')}</div><div class="small mono">${esc(a.id)}</div></td>
-    <td>${statusHtml(a)}<div class="small">expires ${fmtTime(a.tokenExpiresAt)}</div></td>
+    <td>${statusHtml(a)}<div class="small">过期时间 ${fmtTime(a.tokenExpiresAt)}</div></td>
     <td>${quotaHtml(a)}</td>
     <td>${cooldownHtml(a)}</td>
     <td>${statsHtml(a)}</td>
-    <td><span class="small mono">${esc(a.proxy||'direct')}</span>${a.sharedProxy?' <span class="badge warn">SHARED</span>':''}</td>
+    <td><span class="small mono">${esc(a.proxy||'直连')}</span>${a.sharedProxy?' <span class="badge warn">共享</span>':''}</td>
     <td><div class="actions">
-      <button data-action="toggle" data-id="${esc(a.id)}">${a.enabled?'Disable':'Enable'}</button>
-      <button data-action="edit" data-id="${esc(a.id)}">Edit</button>
-      <button data-action="quota" data-id="${esc(a.id)}">Quota</button>
-      <button data-action="test" data-id="${esc(a.id)}">Test</button>
-      <button data-action="checkip" data-id="${esc(a.id)}">Check IP</button>
-      <button class="danger" data-action="delete" data-id="${esc(a.id)}">Delete</button>
+      <button data-action="toggle" data-id="${esc(a.id)}">${a.enabled?'禁用':'启用'}</button>
+      <button data-action="edit" data-id="${esc(a.id)}">编辑</button>
+      <button data-action="quota" data-id="${esc(a.id)}">额度</button>
+      <button data-action="test" data-id="${esc(a.id)}">测试</button>
+      <button data-action="checkip" data-id="${esc(a.id)}">检查 IP</button>
+      <button class="danger" data-action="delete" data-id="${esc(a.id)}">删除</button>
     </div></td>
   </tr>`).join('');
 }
@@ -294,7 +295,7 @@ async function refreshAll(){
     $('statEnabled').textContent=overview.pool?.enabled??0;
     $('statHealthy').textContent=overview.pool?.healthy??0;
     $('statCooling').textContent=overview.pool?.cooling??0;
-    $('callbackState').textContent=overview.callbackListening?'callback listener active':'manual callback mode';
+    $('callbackState').textContent=overview.callbackListening?'回调监听器运行中':'手动回调模式';
     $('callbackState').className='badge '+(overview.callbackListening?'ok':'warn');
     renderAccounts();
   }catch(err){showError(err)}
@@ -311,8 +312,8 @@ async function startOAuth(){
     $('oauthBox').classList.remove('hidden');
     $('authorizeUrl').textContent=data.authorizeUrl;
     $('authorizeLink').href=data.authorizeUrl;
-    $('oauthSession').textContent='session '+data.sessionId;
-    $('oauthStatus').textContent='pending';
+    $('oauthSession').textContent='会话 '+data.sessionId;
+    $('oauthStatus').textContent='等待中';
     $('oauthStatus').className='badge warn';
     window.open(data.authorizeUrl,'_blank','noopener');
     if(state.oauthTimer)clearInterval(state.oauthTimer);
@@ -323,20 +324,20 @@ async function pollOAuth(){
   if(!state.sessionId)return;
   try{
     const status=await api('/admin/api/oauth/status?id='+encodeURIComponent(state.sessionId));
-    $('oauthStatus').textContent=status.status;
+    $('oauthStatus').textContent=zhOAuthStatus(status.status);
     $('oauthStatus').className='badge '+(status.status==='completed'?'ok':status.status==='failed'?'bad':'warn');
     if(status.status==='completed'||status.status==='failed'){
       clearInterval(state.oauthTimer);state.oauthTimer=null;
-      if(status.status==='completed'){toast('Account connected');await refreshAll()}else if(status.error)showError(status.error)
+      if(status.status==='completed'){toast('账户已连接');await refreshAll()}else if(status.error)showError(status.error)
     }
   }catch(err){if(state.oauthTimer)clearInterval(state.oauthTimer);showError(err)}
 }
 async function completeOAuth(){
-  if(!state.sessionId){showError('Start an OAuth session first');return}
+  if(!state.sessionId){showError('请先发起 OAuth 会话');return}
   try{
     await api('/admin/api/oauth/complete',{method:'POST',body:JSON.stringify({sessionId:state.sessionId,callbackUrl:$('manualCallback').value})});
-    $('oauthStatus').textContent='completed';$('oauthStatus').className='badge ok';
-    toast('Account connected');await refreshAll();
+    $('oauthStatus').textContent='已完成';$('oauthStatus').className='badge ok';
+    toast('账户已连接');await refreshAll();
   }catch(err){showError(err)}
 }
 async function accountAction(action,id){
@@ -346,16 +347,16 @@ async function accountAction(action,id){
       const account=state.accounts.find(a=>a.id===id);
       await api(`/admin/api/accounts/${encodeURIComponent(id)}/${account&&account.enabled?'disable':'enable'}`,{method:'POST',body:'{}'});
     }else if(action==='quota'){
-      await api(`/admin/api/accounts/${encodeURIComponent(id)}/quota`,{method:'POST',body:'{}'});toast('Quota refreshed')
+      await api(`/admin/api/accounts/${encodeURIComponent(id)}/quota`,{method:'POST',body:'{}'});toast('额度已刷新')
     }else if(action==='test'){
-      await api(`/admin/api/accounts/${encodeURIComponent(id)}/test`,{method:'POST',body:'{}'});toast('Connectivity test passed')
+      await api(`/admin/api/accounts/${encodeURIComponent(id)}/test`,{method:'POST',body:'{}'});toast('连通性测试通过')
     }else if(action==='checkip'){
       const result=await api('/admin/api/proxies/probe',{method:'POST',body:JSON.stringify({accountId:id})});
       const probe=result.result||{};
-      toast(probe.ok?('Exit IP '+probe.ip+' · '+probe.elapsedMs+'ms'):('IP check failed: '+(probe.error||'unknown error')))
+      toast(probe.ok?('出口 IP '+probe.ip+' · '+probe.elapsedMs+'ms'):('IP 检查失败：'+(probe.error||'未知错误')))
     }else if(action==='delete'){
-      if(!confirm('Remove this account and its stored credentials?'))return;
-      await api(`/admin/api/accounts/${encodeURIComponent(id)}`,{method:'DELETE'});toast('Account deleted')
+      if(!confirm('确定移除该账户及其存储的凭据吗？'))return;
+      await api(`/admin/api/accounts/${encodeURIComponent(id)}`,{method:'DELETE'});toast('账户已删除')
     }else if(action==='edit'){
       openEdit(id);return;
     }
@@ -365,11 +366,11 @@ async function accountAction(action,id){
 function openEdit(id){
   const account=state.accounts.find(a=>a.id===id);if(!account)return;
   $('editId').value=id;$('editLabel').value=account.label||'';
-  $('editProxy').value='';$('editProxy').placeholder=account.proxy?('Configured: '+account.proxy+' — paste a full replacement or use clear'):'Direct egress — paste a proxy URL to configure one';
+  $('editProxy').value='';$('editProxy').placeholder=account.proxy?('已配置：'+account.proxy+' —— 粘贴完整替换值或勾选清除'):'直连出口 —— 粘贴代理 URL 以配置';
   $('editProxyId').value='';
   for(const entry of state.proxies.entries||[]){if(entry.url===account.proxy)$('editProxyId').value=entry.id}
   $('clearProxy').checked=false;
-  $('editWebToken').value='';$('editWebToken').placeholder=account.hasWebSessionToken?('Existing token '+ (account.webTokenHint||'***')+' — paste to replace'):'Paste raw accessToken JWT or full session JSON';
+  $('editWebToken').value='';$('editWebToken').placeholder=account.hasWebSessionToken?('已有 Token '+(account.webTokenHint||'***')+' —— 粘贴以替换'):'粘贴原始 accessToken JWT 或完整会话 JSON';
   $('editWebAccountId').value=account.webAccountId||'';
   state.editOriginalWebAccountId=account.webAccountId||'';
   $('drawer').classList.add('open');
@@ -386,23 +387,23 @@ async function saveAccountPatch(){
     patch.webSessionToken=newToken;
     if(accountId!==state.editOriginalWebAccountId)patch.webAccountId=accountId;
   }else if(accountId!==state.editOriginalWebAccountId)patch.webAccountId=accountId;
-  try{await api('/admin/api/accounts/'+encodeURIComponent($('editId').value),{method:'PATCH',body:JSON.stringify(patch)});closeDrawer();toast('Account saved');await refreshAll()}catch(err){showError(err)}
+  try{await api('/admin/api/accounts/'+encodeURIComponent($('editId').value),{method:'PATCH',body:JSON.stringify(patch)});closeDrawer();toast('账户已保存');await refreshAll()}catch(err){showError(err)}
 }
 async function refreshQuotaOne(){
-  try{await api('/admin/api/accounts/'+encodeURIComponent($('editId').value)+'/quota',{method:'POST',body:'{}'});toast('Quota refreshed');await refreshAll()}catch(err){showError(err)}
+  try{await api('/admin/api/accounts/'+encodeURIComponent($('editId').value)+'/quota',{method:'POST',body:'{}'});toast('额度已刷新');await refreshAll()}catch(err){showError(err)}
 }
 async function refreshQuotaAll(){
-  try{const result=await api('/admin/api/accounts/quota-refresh',{method:'POST',body:'{}'});toast('Quota refreshed for '+result.refreshed+' accounts');await refreshAll()}catch(err){showError(err)}
+  try{const result=await api('/admin/api/accounts/quota-refresh',{method:'POST',body:'{}'});toast('已为 '+result.refreshed+' 个账户刷新额度');await refreshAll()}catch(err){showError(err)}
 }
 async function importAccounts(){
-  const text=$('importJson').value.trim();if(!text){showError('Paste accounts JSON first');return}
-  try{const result=await api('/admin/api/accounts/import',{method:'POST',body:text});toast(`Import: ${result.added} added, ${result.updated} updated, ${result.skipped} skipped`);$('importJson').value='';await refreshAll()}catch(err){showError(err)}
+  const text=$('importJson').value.trim();if(!text){showError('请先粘贴账户 JSON');return}
+  try{const result=await api('/admin/api/accounts/import',{method:'POST',body:text});toast(`导入：新增 ${result.added}，更新 ${result.updated}，跳过 ${result.skipped}`);$('importJson').value='';await refreshAll()}catch(err){showError(err)}
 }
 async function exportAccounts(full){
-  if(full&&!confirm('Full backups contain raw access, refresh, and web session tokens. Continue?'))return;
+  if(full&&!confirm('完整备份包含原始 access、refresh 和 web session Token。确定继续吗？'))return;
   try{
     const response=await fetch('/admin/api/accounts/export?full='+(full?'true':'false'),{headers:{Authorization:'Bearer '+password()}});
-    if(!response.ok)throw new Error('Export failed with HTTP '+response.status);
+    if(!response.ok)throw new Error('导出失败，HTTP '+response.status);
     const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');
     a.href=url;a.download=full?'pi-codex-accounts-full-backup.json':'pi-codex-accounts-sanitized.json';a.click();URL.revokeObjectURL(url);
   }catch(err){showError(err)}
@@ -419,22 +420,22 @@ $('accounts').addEventListener('click',event=>{
 $('password')?.addEventListener('keydown',event=>{if(event.key==='Enter')savePassword()});
 document.documentElement.dataset.theme=localStorage.getItem('piCodexTheme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');
 
-function copyText(text){if(navigator.clipboard)navigator.clipboard.writeText(text);toast('Copied')}
-function endpointRow(label,url){return `<div class="inline"><code>${esc(url)}</code><button onclick="copyText('${esc(url)}')">Copy</button><span class="small">${esc(label)}</span></div>`}
+function copyText(text){if(navigator.clipboard)navigator.clipboard.writeText(text);toast('已复制')}
+function endpointRow(label,url){return `<div class="inline"><code>${esc(url)}</code><button onclick="copyText('${esc(url)}')">复制</button><span class="small">${esc(label)}</span></div>`}
 async function loadAccess(){
   try{
     const data=await api('/admin/api/client-config');
-    $('endpointList').innerHTML=endpointRow('OpenAI base URL',data.baseUrl)+endpointRow('Responses',data.responsesUrl)+endpointRow('Chat Completions',data.chatCompletionsUrl);
+    $('endpointList').innerHTML=endpointRow('OpenAI 基础 URL',data.baseUrl)+endpointRow('Responses',data.responsesUrl)+endpointRow('Chat Completions',data.chatCompletionsUrl);
     const keys=data.apiKeys||[];
     state.apiKeys=keys;
     $('apiKeyList').innerHTML=keys.map(k=>{
       const shown=state.keyVisible[k.id]?k.key:k.preview;
-      return `<div class="inline mono small"><span>${esc(shown)}</span><button onclick="toggleKeyVisibility('${esc(k.id)}')">${state.keyVisible[k.id]?'Hide':'Show'}</button><button onclick="copyApiKey('${esc(k.id)}')">Copy</button><button class="danger" ${keys.length<2?'disabled':''} onclick="deleteApiKey('${esc(k.id)}')">Delete</button></div>`;
-    }).join('')||'<div class="small">No downstream API key is configured.</div>';
-    $('adminPasswordState').textContent=data.adminPasswordEnabled?'admin password enabled':'admin password disabled';
+      return `<div class="inline mono small"><span>${esc(shown)}</span><button onclick="toggleKeyVisibility('${esc(k.id)}')">${state.keyVisible[k.id]?'隐藏':'显示'}</button><button onclick="copyApiKey('${esc(k.id)}')">复制</button><button class="danger" ${keys.length<2?'disabled':''} onclick="deleteApiKey('${esc(k.id)}')">删除</button></div>`;
+    }).join('')||'<div class="small">尚未配置下游 API Key。</div>';
+    $('adminPasswordState').textContent=data.adminPasswordEnabled?'管理密码已启用':'管理密码已禁用';
     $('adminPasswordState').className='badge '+(data.adminPasswordEnabled?'ok':'warn');
     $('disableAdminPassword').disabled=!data.allowClearAdminPassword;
-    $('envFilePath').textContent='Config env file: '+(data.envFile||'');
+    $('envFilePath').textContent='配置 env 文件：'+(data.envFile||'');
   }catch(err){showError(err)}
 }
 function toggleKeyVisibility(id){state.keyVisible[id]=!state.keyVisible[id];loadAccess()}
@@ -443,97 +444,97 @@ function copyGeneratedSecret(){if(state.generatedSecret)copyText(state.generated
 function showGeneratedSecret(label,value){
   state.generatedSecret=value;
   $('generatedPasswordBox').classList.remove('hidden');
-  $('generatedPasswordBox').innerHTML=esc(label)+': <code>'+esc(value)+'</code> <button onclick="copyGeneratedSecret()">Copy</button><div class="small">This secret is shown once in this notice. Save it now.</div>';
+  $('generatedPasswordBox').innerHTML=esc(label)+': <code>'+esc(value)+'</code> <button onclick="copyGeneratedSecret()">复制</button><div class="small">此密钥仅在此提示中显示一次，请立即保存。</div>';
 }
 async function generateApiKey(mode){
   try{
     const result=await api('/admin/api/client-config/keys/generate',{method:'POST',body:JSON.stringify({mode})});
-    if(result.generatedKey)showGeneratedSecret(mode==='replace'?'Rotated primary API key':'New API key',result.generatedKey);
-    toast('API key updated');await loadAccess();
+    if(result.generatedKey)showGeneratedSecret(mode==='replace'?'已轮换的主 API Key':'新 API Key',result.generatedKey);
+    toast('API Key 已更新');await loadAccess();
   }catch(err){showError(err)}
 }
 async function deleteApiKey(id){
-  if(!confirm('Delete this downstream API key?'))return;
-  try{await api('/admin/api/client-config/keys',{method:'DELETE',body:JSON.stringify({id})});toast('API key deleted');await loadAccess()}catch(err){showError(err)}
+  if(!confirm('确定删除此下游 API Key 吗？'))return;
+  try{await api('/admin/api/client-config/keys',{method:'DELETE',body:JSON.stringify({id})});toast('API Key 已删除');await loadAccess()}catch(err){showError(err)}
 }
 async function generateAdminPassword(){
   try{
     const result=await api('/admin/api/admin-password',{method:'POST',body:JSON.stringify({generate:true})});
-    if(result.password){sessionStorage.setItem('piCodexAdminPassword',result.password);showGeneratedSecret('Generated admin password',result.password)}
-    toast('Admin password enabled');await loadAccess();
+    if(result.password){sessionStorage.setItem('piCodexAdminPassword',result.password);showGeneratedSecret('生成的管理密码',result.password)}
+    toast('管理密码已启用');await loadAccess();
   }catch(err){showError(err)}
 }
 async function setCustomAdminPassword(){
   const password=$('customAdminPassword').value;
-  if(!password){showError('Enter a custom password first');return}
-  try{await api('/admin/api/admin-password',{method:'POST',body:JSON.stringify({password})});sessionStorage.setItem('piCodexAdminPassword',password);$('customAdminPassword').value='';toast('Admin password updated');await loadAccess()}catch(err){showError(err)}
+  if(!password){showError('请先输入自定义密码');return}
+  try{await api('/admin/api/admin-password',{method:'POST',body:JSON.stringify({password})});sessionStorage.setItem('piCodexAdminPassword',password);$('customAdminPassword').value='';toast('管理密码已更新');await loadAccess()}catch(err){showError(err)}
 }
 async function disableAdminPassword(){
-  if(!confirm('Disable admin password? This is allowed only for loopback listeners.'))return;
-  try{await api('/admin/api/admin-password',{method:'POST',body:JSON.stringify({password:''})});sessionStorage.removeItem('piCodexAdminPassword');toast('Admin password disabled');await loadAccess()}catch(err){showError(err)}
+  if(!confirm('确定禁用管理密码吗？仅回环监听地址允许此操作。'))return;
+  try{await api('/admin/api/admin-password',{method:'POST',body:JSON.stringify({password:''})});sessionStorage.removeItem('piCodexAdminPassword');toast('管理密码已禁用');await loadAccess()}catch(err){showError(err)}
 }
 
 function proxyOptions(selected){
-  return '<option value="">direct / custom only</option>'+((state.proxies.entries||[]).map(e=>`<option value="${esc(e.id)}" ${e.id===selected?'selected':''}>${esc(e.label||e.id)} · ${esc(e.url)}${e.accountCount?` · ${e.accountCount} bound`:''}</option>`).join(''));
+  return '<option value="">直连 / 仅自定义</option>'+((state.proxies.entries||[]).map(e=>`<option value="${esc(e.id)}" ${e.id===selected?'selected':''}>${esc(e.label||e.id)} · ${esc(e.url)}${e.accountCount?` · 已绑定 ${e.accountCount}`:''}</option>`).join(''));
 }
 function renderProxySelectors(){
   const oauthSelected=$('oauthProxyId').value, editSelected=$('editProxyId').value, subSelected=$('subscriptionFetchProxyId').value;
-  $('oauthProxyId').innerHTML=proxyOptions(oauthSelected).replace('direct / custom only','direct or custom');
-  $('editProxyId').innerHTML=proxyOptions(editSelected).replace('direct / custom only','no pool entry / custom');
+  $('oauthProxyId').innerHTML=proxyOptions(oauthSelected).replace('直连 / 仅自定义','直连或自定义');
+  $('editProxyId').innerHTML=proxyOptions(editSelected).replace('直连 / 仅自定义','无池条目 / 自定义');
   $('subscriptionFetchProxyId').innerHTML=proxyOptions(subSelected);
 }
 function unsupportedNotice(map){
   const entries=Object.entries(map||{}).filter(([,count])=>count>0);
   if(!entries.length)return '';
-  return 'Unsupported node types skipped: '+entries.map(([type,count])=>esc(type)+' × '+count).join(', ');
+  return '已跳过不支持的节点类型：'+entries.map(([type,count])=>esc(type)+' × '+count).join(', ');
 }
 async function loadProxies(){
   try{
     const data=await api('/admin/api/proxies');
     state.proxies=data;
-    $('proxySummary').innerHTML=`<span class="badge">Total IPs ${(data.entries||[]).length}</span><span class="badge ok">healthy ${(data.entries||[]).filter(e=>e.lastProbeOk).length}</span><span class="badge warn">shared ${data.sharedProxyCount||0}</span><span class="badge">direct accounts ${data.directCount||0}</span>`;
-    $('subscriptionList').innerHTML=(data.subscriptions||[]).map(sub=>`<div class="card" style="padding:10px;box-shadow:none"><div class="inline"><b>${esc(sub.name||sub.id)}</b><span class="small mono">${esc(sub.url)}</span><span class="badge ${sub.lastError?'bad':'ok'}">${sub.lastError?'error':'saved'}</span></div><div class="small">added ${sub.lastAdded||0}, updated ${sub.lastUpdated||0}, total ${sub.lastTotal||0}, skipped/unsupported ${sub.lastSkipped||0}${sub.lastError?' · '+esc(sub.lastError):''}</div>${unsupportedNotice(sub.lastUnsupportedSchemes)?'<div class="small" style="color:var(--warn)">'+unsupportedNotice(sub.lastUnsupportedSchemes)+'</div>':''}<div class="inline"><button onclick="syncSubscription('${esc(sub.id)}')">Sync</button><button class="danger" onclick="deleteSubscription('${esc(sub.id)}')">Delete</button></div></div>`).join('')||'<div class="small">No subscriptions saved.</div>';
+    $('proxySummary').innerHTML=`<span class="badge">IP 总数 ${(data.entries||[]).length}</span><span class="badge ok">健康 ${(data.entries||[]).filter(e=>e.lastProbeOk).length}</span><span class="badge warn">共享 ${data.sharedProxyCount||0}</span><span class="badge">直连账户 ${data.directCount||0}</span>`;
+    $('subscriptionList').innerHTML=(data.subscriptions||[]).map(sub=>`<div class="card" style="padding:10px;box-shadow:none"><div class="inline"><b>${esc(sub.name||sub.id)}</b><span class="small mono">${esc(sub.url)}</span><span class="badge ${sub.lastError?'bad':'ok'}">${sub.lastError?'错误':'已保存'}</span></div><div class="small">新增 ${sub.lastAdded||0}，更新 ${sub.lastUpdated||0}，总计 ${sub.lastTotal||0}，跳过/不支持 ${sub.lastSkipped||0}${sub.lastError?' · '+esc(sub.lastError):''}</div>${unsupportedNotice(sub.lastUnsupportedSchemes)?'<div class="small" style="color:var(--warn)">'+unsupportedNotice(sub.lastUnsupportedSchemes)+'</div>':''}<div class="inline"><button onclick="syncSubscription('${esc(sub.id)}')">同步</button><button class="danger" onclick="deleteSubscription('${esc(sub.id)}')">删除</button></div></div>`).join('')||'<div class="small">暂无保存的订阅。</div>';
     $('proxyRows').innerHTML=(data.entries||[]).map(e=>{
-      const probe=e.lastProbeOk?`<span class="badge ok">${esc(e.lastExitIP||'ok')} · ${e.lastLatencyMS||e.lastLatencyMs||0}ms</span>`:(e.lastError?`<span class="badge bad" title="${esc(e.lastError)}">failed</span>`:'<span class="badge">unprobed</span>');
+      const probe=e.lastProbeOk?`<span class="badge ok">${esc(e.lastExitIP||'ok')} · ${e.lastLatencyMS||e.lastLatencyMs||0}ms</span>`:(e.lastError?`<span class="badge bad" title="${esc(e.lastError)}">失败</span>`:'<span class="badge">未探测</span>');
       const accounts=(e.accounts||[]).map(a=>esc(a.label||a.email||a.id)).join(', ')||'—';
-      return `<tr><td><b>${esc(e.label||e.id)}</b><div class="small mono">${esc(e.id)}</div></td><td class="small mono">${esc(e.url)}</td><td>${esc(e.source||'manual')}</td><td>${probe}</td><td>${accounts}${(e.accountCount||0)>1?' <span class="badge warn">SHARED</span>':''}</td><td><div class="actions"><button onclick="probeProxy('${esc(e.id)}')">Probe</button><button class="danger" onclick="deleteProxy('${esc(e.id)}')">Delete</button></div></td></tr>`;
-    }).join('')||'<tr><td colspan="6" class="small">No candidate IPs yet. Import proxies or add a subscription.</td></tr>';
+      return `<tr><td><b>${esc(e.label||e.id)}</b><div class="small mono">${esc(e.id)}</div></td><td class="small mono">${esc(e.url)}</td><td>${esc(e.source||'手动')}</td><td>${probe}</td><td>${accounts}${(e.accountCount||0)>1?' <span class="badge warn">共享</span>':''}</td><td><div class="actions"><button onclick="probeProxy('${esc(e.id)}')">探测</button><button class="danger" onclick="deleteProxy('${esc(e.id)}')">删除</button></div></td></tr>`;
+    }).join('')||'<tr><td colspan="6" class="small">暂无候选 IP。请导入代理或添加订阅。</td></tr>';
     renderProxySelectors();
     renderAccounts();
   }catch(err){showError(err)}
 }
 async function addSubscription(){
   const url=$('subscriptionUrl').value.trim();
-  if(!url){showError('Enter a subscription URL first');return}
+  if(!url){showError('请先输入订阅 URL');return}
   const payload={name:$('subscriptionName').value,url,defaultScheme:$('subscriptionScheme').value,replaceOnSync:$('subscriptionReplace').checked,syncNow:true};
   if($('subscriptionFetchProxyId').value)payload.fetchProxyId=$('subscriptionFetchProxyId').value;
   if($('subscriptionFetchProxy').value.trim())payload.fetchProxy=$('subscriptionFetchProxy').value.trim();
   try{
     const result=await api('/admin/api/proxies/subscriptions',{method:'POST',body:JSON.stringify(payload)});
-    if(result.syncError)showError('Subscription saved, but initial sync failed: '+result.syncError);else toast('Subscription synced');
+    if(result.syncError)showError('订阅已保存，但首次同步失败：'+result.syncError);else toast('订阅已同步');
     $('subscriptionUrl').value='';await loadProxies();
   }catch(err){showError(err)}
 }
-async function syncSubscription(id){try{const result=await api('/admin/api/proxies/subscriptions/'+encodeURIComponent(id)+'/sync',{method:'POST',body:'{}'});toast(result.error?('Sync failed: '+result.error):'Subscription synced');await loadProxies()}catch(err){showError(err)}}
-async function deleteSubscription(id){if(!confirm('Delete this subscription? Pool entries are kept unless removed separately.'))return;try{await api('/admin/api/proxies/subscriptions/'+encodeURIComponent(id),{method:'DELETE'});toast('Subscription deleted');await loadProxies()}catch(err){showError(err)}}
+async function syncSubscription(id){try{const result=await api('/admin/api/proxies/subscriptions/'+encodeURIComponent(id)+'/sync',{method:'POST',body:'{}'});toast(result.error?('同步失败：'+result.error):'Subscription synced');await loadProxies()}catch(err){showError(err)}}
+async function deleteSubscription(id){if(!confirm('确定删除此订阅吗？池内条目会保留，需单独移除。'))return;try{await api('/admin/api/proxies/subscriptions/'+encodeURIComponent(id),{method:'DELETE'});toast('订阅已删除');await loadProxies()}catch(err){showError(err)}}
 async function importProxyBatch(){
   const text=$('proxyImportText').value.trim();
-  if(!text){showError('Paste proxy data first');return}
+  if(!text){showError('请先粘贴代理数据');return}
   try{
     const result=await api('/admin/api/proxies/import',{method:'POST',body:JSON.stringify({text,defaultScheme:$('proxyImportScheme').value})});
     const notice=unsupportedNotice(result.unsupportedSchemes);
     $('proxyNotice').classList.toggle('hidden',!notice);$('proxyNotice').innerHTML=notice;
-    toast(`Import: ${result.added} added, ${result.updated} updated, ${result.skipped} skipped`);$('proxyImportText').value='';await loadProxies();
+    toast(`导入：新增 ${result.added}，更新 ${result.updated}，跳过 ${result.skipped}`);$('proxyImportText').value='';await loadProxies();
   }catch(err){showError(err)}
 }
-async function probeProxy(id){try{await api('/admin/api/proxies/probe',{method:'POST',body:JSON.stringify({id,compare:true})});toast('Probe complete');await loadProxies()}catch(err){showError(err)}}
-async function probeAllProxies(){try{const result=await api('/admin/api/proxies/probe',{method:'POST',body:JSON.stringify({all:true})});toast(`Probe complete: ${result.healthy} healthy, ${result.failed} failed`);await loadProxies()}catch(err){showError(err)}}
-async function deleteProxy(id){if(!confirm('Delete this candidate IP? Accounts already bound to it keep their configured proxy.'))return;try{await api('/admin/api/proxies/'+encodeURIComponent(id),{method:'DELETE'});toast('Proxy deleted');await loadProxies()}catch(err){showError(err)}}
-async function clearFailedProxies(){try{const result=await api('/admin/api/proxies/clear',{method:'POST',body:JSON.stringify({onlyFailed:true})});toast('Removed '+result.removed+' failed proxies');await loadProxies()}catch(err){showError(err)}}
+async function probeProxy(id){try{await api('/admin/api/proxies/probe',{method:'POST',body:JSON.stringify({id,compare:true})});toast('探测完成');await loadProxies()}catch(err){showError(err)}}
+async function probeAllProxies(){try{const result=await api('/admin/api/proxies/probe',{method:'POST',body:JSON.stringify({all:true})});toast(`探测完成：${result.healthy} 健康，${result.failed} 失败`);await loadProxies()}catch(err){showError(err)}}
+async function deleteProxy(id){if(!confirm('确定删除此候选 IP 吗？已绑定它的账户仍保留其配置的代理。'))return;try{await api('/admin/api/proxies/'+encodeURIComponent(id),{method:'DELETE'});toast('代理已删除');await loadProxies()}catch(err){showError(err)}}
+async function clearFailedProxies(){try{const result=await api('/admin/api/proxies/clear',{method:'POST',body:JSON.stringify({onlyFailed:true})});toast('已移除 '+result.removed+' 个失败代理');await loadProxies()}catch(err){showError(err)}}
 async function autoAssignProxies(){
   try{
     const result=await api('/admin/api/proxies/assign',{method:'POST',body:JSON.stringify({mode:'distinct',onlyUnassigned:$('assignOnlyUnassigned').checked,allowReuse:$('assignAllowReuse').checked})});
-    toast('Assigned '+result.assigned+' accounts'+(result.warning?'; '+result.warning:''));await refreshAll();await loadProxies();
+    toast('已为 '+result.assigned+' 个账户分配'+(result.warning?'；'+result.warning:''));await refreshAll();await loadProxies();
   }catch(err){showError(err)}
 }
 

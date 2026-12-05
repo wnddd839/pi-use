@@ -116,7 +116,7 @@ func TestPhase2DashboardContainsRequiredControls(t *testing.T) {
 		`toggleKeyVisibility`, `copyApiKey`, `deleteApiKey`, `generateAdminPassword`, `setCustomAdminPassword`, `disableAdminPassword`, `envFilePath`,
 		`id="proxyCard"`, `subscriptionUrl`, `subscriptionFetchProxyId`, `proxyImportText`, `unsupportedNotice`,
 		`probeAllProxies`, `autoAssignProxies`, `assignOnlyUnassigned`, `assignAllowReuse`, `clearFailedProxies`,
-		`oauthProxyId`, `editProxyId`, `patch.proxyId`, `payload.proxyId`, `checkip`, `SHARED`,
+		`oauthProxyId`, `editProxyId`, `patch.proxyId`, `payload.proxyId`, `checkip`, `共享`,
 	} {
 		if !strings.Contains(html, needle) {
 			t.Fatalf("dashboard missing %q", needle)
