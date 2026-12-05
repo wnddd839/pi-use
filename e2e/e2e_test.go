@@ -1,0 +1,1046 @@
+// Package e2e black-box-tests the real pi-codex binary against a fake
+// upstream that records every request. Each test boots an isolated gateway
+// process with its own state/env files and random ports.
+package e2e
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+var binaryPath string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "pi-codex-e2e-build")
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	binaryPath = filepath.Join(dir, "pi-codex.exe")
+	build := exec.Command("go", "build", "-o", binaryPath, "./cmd/pi-codex")
+	build.Dir = ".."
+	if out, err := build.CombinedOutput(); err != nil {
+		panic(fmt.Sprintf("build failed: %v\n%s", err, out))
+	}
+	os.Exit(m.Run())
+}
+
+// ---------- fake upstream ----------
+
+type recordedRequest struct {
+	Method  string
+	Path    string
+	Auth    string
+	Headers map[string]string
+	Body    map[string]any
+	Raw     string
+}
+
+type fakeUpstream struct {
+	t          *testing.T
+	server     *httptest.Server
+	mu         sync.Mutex
+	requests   []recordedRequest
+	failModels bool
+	modelsBody string
+}
+
+func newFakeUpstream(t *testing.T) *fakeUpstream {
+	t.Helper()
+	f := &fakeUpstream{t: t}
+	f.modelsBody = `{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT 6.2 Sol","visibility":"list"},{"slug":"gpt-internal","display_name":"Internal","visibility":"hidden"},{"slug":"gpt-5.5","display_name":"GPT 5.5","visibility":"list"}]}`
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		f.record(r, nil, "")
+		if f.failModels {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"boom"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, f.modelsBody)
+	})
+	mux.HandleFunc("/v1/responses", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		f.record(r, body, string(raw))
+		auth := r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(auth, "tok-quota"):
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = fmt.Fprint(w, `{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"usage limit"}}`)
+			return
+		case strings.Contains(auth, "tok-ineligible"):
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `{"error":{"code":"subscription_sharing_user_not_eligible","message":"not eligible"}}`)
+			return
+		}
+		serveResponsesStream(w, body)
+	})
+	f.server = httptest.NewServer(mux)
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *fakeUpstream) record(r *http.Request, body map[string]any, raw string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, recordedRequest{
+		Method: r.Method,
+		Path:   r.URL.Path,
+		Auth:   r.Header.Get("Authorization"),
+		Headers: map[string]string{
+			"session-id":          r.Header.Get("session-id"),
+			"x-client-request-id": r.Header.Get("x-client-request-id"),
+			"OpenAI-Organization": r.Header.Get("OpenAI-Organization"),
+			"OpenAI-Project":      r.Header.Get("OpenAI-Project"),
+		},
+		Body: body,
+		Raw:  raw,
+	})
+}
+
+func (f *fakeUpstream) responsesRequests() []recordedRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []recordedRequest
+	for _, r := range f.requests {
+		if r.Path == "/v1/responses" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (f *fakeUpstream) mark() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.requests)
+}
+
+func (f *fakeUpstream) since(mark int) []recordedRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]recordedRequest(nil), f.requests[mark:]...)
+}
+
+func serveResponsesStream(w http.ResponseWriter, body map[string]any) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	fl, _ := w.(http.Flusher)
+	send := func(event string, data any) {
+		b, _ := json.Marshal(data)
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
+		if fl != nil {
+			fl.Flush()
+		}
+	}
+	mkresp := func(status string, output []any, usage any) map[string]any {
+		return map[string]any{"id": "resp_fake", "object": "response", "status": status, "model": "gpt-5.1", "output": output, "usage": usage}
+	}
+	send("response.created", map[string]any{"type": "response.created", "response": mkresp("in_progress", nil, nil)})
+	if inputWantsTool(body) {
+		item := map[string]any{"id": "fc_1", "type": "function_call", "call_id": "call_abc", "name": "get_weather", "arguments": "", "status": "in_progress"}
+		send("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": 0, "item": item})
+		send("response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 0, "delta": `{"location":"Paris"}`})
+		send("response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "item_id": "fc_1", "output_index": 0, "arguments": `{"location":"Paris"}`})
+		doneItem := map[string]any{"id": "fc_1", "type": "function_call", "call_id": "call_abc", "name": "get_weather", "arguments": `{"location":"Paris"}`, "status": "completed"}
+		send("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": 0, "item": doneItem})
+		usage := map[string]any{"input_tokens": 20, "output_tokens": 10, "total_tokens": 30}
+		send("response.completed", map[string]any{"type": "response.completed", "response": mkresp("completed", []any{doneItem}, usage)})
+		return
+	}
+	item := map[string]any{"id": "msg_1", "type": "message", "status": "in_progress", "role": "assistant", "content": []any{}}
+	send("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": 0, "item": item})
+	send("response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_1", "output_index": 0, "content_index": 0, "part": map[string]any{"type": "output_text", "text": ""}})
+	full := "Hello from fake upstream!"
+	for _, d := range []string{"Hello", " from", " fake", " upstream!"} {
+		send("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": d})
+	}
+	send("response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": full})
+	doneItem := map[string]any{"id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": full}}}
+	send("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": 0, "item": doneItem})
+	usage := map[string]any{"input_tokens": 12, "output_tokens": 9, "total_tokens": 21}
+	send("response.completed", map[string]any{"type": "response.completed", "response": mkresp("completed", []any{doneItem}, usage)})
+}
+
+func inputWantsTool(body map[string]any) bool {
+	raw, _ := json.Marshal(body["input"])
+	return strings.Contains(string(raw), "TOOL")
+}
+
+// ---------- gateway process harness ----------
+
+type gateway struct {
+	t    *testing.T
+	fake *fakeUpstream
+	base string
+	cmd  *exec.Cmd
+	key  string
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	_ = listener.Close()
+	return port
+}
+
+func startGateway(t *testing.T, fake *fakeUpstream) *gateway {
+	t.Helper()
+	dir := t.TempDir()
+	listenPort := freePort(t)
+	callbackPort := freePort(t)
+	g := &gateway{
+		t:    t,
+		fake: fake,
+		base: fmt.Sprintf("http://127.0.0.1:%d", listenPort),
+		key:  "test-key",
+	}
+	g.cmd = exec.Command(binaryPath)
+	g.cmd.Env = append(os.Environ(),
+		"PI_CODEX_ENV_FILE="+filepath.Join(dir, "pi.env"),
+		"PI_CODEX_STATE_FILE="+filepath.Join(dir, "state", "state.json"),
+		fmt.Sprintf("PI_CODEX_LISTEN_ADDR=127.0.0.1:%d", listenPort),
+		fmt.Sprintf("PI_CODEX_OAUTH_CALLBACK_ADDR=127.0.0.1:%d", callbackPort),
+		"PI_CODEX_UPSTREAM_BASE_URL="+fake.server.URL+"/v1",
+		"PI_CODEX_API_KEYS=test-key",
+		"PI_CODEX_MODELS_CACHE_TTL=1s",
+	)
+	if testing.Verbose() {
+		g.cmd.Stdout = os.Stderr
+		g.cmd.Stderr = os.Stderr
+	}
+	if err := g.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = g.cmd.Process.Kill()
+		_ = g.cmd.Wait()
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(g.base + "/health")
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == 200 {
+				return g
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("gateway did not become healthy")
+	return nil
+}
+
+func (g *gateway) importAccounts(t *testing.T, accounts ...map[string]any) {
+	t.Helper()
+	payload, _ := json.Marshal(map[string]any{"accounts": accounts})
+	req, _ := http.NewRequest("POST", g.base+"/admin/api/accounts/import", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("import failed: %d %s", resp.StatusCode, body)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	if int(result["added"].(float64)) != len(accounts) {
+		t.Fatalf("import added=%v want %d: %s", result["added"], len(accounts), body)
+	}
+}
+
+func account(label, token string) map[string]any {
+	return map[string]any{
+		"label":          label,
+		"email":          label + "@example.com",
+		"sub":            "sub-" + label,
+		"clientId":       "cid",
+		"accessToken":    token,
+		"refreshToken":   "rt-" + token,
+		"tokenExpiresAt": "2099-01-01T00:00:00Z",
+		"enabled":        true,
+	}
+}
+
+func (g *gateway) post(t *testing.T, path string, payload any, headers map[string]string) (int, []byte, http.Header) {
+	t.Helper()
+	raw, _ := json.Marshal(payload)
+	req, _ := http.NewRequest("POST", g.base+path, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+g.key)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, body, resp.Header
+}
+
+type sseEvent struct {
+	event, data string
+}
+
+func (g *gateway) postSSE(t *testing.T, path string, payload any, headers map[string]string) ([]sseEvent, int) {
+	t.Helper()
+	raw, _ := json.Marshal(payload)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", g.base+path, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+g.key)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var events []sseEvent
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 1<<20), 1<<20)
+	var cur sseEvent
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if cur.event != "" || cur.data != "" {
+				events = append(events, cur)
+				cur = sseEvent{}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "event: ") {
+			cur.event = strings.TrimPrefix(line, "event: ")
+		} else if strings.HasPrefix(line, "data: ") {
+			if cur.data != "" {
+				cur.data += "\n"
+			}
+			cur.data += strings.TrimPrefix(line, "data: ")
+		}
+	}
+	if cur.event != "" || cur.data != "" {
+		events = append(events, cur)
+	}
+	return events, resp.StatusCode
+}
+
+func (g *gateway) adminAccounts(t *testing.T) []map[string]any {
+	t.Helper()
+	resp, err := http.Get(g.base + "/admin/api/accounts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var decoded struct {
+		Accounts []map[string]any `json:"accounts"`
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("admin accounts decode: %v: %s", err, body)
+	}
+	return decoded.Accounts
+}
+
+func tokOf(auth string) string {
+	for _, tok := range []string{"tok-quota", "tok-ineligible", "tok-ok", "tok-ok2"} {
+		if strings.Contains(auth, tok) {
+			return tok
+		}
+	}
+	return auth
+}
+
+// ---------- scenarios ----------
+
+func TestResponsesStreamAndNonStream(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"))
+
+	events, status := g.postSSE(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "hello", "stream": true}, nil)
+	if status != 200 {
+		t.Fatalf("stream status=%d", status)
+	}
+	var types []string
+	for _, e := range events {
+		types = append(types, e.event)
+	}
+	if len(types) == 0 || types[0] != "response.created" || types[len(types)-1] != "response.completed" {
+		t.Fatalf("SSE sequence wrong: %v", types)
+	}
+	hasDelta := false
+	for _, typ := range types {
+		if typ == "response.output_text.delta" {
+			hasDelta = true
+		}
+	}
+	if !hasDelta {
+		t.Fatalf("no output_text.delta in %v", types)
+	}
+
+	status, body, _ := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "hello", "stream": false}, nil)
+	if status != 200 {
+		t.Fatalf("non-stream status=%d body=%s", status, body)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	text := extractOutputText(decoded)
+	if text != "Hello from fake upstream!" {
+		t.Fatalf("aggregated text=%q", text)
+	}
+	usage, _ := decoded["usage"].(map[string]any)
+	if usage["output_tokens"].(float64) != 9 {
+		t.Fatalf("usage wrong: %v", usage)
+	}
+}
+
+func TestChatCompletions(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"))
+	messages := []any{map[string]any{"role": "user", "content": "hello"}}
+
+	status, body, _ := g.post(t, "/v1/chat/completions", map[string]any{"model": "gpt-5.1", "messages": messages, "stream": false}, nil)
+	if status != 200 {
+		t.Fatalf("chat status=%d body=%s", status, body)
+	}
+	var chat map[string]any
+	if err := json.Unmarshal(body, &chat); err != nil {
+		t.Fatal(err)
+	}
+	if chat["object"] != "chat.completion" {
+		t.Fatalf("object=%v", chat["object"])
+	}
+	content := chat["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["content"]
+	if content != "Hello from fake upstream!" {
+		t.Fatalf("content=%v", content)
+	}
+	if chat["usage"] == nil {
+		t.Fatal("non-stream chat missing usage")
+	}
+
+	// streaming default: usage chunk expected
+	events, status := g.postSSE(t, "/v1/chat/completions", map[string]any{"model": "gpt-5.1", "messages": messages, "stream": true}, nil)
+	if status != 200 {
+		t.Fatalf("chat stream status=%d", status)
+	}
+	chunkShape, usageChunk, doneSeen := false, false, false
+	for _, e := range events {
+		if strings.TrimSpace(e.data) == "[DONE]" {
+			doneSeen = true
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(e.data), &m) == nil {
+			if m["object"] == "chat.completion.chunk" {
+				chunkShape = true
+			}
+			if m["usage"] != nil {
+				usageChunk = true
+			}
+		}
+	}
+	if !chunkShape || !usageChunk || !doneSeen {
+		t.Fatalf("stream chunks wrong: shape=%v usage=%v done=%v", chunkShape, usageChunk, doneSeen)
+	}
+
+	// include_usage:false suppresses the usage chunk
+	events, _ = g.postSSE(t, "/v1/chat/completions", map[string]any{"model": "gpt-5.1", "messages": messages, "stream": true, "stream_options": map[string]any{"include_usage": false}}, nil)
+	for _, e := range events {
+		var m map[string]any
+		if json.Unmarshal([]byte(e.data), &m) == nil && m["usage"] != nil {
+			t.Fatal("usage chunk emitted despite include_usage:false")
+		}
+	}
+
+	// tools in both shapes
+	tools := []any{map[string]any{"type": "function", "function": map[string]any{"name": "get_weather", "parameters": map[string]any{"type": "object"}}}}
+	toolMessages := []any{map[string]any{"role": "user", "content": "TOOL please"}}
+	status, body, _ = g.post(t, "/v1/chat/completions", map[string]any{"model": "gpt-5.1", "messages": toolMessages, "tools": tools, "stream": false}, nil)
+	if status != 200 {
+		t.Fatalf("tools status=%d body=%s", status, body)
+	}
+	var toolChat map[string]any
+	if err := json.Unmarshal(body, &toolChat); err != nil {
+		t.Fatalf("tool chat decode: %v: %s", err, body)
+	}
+	toolCalls := toolChat["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["tool_calls"]
+	if toolCalls == nil || len(toolCalls.([]any)) == 0 {
+		t.Fatalf("non-stream tool_calls missing: %s", body)
+	}
+	first := toolCalls.([]any)[0].(map[string]any)
+	if first["id"] != "call_abc" || first["function"].(map[string]any)["name"] != "get_weather" {
+		t.Fatalf("tool call wrong: %v", first)
+	}
+
+	events, _ = g.postSSE(t, "/v1/chat/completions", map[string]any{"model": "gpt-5.1", "messages": toolMessages, "tools": tools, "stream": true}, nil)
+	streamHasTool, streamHasIndex := false, false
+	for _, e := range events {
+		var m map[string]any
+		if json.Unmarshal([]byte(e.data), &m) != nil {
+			continue
+		}
+		for _, ch := range m["choices"].([]any) {
+			delta, _ := ch.(map[string]any)["delta"].(map[string]any)
+			for _, tc := range asArray(delta["tool_calls"]) {
+				streamHasTool = true
+				if _, has := tc.(map[string]any)["index"]; has {
+					streamHasIndex = true
+				}
+			}
+		}
+	}
+	if !streamHasTool || !streamHasIndex {
+		t.Fatalf("stream tool_calls wrong: tool=%v index=%v", streamHasTool, streamHasIndex)
+	}
+}
+
+func TestFailover429(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("quota", "tok-quota"), account("ok", "tok-ok"))
+	mark := fake.mark()
+	for i := 0; i < 3; i++ {
+		status, body, _ := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "x", "stream": false}, nil)
+		if status != 200 {
+			t.Fatalf("failover request %d status=%d body=%s", i, status, body)
+		}
+	}
+	var tokens []string
+	for _, r := range fake.since(mark) {
+		if r.Path == "/v1/responses" {
+			tokens = append(tokens, tokOf(r.Auth))
+		}
+	}
+	sawQuota, sawOk := false, false
+	for _, tok := range tokens {
+		if tok == "tok-quota" {
+			sawQuota = true
+		}
+		if tok == "tok-ok" {
+			sawOk = true
+		}
+	}
+	if !sawQuota || !sawOk {
+		t.Fatalf("expected both accounts upstream, got %v", tokens)
+	}
+	// the quota account must show a cooldown in admin
+	for _, a := range g.adminAccounts(t) {
+		if a["label"] == "quota" {
+			until, _ := a["upstreamCooldownUntil"].(string)
+			if until == "" || strings.HasPrefix(until, "0001-") {
+				t.Fatalf("quota account not cooling: %v", a)
+			}
+		}
+	}
+}
+
+func TestUpstreamHygiene(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"))
+	payload := map[string]any{
+		"model": "gpt-5.1", "input": "plain string input", "stream": false, "store": true,
+		"temperature": 0.5, "max_output_tokens": 50, "prompt_cache_retention": "24h",
+		"top_p": 0.9, "truncation": "auto", "user": "u", "metadata": map[string]any{"k": "v"},
+		"background": true, "conversation": "c", "max_tool_calls": 2, "moderation": "m",
+		"multi_agent": true, "prompt": "p", "safety_identifier": "s", "top_logprobs": 3,
+		"previous_response_id": "resp_x",
+	}
+	g.post(t, "/v1/responses", payload, map[string]string{"X-Pi-Codex-Session": "sess-1"})
+	requests := fake.responsesRequests()
+	if len(requests) == 0 {
+		t.Fatal("no upstream request recorded")
+	}
+	upstream := requests[len(requests)-1]
+	body := upstream.Body
+	if body["stream"] != true || body["store"] != false {
+		t.Fatalf("stream/store not forced: %v %v", body["stream"], body["store"])
+	}
+	for _, field := range []string{"temperature", "max_output_tokens", "prompt_cache_retention", "top_p", "truncation", "user", "metadata", "background", "conversation", "max_tool_calls", "moderation", "multi_agent", "prompt", "safety_identifier", "top_logprobs", "previous_response_id", "prompt_cache_options"} {
+		if _, present := body[field]; present {
+			t.Fatalf("unsupported field %s not stripped: %s", field, upstream.Raw)
+		}
+	}
+	// string input must become an array of messages
+	input, ok := body["input"].([]any)
+	if !ok || len(input) != 1 {
+		t.Fatalf("string input not converted to array: %s", upstream.Raw)
+	}
+	item := input[0].(map[string]any)
+	if item["role"] != "user" || item["content"] != "plain string input" {
+		t.Fatalf("converted input wrong: %v", item)
+	}
+	// headers
+	if upstream.Headers["OpenAI-Organization"] != "" || upstream.Headers["OpenAI-Project"] != "" {
+		t.Fatal("org/project headers leaked")
+	}
+	if !strings.Contains(upstream.Auth, "tok-ok") {
+		t.Fatalf("auth missing: %q", upstream.Auth)
+	}
+	if upstream.Headers["session-id"] == "" || upstream.Headers["x-client-request-id"] == "" {
+		t.Fatalf("affinity headers missing: %v", upstream.Headers)
+	}
+
+	// system role rewritten to developer for array input
+	g.post(t, "/v1/responses", map[string]any{
+		"model": "gpt-5.1", "stream": false,
+		"input": []any{
+			map[string]any{"type": "message", "role": "system", "content": "be terse"},
+			map[string]any{"type": "message", "role": "user", "content": "hi"},
+		},
+	}, nil)
+	requests = fake.responsesRequests()
+	upstream = requests[len(requests)-1]
+	items := upstream.Body["input"].([]any)
+	if items[0].(map[string]any)["role"] != "developer" {
+		t.Fatalf("system role not rewritten: %s", upstream.Raw)
+	}
+	if items[1].(map[string]any)["role"] != "user" {
+		t.Fatalf("user role mangled: %s", upstream.Raw)
+	}
+}
+
+func TestAuthEnforcement(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"))
+	raw, _ := json.Marshal(map[string]any{"model": "gpt-5.1", "input": "hi"})
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{"no key", ""},
+		{"wrong key", "wrong"},
+	} {
+		req, _ := http.NewRequest("POST", g.base+"/v1/responses", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		if tc.key != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.key)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Fatalf("%s: status=%d want 401", tc.name, resp.StatusCode)
+		}
+	}
+	for _, path := range []string{"/health", "/readyz"} {
+		resp, err := http.Get(g.base + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s status=%d body=%s", path, resp.StatusCode, body)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(body, &decoded); err != nil {
+			t.Fatalf("%s not json: %s", path, body)
+		}
+	}
+}
+
+func TestModelsConversionAndFallback(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"))
+	resp, err := getWithKey(g.base+"/v1/models", g.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("models not json: %s", body)
+	}
+	if decoded["object"] != "list" {
+		t.Fatalf("object=%v body=%s", decoded["object"], body)
+	}
+	var ids []string
+	names := map[string]string{}
+	for _, entry := range decoded["data"].([]any) {
+		m := entry.(map[string]any)
+		ids = append(ids, m["id"].(string))
+		if dn, ok := m["display_name"].(string); ok {
+			names[m["id"].(string)] = dn
+		}
+		if m["object"] != "model" || m["owned_by"] != "openai" {
+			t.Fatalf("entry shape wrong: %v", m)
+		}
+	}
+	if len(ids) != 2 || ids[0] != "gpt-6.2-sol" || ids[1] != "gpt-5.5" {
+		t.Fatalf("visibility filter/order wrong: %v", ids)
+	}
+	if names["gpt-6.2-sol"] != "GPT 6.2 Sol" {
+		t.Fatalf("display_name missing: %v", names)
+	}
+
+	// upstream failure -> curated fallback, still 200
+	fake.failModels = true
+	time.Sleep(1100 * time.Millisecond) // cache TTL is 1s in tests
+	resp, err = getWithKey(g.base+"/v1/models?fresh=1", g.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("fallback status=%d", resp.StatusCode)
+	}
+	var fallback map[string]any
+	if err := json.Unmarshal(body, &fallback); err != nil {
+		t.Fatalf("fallback decode: %v: %s", err, body)
+	}
+	var fallbackIDs []string
+	for _, entry := range fallback["data"].([]any) {
+		fallbackIDs = append(fallbackIDs, entry.(map[string]any)["id"].(string))
+	}
+	if len(fallbackIDs) == 0 || fallbackIDs[0] != "gpt-6.2-sol" {
+		t.Fatalf("fallback list wrong: %v", fallbackIDs)
+	}
+	want := []string{"gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex"}
+	if len(fallbackIDs) != len(want) {
+		t.Fatalf("fallback ids=%v want %v", fallbackIDs, want)
+	}
+	for i := range want {
+		if fallbackIDs[i] != want[i] {
+			t.Fatalf("fallback ids=%v want %v", fallbackIDs, want)
+		}
+	}
+	fake.failModels = false
+}
+
+func TestModelsFailureDoesNotCooldownAccount(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"))
+	fake.failModels = true
+	resp, err := getWithKey(g.base+"/v1/models", g.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	fake.failModels = false
+	// the single account must still serve responses traffic immediately
+	status, body, _ := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "still alive", "stream": false}, nil)
+	if status != 200 {
+		t.Fatalf("responses after models failure status=%d body=%s", status, body)
+	}
+	for _, a := range g.adminAccounts(t) {
+		until, _ := a["upstreamCooldownUntil"].(string)
+		if until != "" && !strings.HasPrefix(until, "0001-") {
+			t.Fatalf("account cooled down by models failure: %v", a)
+		}
+	}
+}
+
+func TestSessionAffinity(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"), account("ok2", "tok-ok2"))
+	mark := fake.mark()
+	headers := map[string]string{"X-Pi-Codex-Session": "affinity-test"}
+	for i := 0; i < 2; i++ {
+		status, _, _ := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "x", "stream": false}, headers)
+		if status != 200 {
+			t.Fatalf("affinity request status=%d", status)
+		}
+	}
+	distinct := map[string]bool{}
+	count := 0
+	for _, r := range fake.since(mark) {
+		if r.Path == "/v1/responses" {
+			distinct[tokOf(r.Auth)] = true
+			count++
+		}
+	}
+	if count < 2 || len(distinct) != 1 {
+		t.Fatalf("session not pinned: distinct=%v count=%d", distinct, count)
+	}
+}
+
+func TestIneligibleAccountFailsOver(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("bad", "tok-ineligible"), account("ok", "tok-ok"))
+	// LRU ordering between two never-used accounts is random, but after one
+	// priming request the bad account is guaranteed to be the least-recently
+	// used, so across two requests it must be hit and fail over exactly once.
+	mark := fake.mark()
+	for i := 0; i < 2; i++ {
+		status, body, _ := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "x", "stream": false}, nil)
+		if status != 200 {
+			t.Fatalf("request %d status=%d body=%s", i, status, body)
+		}
+	}
+	sawBad := false
+	for _, r := range fake.since(mark) {
+		if r.Path == "/v1/responses" && tokOf(r.Auth) == "tok-ineligible" {
+			sawBad = true
+		}
+	}
+	if !sawBad {
+		t.Fatal("expected the ineligible account to be tried across the requests")
+	}
+	for _, a := range g.adminAccounts(t) {
+		if a["label"] == "bad" {
+			untilStr, _ := a["upstreamCooldownUntil"].(string)
+			until, err := time.Parse(time.RFC3339Nano, untilStr)
+			if err != nil {
+				t.Fatalf("bad account has no cooldown: %v", a)
+			}
+			remaining := time.Until(until)
+			if remaining < 25*time.Minute || remaining > 31*time.Minute {
+				t.Fatalf("cooldown=%v want ~30min", remaining)
+			}
+		}
+	}
+}
+
+func TestPoolExhaustedErrors(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	// Each account burns into cooldown after its first 429, so import one
+	// fresh quota account per stream mode; LRU selection picks the unused one.
+	g.importAccounts(t, account("quota-a", "tok-quota"))
+	for i, stream := range []bool{false, true} {
+		if i == 1 {
+			g.importAccounts(t, account("quota-b", "tok-quota"))
+		}
+		status, body, header := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "x", "stream": stream}, nil)
+		if status != 429 {
+			t.Fatalf("stream=%v status=%d want 429 body=%s", stream, status, body)
+		}
+		if !strings.Contains(string(body), "subscription_sharing_usage_limit_exceeded") {
+			t.Fatalf("stream=%v body not verbatim: %s", stream, body)
+		}
+		if header.Get("Retry-After") == "" {
+			t.Fatalf("stream=%v missing Retry-After", stream)
+		}
+	}
+
+	// now the only account is cooling: 503 no_available_account + Retry-After
+	for _, stream := range []bool{false, true} {
+		status, body, header := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "x", "stream": stream}, nil)
+		if status != 503 {
+			t.Fatalf("stream=%v status=%d want 503 body=%s", stream, status, body)
+		}
+		if !strings.Contains(string(body), "no_available_account") {
+			t.Fatalf("stream=%v wrong body: %s", stream, body)
+		}
+		if header.Get("Retry-After") == "" {
+			t.Fatalf("stream=%v missing Retry-After on 503", stream)
+		}
+	}
+}
+
+func TestCrossOriginAdminMutationRejected(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	payload, _ := json.Marshal(map[string]any{"accounts": []any{}})
+	req, _ := http.NewRequest("POST", g.base+"/admin/api/accounts/import", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("cross-origin status=%d want 403", resp.StatusCode)
+	}
+	// same-origin origin header passes the CSRF check
+	req, _ = http.NewRequest("POST", g.base+"/admin/api/accounts/import", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", g.base)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode == 403 {
+		t.Fatal("same-origin request rejected")
+	}
+	// cross-site fetch metadata rejected even without Origin
+	req, _ = http.NewRequest("POST", g.base+"/admin/api/accounts/import", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("cross-site fetch status=%d want 403", resp.StatusCode)
+	}
+}
+
+func TestVisionInputTranslation(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"))
+
+	messages := []any{
+		map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "text", "text": "what is this"},
+			map[string]any{"type": "image_url", "image_url": "https://example.com/cat.png"},
+			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,aGVsbG8=", "detail": "high"}},
+			map[string]any{"type": "file", "file": map[string]any{"file_data": "data:application/pdf;base64,AAAA", "filename": "doc.pdf"}},
+		}},
+	}
+	status, body, _ := g.post(t, "/v1/chat/completions", map[string]any{"model": "gpt-5.1", "messages": messages, "stream": false}, nil)
+	if status != 200 {
+		t.Fatalf("vision status=%d body=%s", status, body)
+	}
+	requests := fake.responsesRequests()
+	upstream := requests[len(requests)-1]
+	input := upstream.Body["input"].([]any)
+	content := input[0].(map[string]any)["content"].([]any)
+	var images, files []map[string]any
+	for _, raw := range content {
+		part := raw.(map[string]any)
+		switch part["type"] {
+		case "input_image":
+			images = append(images, part)
+		case "input_file":
+			files = append(files, part)
+		}
+	}
+	if len(images) != 2 {
+		t.Fatalf("expected 2 input_image parts: %s", upstream.Raw)
+	}
+	if images[0]["image_url"] != "https://example.com/cat.png" || images[0]["detail"] != "auto" {
+		t.Fatalf("string image_url part wrong: %v", images[0])
+	}
+	if images[1]["image_url"] != "data:image/png;base64,aGVsbG8=" || images[1]["detail"] != "high" {
+		t.Fatalf("object image_url part wrong: %v", images[1])
+	}
+	if len(files) != 1 || files[0]["file_data"] != "data:application/pdf;base64,AAAA" || files[0]["filename"] != "doc.pdf" {
+		t.Fatalf("file part wrong: %v", files)
+	}
+
+	// tool message carrying an image array must produce array output
+	toolMessages := []any{
+		map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "snap", "arguments": "{}"}}}},
+		map[string]any{"role": "tool", "tool_call_id": "call_1", "content": []any{
+			map[string]any{"type": "text", "text": "screenshot follows"},
+			map[string]any{"type": "image_url", "image_url": "data:image/png;base64,c2NyZWVu"},
+		}},
+	}
+	status, body, _ = g.post(t, "/v1/chat/completions", map[string]any{"model": "gpt-5.1", "messages": toolMessages, "stream": false}, nil)
+	if status != 200 {
+		t.Fatalf("tool vision status=%d body=%s", status, body)
+	}
+	upstream = fake.responsesRequests()[len(fake.responsesRequests())-1]
+	input = upstream.Body["input"].([]any)
+	var fco map[string]any
+	for _, raw := range input {
+		item := raw.(map[string]any)
+		if item["type"] == "function_call_output" {
+			fco = item
+		}
+	}
+	if fco == nil {
+		t.Fatalf("function_call_output missing: %s", upstream.Raw)
+	}
+	outputItems, isArray := fco["output"].([]any)
+	if !isArray {
+		t.Fatalf("tool output not array: %s", upstream.Raw)
+	}
+	kinds := map[string]int{}
+	for _, raw := range outputItems {
+		kinds[raw.(map[string]any)["type"].(string)]++
+	}
+	if kinds["input_text"] != 1 || kinds["input_image"] != 1 {
+		t.Fatalf("tool output items wrong: %v", outputItems)
+	}
+
+	// /v1/responses passthrough leaves input_image items untouched
+	status, body, _ = g.post(t, "/v1/responses", map[string]any{
+		"model": "gpt-5.1", "stream": false,
+		"input": []any{map[string]any{
+			"type": "message", "role": "user",
+			"content": []any{
+				map[string]any{"type": "input_text", "text": "describe"},
+				map[string]any{"type": "input_image", "image_url": "data:image/png;base64,cGFzcw=="},
+			},
+		}},
+	}, nil)
+	if status != 200 {
+		t.Fatalf("passthrough status=%d body=%s", status, body)
+	}
+	upstream = fake.responsesRequests()[len(fake.responsesRequests())-1]
+	if !strings.Contains(upstream.Raw, `"input_image"`) || !strings.Contains(upstream.Raw, "data:image/png;base64,cGFzcw==") {
+		t.Fatalf("input_image passthrough mangled: %s", upstream.Raw)
+	}
+}
+
+// ---------- helpers ----------
+
+func extractOutputText(response map[string]any) string {
+	for _, rawItem := range response["output"].([]any) {
+		item := rawItem.(map[string]any)
+		if item["type"] == "message" {
+			var sb strings.Builder
+			for _, rawPart := range item["content"].([]any) {
+				part := rawPart.(map[string]any)
+				if text, ok := part["text"].(string); ok {
+					sb.WriteString(text)
+				}
+			}
+			return sb.String()
+		}
+	}
+	return ""
+}
+
+func asArray(v any) []any {
+	a, _ := v.([]any)
+	return a
+}
+
+func getWithKey(url, key string) (*http.Response, error) {
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	return http.DefaultClient.Do(req)
+}
