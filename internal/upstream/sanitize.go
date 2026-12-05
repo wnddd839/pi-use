@@ -28,8 +28,8 @@ var unsupportedSIWCFields = []string{
 // SanitizeResponsesPayload applies the mandatory Sign-in-with-ChatGPT payload
 // rules: streaming is always enabled, persistence is disabled, unsupported
 // fields are removed, string input is converted into a message array, system
-// roles are rewritten to developer, and configuration_update input items are
-// stripped.
+// roles are rewritten to developer, unsupported hosted tools are dropped, and
+// configuration_update / tool_search input items are stripped.
 //
 // Values that are not touched are kept as json.RawMessage. This is deliberate:
 // decoding an entire payload into map[string]any round-trips every number
@@ -47,6 +47,18 @@ func SanitizeResponsesPayload(body []byte) ([]byte, error) {
 	}
 	payload["stream"] = json.RawMessage("true")
 	payload["store"] = json.RawMessage("false")
+	if rawTools, present := payload["tools"]; present {
+		tools, ok, err := sanitizeToolList(rawTools)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			payload["tools"] = tools
+		}
+	}
+	if rawChoice, present := payload["tool_choice"]; present && !supportedToolChoice(rawChoice) {
+		payload["tool_choice"] = json.RawMessage(`"auto"`)
+	}
 	if rawInput, present := payload["input"]; present {
 		filtered, ok, err := sanitizeInputItems(rawInput)
 		if err != nil {
@@ -87,7 +99,15 @@ func sanitizeInputItems(raw json.RawMessage) (json.RawMessage, bool, error) {
 			filtered = append(filtered, item)
 			continue
 		}
-		if probe.Type == "configuration_update" {
+		if probe.Type == "configuration_update" || probe.Type == "tool_search_call" || probe.Type == "tool_search_output" {
+			continue
+		}
+		if probe.Type == "additional_tools" {
+			rewritten, err := sanitizeAdditionalTools(item)
+			if err != nil {
+				return nil, false, err
+			}
+			filtered = append(filtered, rewritten)
 			continue
 		}
 		isMessage := probe.Type == "message" || (probe.Type == "" && probe.Role != "")
@@ -106,6 +126,91 @@ func sanitizeInputItems(raw json.RawMessage) (json.RawMessage, bool, error) {
 		return nil, false, err
 	}
 	return json.RawMessage(out), true, nil
+}
+
+// sanitizeToolList keeps only the tool types SIWC accepts (developer-defined
+// function/custom tools, namespaces, and web_search). Hosted tools such as
+// tool_search or image_generation are rejected upstream, so they are dropped,
+// and defer_loading is cleared so tools that relied on tool_search to load
+// are declared directly instead of becoming unreachable.
+func sanitizeToolList(raw json.RawMessage) (json.RawMessage, bool, error) {
+	var tools []json.RawMessage
+	if err := json.Unmarshal(raw, &tools); err != nil {
+		return nil, false, nil
+	}
+	kept := make([]json.RawMessage, 0, len(tools))
+	for _, tool := range tools {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(tool, &fields); err != nil {
+			continue
+		}
+		var toolType string
+		_ = json.Unmarshal(fields["type"], &toolType)
+		switch toolType {
+		case "function", "custom":
+			delete(fields, "defer_loading")
+		case "namespace":
+			delete(fields, "defer_loading")
+			if nested, present := fields["tools"]; present {
+				cleaned, ok, err := sanitizeToolList(nested)
+				if err != nil {
+					return nil, false, err
+				}
+				if ok {
+					fields["tools"] = cleaned
+				}
+			}
+		case "web_search":
+		case "web_search_preview", "web_search_preview_2025_03_11":
+			fields["type"] = json.RawMessage(`"web_search"`)
+		default:
+			continue
+		}
+		out, err := json.Marshal(fields)
+		if err != nil {
+			return nil, false, err
+		}
+		kept = append(kept, out)
+	}
+	out, err := json.Marshal(kept)
+	if err != nil {
+		return nil, false, err
+	}
+	return json.RawMessage(out), true, nil
+}
+
+func sanitizeAdditionalTools(item json.RawMessage) (json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(item, &fields); err != nil {
+		return item, nil
+	}
+	rawTools, present := fields["tools"]
+	if !present {
+		return item, nil
+	}
+	cleaned, ok, err := sanitizeToolList(rawTools)
+	if err != nil || !ok {
+		return item, err
+	}
+	fields["tools"] = cleaned
+	return json.Marshal(fields)
+}
+
+// supportedToolChoice reports whether tool_choice can be forwarded as-is. An
+// object choice that forces a dropped hosted tool falls back to "auto".
+func supportedToolChoice(raw json.RawMessage) bool {
+	var choice struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &choice); err != nil {
+		return true
+	}
+	switch choice.Type {
+	case "function", "custom", "allowed_tools", "web_search":
+		return true
+	default:
+		return false
+	}
 }
 
 func rewriteItemRole(item json.RawMessage) (json.RawMessage, error) {

@@ -62,7 +62,7 @@ type fakeUpstream struct {
 func newFakeUpstream(t *testing.T) *fakeUpstream {
 	t.Helper()
 	f := &fakeUpstream{t: t}
-	f.modelsBody = `{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT 6.2 Sol","visibility":"list"},{"slug":"gpt-internal","display_name":"Internal","visibility":"hidden"},{"slug":"gpt-5.5","display_name":"GPT 5.5","visibility":"list"}]}`
+	f.modelsBody = `{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT 6.2 Sol","visibility":"list","description":"Fast coding model","context_window":500000,"max_context_window":872000,"default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"high","description":"Deep"},{"effort":"xhigh","description":"Deeper"}],"input_modalities":["text","image"],"supports_parallel_tool_calls":true,"model_messages":{"instructions_template":"huge"}},{"slug":"gpt-internal","display_name":"Internal","visibility":"hidden"},{"slug":"gpt-5.5","display_name":"GPT 5.5","visibility":"list"}]}`
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r, nil, "")
@@ -635,6 +635,79 @@ func TestUpstreamHygiene(t *testing.T) {
 	}
 }
 
+func TestUnsupportedToolsStripped(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"))
+	status, body, _ := g.post(t, "/v1/responses", map[string]any{
+		"model": "gpt-6.2-sol", "stream": false,
+		"tools": []any{
+			map[string]any{"type": "function", "name": "read", "parameters": map[string]any{"type": "object"}, "defer_loading": true},
+			map[string]any{"type": "tool_search"},
+			map[string]any{"type": "image_generation"},
+			map[string]any{"type": "web_search_preview"},
+			map[string]any{"type": "namespace", "name": "mcp", "tools": []any{
+				map[string]any{"type": "function", "name": "mcp_call", "defer_loading": true},
+				map[string]any{"type": "tool_search"},
+			}},
+		},
+		"tool_choice": map[string]any{"type": "tool_search"},
+		"input": []any{
+			map[string]any{"type": "additional_tools", "role": "developer", "tools": []any{
+				map[string]any{"type": "tool_search"},
+				map[string]any{"type": "function", "name": "extra", "defer_loading": true},
+			}},
+			map[string]any{"type": "tool_search_call", "id": "ts_1", "call_id": "c1"},
+			map[string]any{"type": "tool_search_output", "call_id": "c1"},
+			map[string]any{"role": "user", "content": "hi"},
+		},
+	}, nil)
+	if status != 200 {
+		t.Fatalf("status=%d body=%s", status, body)
+	}
+	requests := fake.responsesRequests()
+	raw := requests[len(requests)-1].Raw
+	sent := requests[len(requests)-1].Body
+	if strings.Contains(raw, "tool_search") || strings.Contains(raw, "image_generation") || strings.Contains(raw, "defer_loading") {
+		t.Fatalf("unsupported tool content forwarded: %s", raw)
+	}
+	tools := asArray(sent["tools"])
+	if len(tools) != 3 {
+		t.Fatalf("want function+web_search+namespace, got %s", raw)
+	}
+	if tools[1].(map[string]any)["type"] != "web_search" {
+		t.Fatalf("web_search_preview not normalized: %s", raw)
+	}
+	if nested := asArray(tools[2].(map[string]any)["tools"]); len(nested) != 1 {
+		t.Fatalf("namespace tools not filtered: %s", raw)
+	}
+	if sent["tool_choice"] != "auto" {
+		t.Fatalf("tool_choice not reset: %s", raw)
+	}
+	input := asArray(sent["input"])
+	if len(input) != 2 || len(asArray(input[0].(map[string]any)["tools"])) != 1 {
+		t.Fatalf("input tool_search items/additional_tools not cleaned: %s", raw)
+	}
+}
+
+func TestChatReasoningEffortRequestsSummary(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	g.importAccounts(t, account("ok", "tok-ok"))
+	status, body, _ := g.post(t, "/v1/chat/completions", map[string]any{
+		"model": "gpt-6.2-sol", "reasoning_effort": "xhigh",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, nil)
+	if status != 200 {
+		t.Fatalf("status=%d body=%s", status, body)
+	}
+	requests := fake.responsesRequests()
+	reasoning, _ := requests[len(requests)-1].Body["reasoning"].(map[string]any)
+	if reasoning["effort"] != "xhigh" || reasoning["summary"] != "auto" {
+		t.Fatalf("reasoning=%v", reasoning)
+	}
+}
+
 func TestAuthEnforcement(t *testing.T) {
 	fake := newFakeUpstream(t)
 	g := startGateway(t, fake)
@@ -712,6 +785,40 @@ func TestModelsConversionAndFallback(t *testing.T) {
 	}
 	if names["gpt-6.2-sol"] != "GPT 6.2 Sol" {
 		t.Fatalf("display_name missing: %v", names)
+	}
+	sol := decoded["data"].([]any)[0].(map[string]any)
+	if sol["context_window"] != float64(500000) || sol["context_length"] != float64(500000) || sol["max_context_window"] != float64(872000) {
+		t.Fatalf("context metadata missing: %v", sol)
+	}
+	if sol["reasoning"] != true || sol["default_reasoning_level"] != "low" {
+		t.Fatalf("reasoning metadata missing: %v", sol)
+	}
+	efforts := asArray(sol["reasoning_efforts"])
+	if len(efforts) != 3 || efforts[0] != "low" || efforts[2] != "xhigh" {
+		t.Fatalf("reasoning efforts wrong: %v", sol["reasoning_efforts"])
+	}
+	if sol["supports_vision"] != true || sol["model_messages"] != nil {
+		t.Fatalf("modalities/leak wrong: %v", sol)
+	}
+
+	// single-model lookup
+	resp, err = getWithKey(g.base+"/v1/models/gpt-6.2-sol", g.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var single map[string]any
+	if err := json.Unmarshal(body, &single); err != nil || resp.StatusCode != 200 || single["id"] != "gpt-6.2-sol" || single["context_window"] != float64(500000) {
+		t.Fatalf("single model status=%d body=%s", resp.StatusCode, body)
+	}
+	resp, err = getWithKey(g.base+"/v1/models/nope", g.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Fatalf("unknown model status=%d", resp.StatusCode)
 	}
 
 	// upstream failure -> curated fallback, still 200

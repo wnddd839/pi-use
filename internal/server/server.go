@@ -7,8 +7,10 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"pi-codex/internal/admin"
 	"pi-codex/internal/config"
@@ -37,6 +39,8 @@ func NewHandlerWithRuntime(runtime *config.Runtime, gatewayService *gateway.Serv
 	mux.HandleFunc("/readyz", s.readyz)
 	mux.HandleFunc("/v1/models", s.withAPIAuth(s.models))
 	mux.HandleFunc("/models", s.withAPIAuth(s.models))
+	mux.HandleFunc("/v1/models/", s.withAPIAuth(s.model))
+	mux.HandleFunc("/models/", s.withAPIAuth(s.model))
 	mux.HandleFunc("/v1/responses", s.withAPIAuth(s.responses))
 	mux.HandleFunc("/responses", s.withAPIAuth(s.responses))
 	mux.HandleFunc("/v1/chat/completions", s.withAPIAuth(s.chatCompletions))
@@ -53,7 +57,51 @@ func NewHandlerWithRuntime(runtime *config.Runtime, gatewayService *gateway.Serv
 		}
 		writeOpenAIError(w, http.StatusNotFound, "not_found_error", "endpoint not found")
 	})
-	return securityHeaders(mux)
+	return accessLog(securityHeaders(mux))
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(status int) {
+	if r.status == 0 {
+		r.status = status
+	}
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return r.ResponseWriter.Write(b)
+}
+
+func (r *statusRecorder) Flush() {
+	if flusher, ok := r.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// accessLog records method, path (never the query), status, and duration for
+// API traffic and for every failed request, so unsupported client routes and
+// upstream rejections are visible in the console.
+func accessLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		recorder := &statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(recorder, r)
+		path := r.URL.Path
+		quiet := path == "/health" || path == "/readyz" || path == "/" || strings.HasPrefix(path, "/admin") || strings.HasPrefix(path, "/direct-admin")
+		if quiet && recorder.status < 400 {
+			return
+		}
+		log.Printf("pi-codex: %s %s %d %s", r.Method, path, recorder.status, time.Since(started).Round(time.Millisecond))
+	})
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -203,6 +251,25 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=30")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func (s *Server) model(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
+		return
+	}
+	id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/v1"), "/models/")
+	body, err := s.Gateway.Models(r.Context())
+	if err != nil {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "models could not be loaded")
+		return
+	}
+	model, ok := gateway.FindModel(body, id)
+	if !ok {
+		writeOpenAIError(w, http.StatusNotFound, "invalid_request_error", "model not found: "+id)
+		return
+	}
+	writeJSON(w, http.StatusOK, model)
 }
 
 func (s *Server) responses(w http.ResponseWriter, r *http.Request) {

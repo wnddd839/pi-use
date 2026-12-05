@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,6 +86,15 @@ func (s *Service) cooldownAndRecord(accountID string, upstreamErr *upstream.Erro
 	}
 	s.Pool.RecordFailure(accountID, category, upstreamErr.StatusCode, latency, diagnostic)
 	_ = s.Pool.SetCooldown(accountID, "upstream", until, diagnostic)
+	log.Printf("pi-codex: account %s %s failure (%s), cooling until %s", accountID, category, diagnostic, until.Format(time.RFC3339))
+}
+
+func logClientError(accountID string, upstreamErr *upstream.Error) {
+	message := strings.TrimSpace(string(upstreamErr.Body))
+	if len(message) > 400 {
+		message = message[:400]
+	}
+	log.Printf("pi-codex: account %s upstream rejected request with HTTP %d: %s", accountID, upstreamErr.StatusCode, message)
 }
 
 func validAffinityIDs(sessionID, clientRequestID string) bool {
@@ -172,6 +183,7 @@ func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []b
 		latency := time.Since(started)
 		if upstreamErr.Kind == upstream.KindClient {
 			s.Pool.RecordFailure(account.ID, "client", upstreamErr.StatusCode, latency, upstreamErr.Diagnostic())
+			logClientError(account.ID, upstreamErr)
 			return openResult{clientErr: upstreamErr, account: account}
 		}
 		if sessionID != "" && (upstreamErr.Kind == upstream.KindQuota || upstreamErr.Kind == upstream.KindAuth || upstreamErr.Kind == upstream.KindAccount) {
@@ -610,13 +622,17 @@ func ConvertModelsList(body []byte) []byte {
 			continue
 		}
 		model := map[string]any{"id": slug, "object": "model", "created": 0, "owned_by": "openai"}
-		var displayName string
-		if raw, present := entry["display_name"]; present {
-			_ = json.Unmarshal(raw, &displayName)
-		}
+		var displayName, description, defaultLevel string
+		decodeModelField(entry, "display_name", &displayName)
+		decodeModelField(entry, "description", &description)
+		decodeModelField(entry, "default_reasoning_level", &defaultLevel)
 		if displayName != "" {
 			model["display_name"] = displayName
 		}
+		if description != "" {
+			model["description"] = description
+		}
+		addModelMetadata(model, entry, defaultLevel)
 		data = append(data, model)
 	}
 	encoded, err := json.Marshal(map[string]any{"object": "list", "data": data})
@@ -624,6 +640,91 @@ func ConvertModelsList(body []byte) []byte {
 		return body
 	}
 	return encoded
+}
+
+func decodeModelField(entry map[string]json.RawMessage, key string, dst any) {
+	if raw, present := entry[key]; present {
+		_ = json.Unmarshal(raw, dst)
+	}
+}
+
+// addModelMetadata exposes the SIWC context window, reasoning levels, and input
+// modalities in the field names common OpenAI-compatible clients read
+// (OpenAI/LiteLLM style, OpenCode/models.dev style, and Codex style).
+func addModelMetadata(model map[string]any, entry map[string]json.RawMessage, defaultLevel string) {
+	var contextWindow, maxContextWindow int64
+	decodeModelField(entry, "context_window", &contextWindow)
+	decodeModelField(entry, "max_context_window", &maxContextWindow)
+	if contextWindow > 0 {
+		model["context_window"] = contextWindow
+		model["context_length"] = contextWindow
+		model["max_input_tokens"] = contextWindow
+		model["limit"] = map[string]any{"context": contextWindow}
+	}
+	if maxContextWindow > 0 {
+		model["max_context_window"] = maxContextWindow
+	}
+	var levels []struct {
+		Effort      string `json:"effort"`
+		Description string `json:"description"`
+	}
+	decodeModelField(entry, "supported_reasoning_levels", &levels)
+	efforts := make([]string, 0, len(levels))
+	supported := make([]any, 0, len(levels))
+	variants := make(map[string]any, len(levels))
+	for _, level := range levels {
+		if level.Effort == "" {
+			continue
+		}
+		efforts = append(efforts, level.Effort)
+		supported = append(supported, map[string]any{"effort": level.Effort, "description": level.Description})
+		variants[level.Effort] = map[string]any{"reasoningEffort": level.Effort}
+	}
+	if len(efforts) > 0 {
+		model["reasoning"] = true
+		model["supports_reasoning"] = true
+		model["reasoning_efforts"] = efforts
+		model["supported_reasoning_levels"] = supported
+		model["reasoning_options"] = []any{map[string]any{"type": "effort", "values": efforts}}
+		model["variants"] = variants
+		if defaultLevel != "" {
+			model["default_reasoning_level"] = defaultLevel
+			model["default_reasoning_effort"] = defaultLevel
+		}
+	}
+	var modalities []string
+	decodeModelField(entry, "input_modalities", &modalities)
+	if len(modalities) > 0 {
+		model["input_modalities"] = modalities
+		model["modalities"] = map[string]any{"input": modalities, "output": []string{"text"}}
+		for _, modality := range modalities {
+			if modality == "image" {
+				model["supports_vision"] = true
+			}
+		}
+	}
+	var parallel *bool
+	decodeModelField(entry, "supports_parallel_tool_calls", &parallel)
+	if parallel != nil {
+		model["supports_parallel_tool_calls"] = *parallel
+	}
+	model["supports_tools"] = true
+}
+
+// FindModel returns one entry of an OpenAI-shaped model list by id.
+func FindModel(list []byte, id string) (map[string]any, bool) {
+	var decoded struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(list, &decoded); err != nil {
+		return nil, false
+	}
+	for _, model := range decoded.Data {
+		if modelID, _ := model["id"].(string); modelID == id {
+			return model, true
+		}
+	}
+	return nil, false
 }
 
 // FallbackModels is intentionally small and static; it is a compatibility

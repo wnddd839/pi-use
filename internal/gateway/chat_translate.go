@@ -146,6 +146,11 @@ func TranslateChatCompletionsRequest(body []byte) ([]byte, error) {
 		reasoning["effort"] = effort
 		out["reasoning"] = reasoning
 	}
+	if reasoning, ok := out["reasoning"].(map[string]any); ok && reasoning["effort"] != nil && reasoning["summary"] == nil {
+		// Without a summary request the upstream streams no reasoning text,
+		// leaving chat clients with nothing to show as reasoning_content.
+		reasoning["summary"] = "auto"
+	}
 	if format, present := request["response_format"]; present {
 		out["text"] = map[string]any{"format": translateResponseFormat(format)}
 	}
