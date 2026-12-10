@@ -175,6 +175,33 @@ test('api() describes proxy HTML error pages instead of dumping raw markup', asy
   assert.ok(!message.includes('<html'), 'message must not contain raw HTML: ' + message);
 });
 
+test('client endpoint fields use the HTTPS browser origin, not the backend scheme', async () => {
+  const ui = browser({
+    window: { location: { hash: '', origin: 'https://gateway.example.com' } },
+    api: async () => ({
+      baseUrl: 'http://gateway.example.com/v1',
+      responsesUrl: 'http://gateway.example.com/v1/responses',
+      chatCompletionsUrl: 'http://gateway.example.com/v1/chat/completions',
+      apiKeys: []
+    }),
+    esc: String, renderSnippet() {}, loadSubKeys: async () => {}, showError(error) { throw error; }
+  });
+  ui.include('function endpointField(', 'let subKeys =');
+  ui.include('function clientBaseURL()', 'function buildSnippet(');
+  await ui.run('loadAccess()');
+  const fields = ui.node('endpointList').innerHTML;
+  for (const path of ['/v1', '/v1/responses', '/v1/chat/completions']) {
+    const url = 'https://gateway.example.com' + path;
+    assert.ok(fields.includes(`value="${url}"`));
+    assert.ok(fields.includes(`copyText('${url}')`));
+  }
+  assert.ok(!fields.includes('http://gateway.example.com'));
+
+  ui.run('window.location.origin = "http://localhost:8787"');
+  await ui.run('loadAccess()');
+  assert.ok(ui.node('endpointList').innerHTML.includes('value="http://localhost:8787/v1"'));
+});
+
 test('generated client snippets use the browser origin behind an HTTPS proxy', () => {
   const ui = browser({ window: { location: { hash: '', origin: 'https://gateway.example.com' } } });
   ui.include('function clientBaseURL(', '/* ---------- Models & Runtime Diagnostics ---------- */');

@@ -4047,10 +4047,11 @@ async function loadAccess() {
   try {
     const data = await api('/admin/api/client-config');
     state.clientConfig = data;
+    const base = clientBaseURL();
     $('endpointList').innerHTML =
-      endpointField('Base URL（OpenAI 通用根地址）', data.baseUrl) +
-      endpointField('Responses API（Codex CLI 推荐）', data.responsesUrl) +
-      endpointField('Chat Completions（SDK / 聊天客户端）', data.chatCompletionsUrl);
+      endpointField('Base URL（OpenAI 通用根地址）', base) +
+      endpointField('Responses API（Codex CLI 推荐）', base + '/responses') +
+      endpointField('Chat Completions（SDK / 聊天客户端）', base + '/chat/completions');
     const keys = data.apiKeys || [];
     state.apiKeys = keys;
     $('apiKeyList').innerHTML = keys.map(k => {
