@@ -479,7 +479,7 @@ func (h *Handler) subscriptionAction(w http.ResponseWriter, r *http.Request, rem
 		updated, syncErr := h.syncSubscription(r.Context(), sub)
 		status := http.StatusOK
 		if syncErr != nil {
-			status = http.StatusBadGateway
+			status = statusUpstreamFailed
 		}
 		writeJSON(w, status, map[string]any{"subscription": proxies.PublicSubscriptions([]proxies.Subscription{updated})[0], "error": updated.LastError})
 		return

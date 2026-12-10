@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"pi-codex/internal/egress"
@@ -17,10 +18,15 @@ import (
 // failures.
 type HTTPError struct {
 	StatusCode int
+	Detail     string
 }
 
 func (e *HTTPError) Error() string {
-	return fmt.Sprintf("quota: usage endpoint HTTP %d", e.StatusCode)
+	message := fmt.Sprintf("quota: usage endpoint HTTP %d", e.StatusCode)
+	if e.Detail != "" {
+		message += " (" + e.Detail + ")"
+	}
+	return message
 }
 
 // IsUnauthorized reports whether err is a 401 response from the usage endpoint.
@@ -142,6 +148,22 @@ func validateLiveWindows(windows ...*RateWindow) error {
 	return nil
 }
 
+// httpErrorDetail classifies a non-2xx usage response into an actionable hint.
+// The response body is never included: Cloudflare challenge pages are large
+// HTML documents with no diagnostic value.
+func httpErrorDetail(response *http.Response) string {
+	if response.Header.Get("Cf-Mitigated") == "challenge" {
+		return "blocked by Cloudflare challenge; the egress IP or client fingerprint was flagged"
+	}
+	if response.StatusCode == http.StatusUnauthorized {
+		return "web access token expired or revoked; copy a fresh JSON from chatgpt.com/api/auth/session"
+	}
+	if strings.Contains(response.Header.Get("Content-Type"), "text/html") {
+		return "chatgpt.com edge returned an HTML page instead of the usage API"
+	}
+	return ""
+}
+
 // Fetch queries wham/usage with browser-compatible but non-cookie headers.
 func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snapshot, error) {
 	if token.AccessToken == "" {
@@ -157,6 +179,9 @@ func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snaps
 	if err != nil {
 		return Snapshot{}, err
 	}
+	// egress.Client builds a fresh Transport per call, so idle connections
+	// would otherwise linger for 90s per fetch.
+	defer client.CloseIdleConnections()
 	client = egress.ClientWithRedirectRejection(client)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.UsageURL, nil)
 	if err != nil {
@@ -180,7 +205,7 @@ func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snaps
 		return Snapshot{}, fmt.Errorf("quota: read usage response: %w", err)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return Snapshot{}, &HTTPError{StatusCode: response.StatusCode}
+		return Snapshot{}, &HTTPError{StatusCode: response.StatusCode, Detail: httpErrorDetail(response)}
 	}
 	snapshot, raw, err := decodeLiveUsage(body)
 	if err != nil {

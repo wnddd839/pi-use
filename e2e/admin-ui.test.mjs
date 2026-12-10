@@ -158,3 +158,19 @@ test('changing usage range or filters supersedes the in-flight response', async 
   assert.deepEqual(rendered, [2]);
   assert.equal(ui.run('state.usage.loading'), false);
 });
+
+test('api() describes proxy HTML error pages instead of dumping raw markup', async () => {
+  const ui = browser({
+    fetch: async () => ({
+      status: 502, ok: false,
+      headers: { get: () => 'text/html' },
+      text: async () => '<!DOCTYPE html><html><head><title>Bad gateway</title></head><body>cloudflare</body></html>'
+    })
+  });
+  ui.include('function formatApiError(', '/* ---------- Theme & Scale ---------- */');
+  ui.run('setSessionPassword("test-admin")');
+  const message = await ui.run('api("/admin/api/accounts/quota-refresh", { method: "POST", body: "{}" }).catch(err => err.message)');
+  assert.match(message, /前置代理/);
+  assert.match(message, /Bad gateway/);
+  assert.ok(!message.includes('<html'), 'message must not contain raw HTML: ' + message);
+});

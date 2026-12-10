@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -92,6 +93,19 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 			return
 		}
 		serveResponsesStream(w, body)
+	})
+	mux.HandleFunc("/backend-api/wham/usage", func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if strings.Contains(auth, "web-cf") {
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `<html><title>Just a moment...</title></html>`)
+			return
+		}
+		time.Sleep(time.Second)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"plan_type":"plus","email":"web@example.com","account_id":"acct-web","rate_limit":{"allowed":true,"limit_reached":false},"credits":{"has_credits":false}}`)
 	})
 	f.server = httptest.NewServer(mux)
 	t.Cleanup(f.server.Close)
@@ -243,6 +257,7 @@ func startGatewayIn(t *testing.T, fake *fakeUpstream, dir string) *gateway {
 		fmt.Sprintf("PI_CODEX_LISTEN_ADDR=127.0.0.1:%d", listenPort),
 		fmt.Sprintf("PI_CODEX_OAUTH_CALLBACK_ADDR=127.0.0.1:%d", callbackPort),
 		"PI_CODEX_UPSTREAM_BASE_URL="+fake.server.URL+"/v1",
+		"PI_CODEX_CHATGPT_USAGE_URL="+fake.server.URL+"/backend-api/wham/usage",
 		"PI_CODEX_API_KEYS=test-key",
 		"PI_CODEX_MODELS_CACHE_TTL=1s",
 	)
@@ -1107,6 +1122,104 @@ func TestPoolExhaustedErrors(t *testing.T) {
 		if header.Get("Retry-After") == "" {
 			t.Fatalf("stream=%v missing Retry-After on 503", stream)
 		}
+	}
+}
+
+func webJWT(sig string) string {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"exp":1900000000}`))
+	return "eyJhbGciOiJSUzI1NiJ9." + payload + "." + sig
+}
+
+func adminMutate(t *testing.T, g *gateway, method, path, payload string) (int, []byte) {
+	t.Helper()
+	req, _ := http.NewRequest(method, g.base+path, strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, body
+}
+
+func TestWebQuotaRefreshErrorsAndConcurrency(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	accounts := []map[string]any{account("cf", "tok-cf")}
+	for i := 1; i <= 4; i++ {
+		accounts = append(accounts, account(fmt.Sprintf("ok%d", i), fmt.Sprintf("tok-ok%d", i)))
+	}
+	g.importAccounts(t, accounts...)
+
+	ids := map[string]string{}
+	for _, a := range g.adminAccounts(t) {
+		label, _ := a["label"].(string)
+		id, _ := a["id"].(string)
+		ids[label] = id
+	}
+	bind := func(label, sig string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"webSessionToken": webJWT(sig)})
+		status, body := adminMutate(t, g, "PATCH", "/admin/api/accounts/"+ids[label], string(payload))
+		if status != 200 {
+			t.Fatalf("bind %s status=%d body=%s", label, status, body)
+		}
+	}
+	bind("cf", "web-cf")
+	for i := 1; i <= 4; i++ {
+		bind(fmt.Sprintf("ok%d", i), fmt.Sprintf("web-ok%d", i))
+	}
+
+	// (a) single refresh surfaces the Cloudflare challenge detail as JSON 424
+	status, body := adminMutate(t, g, "POST", "/admin/api/accounts/"+ids["cf"]+"/quota", `{}`)
+	if status != 424 {
+		t.Fatalf("single refresh status=%d want 424 body=%s", status, body)
+	}
+	if !strings.Contains(string(body), "Cloudflare challenge") {
+		t.Fatalf("single refresh missing challenge detail: %s", body)
+	}
+	if strings.Contains(string(body), "<html") {
+		t.Fatalf("single refresh leaked HTML body: %s", body)
+	}
+
+	// (b) refresh-all runs concurrently: 4 OK accounts sleeping 1s each plus
+	// the failing one must finish well under the ~4s sequential time
+	start := time.Now()
+	status, body = adminMutate(t, g, "POST", "/admin/api/accounts/quota-refresh", `{}`)
+	elapsed := time.Since(start)
+	if status != 200 {
+		t.Fatalf("refresh-all status=%d body=%s", status, body)
+	}
+	var result struct {
+		Refreshed int `json:"refreshed"`
+		Results   []struct {
+			AccountID string `json:"accountId"`
+			OK        bool   `json:"ok"`
+			Error     string `json:"error"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		t.Fatalf("refresh-all decode: %v: %s", err, body)
+	}
+	if result.Refreshed != 4 {
+		t.Fatalf("refreshed=%d want 4: %s", result.Refreshed, body)
+	}
+	cfEntry := -1
+	for i, entry := range result.Results {
+		if entry.AccountID == ids["cf"] {
+			cfEntry = i
+		}
+	}
+	if cfEntry < 0 {
+		t.Fatalf("cf account missing from results: %s", body)
+	}
+	entry := result.Results[cfEntry]
+	if entry.OK || !strings.Contains(entry.Error, "Cloudflare challenge") {
+		t.Fatalf("cf entry wrong: %+v", entry)
+	}
+	if elapsed >= 3*time.Second {
+		t.Fatalf("refresh-all took %v, want < 3s (concurrent)", elapsed)
 	}
 }
 

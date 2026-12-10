@@ -2605,6 +2605,15 @@ function savePassword() {
   setAuthError('');
   boot();
 }
+function describeTextError(status, text) {
+  const trimmed = (text || '').trim();
+  if (trimmed.startsWith('<')) {
+    const match = trimmed.match(/<title>([\s\S]*?)<\/title>/i);
+    const title = match ? match[1].trim().slice(0, 80) : '';
+    return 'HTTP ' + status + '：前置代理（Cloudflare/Nginx）返回了错误页' + (title ? '「' + title + '」' : '') + '，pi-codex 的原始错误被替换；请检查反代超时或查看服务日志';
+  }
+  return trimmed.slice(0, 300);
+}
 async function api(path, options = {}) {
   const generation = adminAuthGeneration;
   const credential = password();
@@ -2622,7 +2631,7 @@ async function api(path, options = {}) {
   const body = type.includes('json') ? await response.json() : await response.text();
   if (generation !== adminAuthGeneration) throw new AdminAuthError('请求所属的管理会话已更换');
   if (!response.ok) {
-    throw new Error((body && body.error && body.error.message) || (typeof body === 'string' ? body : '') || ('HTTP ' + response.status));
+    throw new Error((body && body.error && body.error.message) || (typeof body === 'string' ? describeTextError(response.status, body) : '') || ('HTTP ' + response.status));
   }
   return body;
 }
@@ -3919,6 +3928,8 @@ async function refreshQuotaAll(btn) {
   try {
     const result = await api('/admin/api/accounts/quota-refresh', { method: 'POST', body: '{}' });
     toast('已为 ' + (result.refreshed || 0) + ' 个账户刷新额度');
+    const failed = (result.results || []).filter(entry => entry && entry.ok === false);
+    if (failed.length) toast('刷新失败 ' + failed.length + ' 个：' + failed[0].error, 'error');
     await refreshAll();
   } catch (err) { showError(err); }
   finally { if (btn) { btn.disabled = false; btn.textContent = orig; } }

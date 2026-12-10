@@ -3,6 +3,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	_ "embed"
@@ -223,6 +224,10 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	_, _ = w.Write(encoded)
 }
 
+// statusUpstreamFailed is used instead of 502/504 because Cloudflare replaces
+// origin 502/504 bodies with its own HTML page, hiding the real error.
+const statusUpstreamFailed = http.StatusFailedDependency
+
 func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]any{"error": map[string]any{"message": message}})
 }
@@ -281,7 +286,7 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	fresh := r.URL.Query().Get("fresh")
 	body, err := h.Gateway.Models(r.Context(), fresh == "1" || fresh == "true")
 	if err != nil {
-		writeError(w, http.StatusBadGateway, adminDiagnostic(err))
+		writeError(w, statusUpstreamFailed, adminDiagnostic(err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -543,7 +548,7 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 	quotaErr := ""
 	if fetchQuota {
 		if updated, ok := h.Pool.Get(id); ok {
-			if err := h.refreshQuotaForAccount(updated, r); err != nil {
+			if err := h.refreshQuotaForAccount(r.Context(), updated); err != nil {
 				quotaErr = err.Error()
 			}
 		}
@@ -572,12 +577,12 @@ func (h *Handler) webTokenForAccount(account pool.AccountSnapshot) (quota.WebTok
 	return token, nil
 }
 
-func (h *Handler) refreshQuotaForAccount(ctxAccount pool.AccountSnapshot, r *http.Request) error {
+func (h *Handler) refreshQuotaForAccount(ctx context.Context, ctxAccount pool.AccountSnapshot) error {
 	token, err := h.webTokenForAccount(ctxAccount)
 	if err != nil {
 		return err
 	}
-	snapshot, err := h.Quota.Fetch(r.Context(), token, ctxAccount.Proxy)
+	snapshot, err := h.Quota.Fetch(ctx, token, ctxAccount.Proxy)
 	if err != nil {
 		return err
 	}
@@ -590,8 +595,8 @@ func (h *Handler) refreshOneQuota(w http.ResponseWriter, r *http.Request, id str
 		writeError(w, http.StatusNotFound, "account not found")
 		return
 	}
-	if err := h.refreshQuotaForAccount(account, r); err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+	if err := h.refreshQuotaForAccount(r.Context(), account); err != nil {
+		writeError(w, statusUpstreamFailed, err.Error())
 		return
 	}
 	updated, _ := h.Pool.Get(id)
@@ -600,18 +605,36 @@ func (h *Handler) refreshOneQuota(w http.ResponseWriter, r *http.Request, id str
 
 func (h *Handler) refreshAllQuota(w http.ResponseWriter, r *http.Request) {
 	accounts := h.Pool.List()
-	results := make([]map[string]any, 0, len(accounts))
-	refreshed := 0
-	for _, account := range accounts {
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	indexed := make([]map[string]any, len(accounts))
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for i, account := range accounts {
 		if account.WebSessionToken == "" {
 			continue
 		}
 		entry := map[string]any{"accountId": account.ID}
-		if err := h.refreshQuotaForAccount(account, r); err != nil {
-			entry["ok"] = false
-			entry["error"] = err.Error()
-		} else {
-			entry["ok"] = true
+		indexed[i] = entry
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if err := h.refreshQuotaForAccount(ctx, account); err != nil {
+				entry["ok"] = false
+				entry["error"] = err.Error()
+			} else {
+				entry["ok"] = true
+			}
+		})
+	}
+	wg.Wait()
+	results := make([]map[string]any, 0, len(accounts))
+	refreshed := 0
+	for _, entry := range indexed {
+		if entry == nil {
+			continue
+		}
+		if entry["ok"] == true {
 			refreshed++
 		}
 		results = append(results, entry)
@@ -633,7 +656,7 @@ func (h *Handler) testAccount(w http.ResponseWriter, r *http.Request, id string)
 		return
 	}
 	if err := h.Gateway.TestAccount(r.Context(), id); err != nil {
-		writeError(w, http.StatusBadGateway, adminDiagnostic(err))
+		writeError(w, statusUpstreamFailed, adminDiagnostic(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accountId": id})
