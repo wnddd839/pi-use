@@ -2311,9 +2311,10 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             <a class="btn xs" href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer">打开官网用量页 ↗</a>
           </div>
           <div class="field">
-            <label class="field-label" for="bindWebInput">2. 粘贴 /api/auth/session JSON、裸 JWT、或官网设置页抓包 cURL</label>
+            <label class="field-label" for="bindWebInput">2. 粘贴 /api/auth/session JSON、登录 Cookie（__Secure-next-auth.session-token）或抓包 cURL</label>
             <textarea id="bindWebInput" class="textarea" style="min-height:84px" spellcheck="false" placeholder='粘贴 {"accessToken":"eyJ...","account":{"id":"..."}} 或 Bearer JWT 或 Copy as cURL'></textarea>
           </div>
+          <div class="muted" style="font-size:11px;line-height:1.55">粘贴带 sessionToken 的会话 JSON、登录 Cookie 或带 Cookie 的 cURL 后，Token 过期会自动续期，不用每 10 天重新绑定。Cookie 在浏览器 DevTools → Application → Cookies → https://chatgpt.com 中复制 __Secure-next-auth.session-token 的值。</div>
           <div id="bindWebResult" class="hidden"></div>
           <div class="row-between">
             <button type="button" class="btn xs" onclick="closeAddModal()">稍后再绑定，关闭</button>
@@ -2410,14 +2411,15 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
           <a class="btn xs" href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer">官网用量页 ↗</a>
         </div>
         <div class="field">
-          <label class="field-label" for="editWebToken">粘贴 /api/auth/session JSON、裸 JWT、或抓包 cURL</label>
+          <label class="field-label" for="editWebToken">粘贴 /api/auth/session JSON、登录 Cookie（__Secure-next-auth.session-token）或抓包 cURL</label>
           <textarea id="editWebToken" class="textarea" style="min-height:84px" spellcheck="false" placeholder="粘贴原始 accessToken JWT、完整会话 JSON 或 Copy as cURL"></textarea>
         </div>
         <div class="field">
           <label class="field-label" for="editWebAccountId">Web Account ID（可选，通常自动提取）</label>
           <input id="editWebAccountId" class="input mono" placeholder="留空或自动识别">
         </div>
-        <div class="scope-note">对应官网 <a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer" style="text-decoration:underline">chatgpt.com/settings/usage?tab=overview</a> 页面，仅保存 accessToken 与 account.id，全程不涉及 Codex 授权。</div>
+        <div class="muted" style="font-size:11px;line-height:1.55">粘贴带 sessionToken 的会话 JSON、登录 Cookie 或带 Cookie 的 cURL 后，Token 过期会自动续期，不用每 10 天重新绑定。Cookie 在浏览器 DevTools → Application → Cookies → https://chatgpt.com 中复制 __Secure-next-auth.session-token 的值。</div>
+        <div class="scope-note">对应官网 <a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer" style="text-decoration:underline">chatgpt.com/settings/usage?tab=overview</a> 页面，仅保存 accessToken、account.id 与可选的登录 Cookie，全程不涉及 Codex 授权。</div>
       </div>
 
       <div style="border-top:1px solid var(--border);padding-top:14px" class="stack-sm">
@@ -2733,6 +2735,16 @@ function closeMobileMenu() { $('mobileBackdrop').classList.remove('open'); }
 
 function accountIsCooling(a) { return !!(a.cooldownUntil && new Date(a.cooldownUntil) > new Date()); }
 function webTokenStatus(a) {
+  if (a && a.hasWebSessionCookie) {
+    let text = '自动续期';
+    if (a.webTokenExpiresAt && !String(a.webTokenExpiresAt).startsWith('0001-')) {
+      const exp = new Date(a.webTokenExpiresAt);
+      if (!Number.isNaN(exp.getTime()) && exp.getTime() > Date.now()) {
+        text += ' · 有效至 ' + (exp.getMonth() + 1) + '/' + exp.getDate();
+      }
+    }
+    return { state: 'ok', text: text, short: '自动续期', badgeClass: 'ok' };
+  }
   if (!a || !a.hasWebSessionToken) {
     return { state: 'missing', text: '未绑定网页 Token', short: '未绑定', badgeClass: 'warn' };
   }
@@ -4227,8 +4239,9 @@ function setSnippetTab(id) {
   document.querySelectorAll('#snippetSeg button').forEach(b => b.classList.toggle('active', b.dataset.snip === id));
   renderSnippet();
 }
+function clientBaseURL() { return window.location.origin.replace(/\/$/, '') + '/v1'; }
 function buildSnippet(id) {
-  const base = ((state.clientConfig && state.clientConfig.baseUrl) || (window.location.origin + '/v1')).replace(/\/$/, '');
+  const base = clientBaseURL();
   const key = (state.apiKeys && state.apiKeys[0] && state.apiKeys[0].preview) || '你的网关APIKey';
   const model = (state.models && state.models[0] && state.models[0].id) || 'gpt-5.4';
   if (id === 'codex') {
@@ -4249,7 +4262,7 @@ function renderSnippet() {
   const meta = SNIPPET_META[state.snippetTab] || SNIPPET_META.codex;
   $('snippetHint').textContent = meta.hint;
   $('snippetCode').textContent = buildSnippet(state.snippetTab);
-  const base = (state.clientConfig && state.clientConfig.baseUrl) || (window.location.origin + '/v1');
+  const base = clientBaseURL();
   $('snippetFootBase').textContent = '当前网关地址：' + base;
 }
 function copyCurrentSnippet() { copyText($('snippetCode').textContent); }

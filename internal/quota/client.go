@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,17 +37,26 @@ func IsUnauthorized(err error) bool {
 	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusUnauthorized
 }
 
+// DefaultSessionURL is the ChatGPT web session endpoint used to renew the
+// short-lived web access token with the login cookie.
+const DefaultSessionURL = "https://chatgpt.com/api/auth/session"
+
+// ErrSessionExpired means the ChatGPT login cookie no longer yields an access
+// token and the user must copy a fresh one from the browser.
+var ErrSessionExpired = errors.New("quota: ChatGPT login cookie expired or invalid; copy a fresh __Secure-next-auth.session-token")
+
 // Client queries the ChatGPT web usage endpoint.
 type Client struct {
-	UsageURL string
-	Now      func() time.Time
+	UsageURL   string
+	SessionURL string
+	Now        func() time.Time
 	// ClientForProxy is injectable for tests. nil uses the pure-stdlib egress client.
 	ClientForProxy func(proxy string) (*http.Client, error)
 }
 
 // NewClient constructs a quota client.
 func NewClient(usageURL string) *Client {
-	return &Client{UsageURL: usageURL, Now: time.Now}
+	return &Client{UsageURL: usageURL, SessionURL: DefaultSessionURL, Now: time.Now}
 }
 
 func (c *Client) httpClient(proxy string) (*http.Client, error) {
@@ -152,11 +163,15 @@ func validateLiveWindows(windows ...*RateWindow) error {
 // The response body is never included: Cloudflare challenge pages are large
 // HTML documents with no diagnostic value.
 func httpErrorDetail(response *http.Response) string {
+	return classifyHTTPErrorDetail(response, "web access token expired or revoked; copy a fresh JSON from chatgpt.com/api/auth/session")
+}
+
+func classifyHTTPErrorDetail(response *http.Response, unauthorizedDetail string) string {
 	if response.Header.Get("Cf-Mitigated") == "challenge" {
 		return "blocked by Cloudflare challenge; the egress IP or client fingerprint was flagged"
 	}
 	if response.StatusCode == http.StatusUnauthorized {
-		return "web access token expired or revoked; copy a fresh JSON from chatgpt.com/api/auth/session"
+		return unauthorizedDetail
 	}
 	if strings.Contains(response.Header.Get("Content-Type"), "text/html") {
 		return "chatgpt.com edge returned an HTML page instead of the usage API"
@@ -227,4 +242,104 @@ func (c *Client) Fetch(ctx context.Context, token WebToken, proxy string) (Snaps
 	}
 	snapshot.RemainingPercent = snapshot.ComputeRemainingPercent()
 	return snapshot, nil
+}
+
+// RenewWebToken exchanges the __Secure-next-auth.session-token login cookie
+// for a fresh web access token at the session endpoint. The returned
+// SessionToken is the rotated cookie when the server rotates it (JSON
+// sessionToken or chunked/single Set-Cookie), otherwise the input cookie.
+func (c *Client) RenewWebToken(ctx context.Context, sessionToken, proxy string) (WebToken, error) {
+	if strings.TrimSpace(sessionToken) == "" {
+		return WebToken{}, fmt.Errorf("quota: session token cookie is empty")
+	}
+	if c.SessionURL == "" {
+		return WebToken{}, fmt.Errorf("quota: session URL is empty")
+	}
+	if err := egress.ValidateEndpointURL(c.SessionURL, "ChatGPT session"); err != nil {
+		return WebToken{}, err
+	}
+	client, err := c.httpClient(proxy)
+	if err != nil {
+		return WebToken{}, err
+	}
+	defer client.CloseIdleConnections()
+	client = egress.ClientWithRedirectRejection(client)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.SessionURL, nil)
+	if err != nil {
+		return WebToken{}, err
+	}
+	request.Header.Set("Cookie", "__Secure-next-auth.session-token="+sessionToken)
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Referer", "https://chatgpt.com/")
+	request.Header.Set("User-Agent", browserUserAgent)
+	response, err := client.Do(request)
+	if err != nil {
+		return WebToken{}, fmt.Errorf("quota: session request failed: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	if err != nil {
+		return WebToken{}, fmt.Errorf("quota: read session response: %w", err)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return WebToken{}, &HTTPError{
+			StatusCode: response.StatusCode,
+			Detail:     classifyHTTPErrorDetail(response, "ChatGPT login cookie expired or invalid; copy a fresh __Secure-next-auth.session-token"),
+		}
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err == nil {
+		if message, _ := raw["error"].(string); message != "" {
+			return WebToken{}, ErrSessionExpired
+		}
+	}
+	token, err := ParseWebTokenInput(string(body))
+	if err != nil || token.AccessToken == "" {
+		return WebToken{}, ErrSessionExpired
+	}
+	token.SessionToken = rotatedSessionToken(token.SessionToken, response, sessionToken)
+	return token, nil
+}
+
+// rotatedSessionToken picks the freshest login cookie: JSON sessionToken,
+// then Set-Cookie (single or NextAuth chunks, ignoring deletion cookies),
+// then the cookie that was sent.
+func rotatedSessionToken(jsonToken string, response *http.Response, sent string) string {
+	if jsonToken != "" {
+		return jsonToken
+	}
+	chunks := map[int]string{}
+	chunked := false
+	single := ""
+	for _, cookie := range response.Cookies() {
+		if cookie.Value == "" || cookie.MaxAge < 0 {
+			continue
+		}
+		if cookie.Name == "__Secure-next-auth.session-token" {
+			single = cookie.Value
+			continue
+		}
+		if suffix, ok := strings.CutPrefix(cookie.Name, "__Secure-next-auth.session-token."); ok {
+			if index, err := strconv.Atoi(suffix); err == nil {
+				chunked = true
+				chunks[index] = cookie.Value
+			}
+		}
+	}
+	if chunked {
+		ordered := make([]int, 0, len(chunks))
+		for index := range chunks {
+			ordered = append(ordered, index)
+		}
+		sort.Ints(ordered)
+		var joined strings.Builder
+		for _, index := range ordered {
+			joined.WriteString(chunks[index])
+		}
+		return joined.String()
+	}
+	if single != "" {
+		return single
+	}
+	return sent
 }

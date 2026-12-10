@@ -83,6 +83,7 @@ type Account struct {
 	CredentialGeneration uint64    `json:"credentialGeneration,omitempty"`
 	Proxy                string    `json:"proxy,omitempty"`
 	WebSessionToken      string    `json:"webSessionToken,omitempty"`
+	WebSessionCookie     string    `json:"webSessionCookie,omitempty"`
 	WebAccountID         string    `json:"webAccountId,omitempty"`
 	WebTokenVersion      uint64    `json:"webTokenVersion,omitempty"`
 	Enabled              bool      `json:"enabled"`
@@ -502,6 +503,7 @@ func (p *Pool) upsertOAuthLocked(completion oauth.Completion, targetID, prospect
 	}
 	if conflict && completion.AllowIdentityReplace {
 		staged.WebSessionToken = ""
+		staged.WebSessionCookie = ""
 		staged.WebAccountID = ""
 		staged.WebTokenVersion++
 		staged.Quota = nil
@@ -605,10 +607,11 @@ func (p *Pool) SetEnabled(id string, enabled bool) error {
 
 // PatchFields is an explicit-account-patch structure; nil means unchanged.
 type PatchFields struct {
-	Label           *string
-	Proxy           *string
-	WebSessionToken *string
-	WebAccountID    *string
+	Label            *string
+	Proxy            *string
+	WebSessionToken  *string
+	WebSessionCookie *string
+	WebAccountID     *string
 }
 
 // Patch updates mutable non-OAuth fields and persists them.
@@ -633,6 +636,13 @@ func (p *Pool) Patch(id string, patch PatchFields) error {
 		value := strings.TrimSpace(*patch.WebSessionToken)
 		if account.WebSessionToken != value {
 			account.WebSessionToken = value
+			webChanged = true
+		}
+	}
+	if patch.WebSessionCookie != nil {
+		value := strings.TrimSpace(*patch.WebSessionCookie)
+		if account.WebSessionCookie != value {
+			account.WebSessionCookie = value
 			webChanged = true
 		}
 	}
@@ -991,7 +1001,7 @@ func redactAccountSecrets(account *Account, message string) string {
 	if message == "" || account == nil {
 		return message
 	}
-	secrets := []string{account.AccessToken, account.RefreshToken, account.IDToken, account.WebSessionToken}
+	secrets := []string{account.AccessToken, account.RefreshToken, account.IDToken, account.WebSessionToken, account.WebSessionCookie}
 	if account.Proxy != "" {
 		secrets = append(secrets, account.Proxy)
 		if proxy, err := egress.Parse(account.Proxy); err == nil && proxy != nil && proxy.Pass != "" {
@@ -1147,6 +1157,38 @@ func (p *Pool) UpdateQuotaIfVersion(id string, expectedVersion uint64, snapshot 
 	}
 	p.updateQuotaLocked(account, snapshot)
 	return p.saveLocked()
+}
+
+// ErrWebTokenChanged means the web credential was edited while a renewal
+// was in flight; the renewal result must be discarded.
+var ErrWebTokenChanged = errors.New("pool: web token changed during renewal")
+
+// UpdateWebTokenIfVersion atomically stores a renewed web access token (and
+// the rotated login cookie when present). Unlike Patch it does not bump
+// WebTokenVersion: renewal is not a user edit, so a concurrent quota snapshot
+// carrying the same version must still apply.
+func (p *Pool) UpdateWebTokenIfVersion(id string, expectedVersion uint64, accessToken, accountID, sessionCookie string) (AccountSnapshot, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account, ok := p.accounts[id]
+	if !ok {
+		return AccountSnapshot{}, os.ErrNotExist
+	}
+	if account.WebTokenVersion != expectedVersion {
+		return AccountSnapshot{}, ErrWebTokenChanged
+	}
+	account.WebSessionToken = accessToken
+	if strings.TrimSpace(accountID) != "" {
+		account.WebAccountID = strings.TrimSpace(accountID)
+	}
+	if strings.TrimSpace(sessionCookie) != "" {
+		account.WebSessionCookie = strings.TrimSpace(sessionCookie)
+	}
+	account.UpdatedAt = p.now()
+	if err := p.saveLocked(); err != nil {
+		return AccountSnapshot{}, err
+	}
+	return copyAccount(account), nil
 }
 
 // RefreshFunc exchanges a refresh token for a new token set.
@@ -1351,6 +1393,7 @@ type PublicAccount struct {
 	Proxy                  string          `json:"proxy,omitempty"`
 	SharedProxy            bool            `json:"sharedProxy,omitempty"`
 	HasWebSessionToken     bool            `json:"hasWebSessionToken"`
+	HasWebSessionCookie    bool            `json:"hasWebSessionCookie"`
 	WebTokenHint           string          `json:"webTokenHint,omitempty"`
 	WebTokenExpiresAt      time.Time       `json:"webTokenExpiresAt,omitempty"`
 	WebAccountID           string          `json:"webAccountId,omitempty"`
@@ -1404,6 +1447,7 @@ func Public(account AccountSnapshot, maskedProxy string) PublicAccount {
 		CredentialGeneration:   account.CredentialGeneration,
 		Proxy:                  maskedProxy,
 		HasWebSessionToken:     hasWeb,
+		HasWebSessionCookie:    account.WebSessionCookie != "",
 		WebTokenHint:           secretHint(account.WebSessionToken),
 		WebTokenExpiresAt:      webExpiresAt,
 		WebAccountID:           account.WebAccountID,
@@ -1668,6 +1712,10 @@ func (p *Pool) mergeImportedLocked(imported Account, presence map[string]any, ta
 	webChanged := false
 	if imported.WebSessionToken != "" && staged.WebSessionToken != imported.WebSessionToken {
 		staged.WebSessionToken = imported.WebSessionToken
+		webChanged = true
+	}
+	if imported.WebSessionCookie != "" && staged.WebSessionCookie != imported.WebSessionCookie {
+		staged.WebSessionCookie = imported.WebSessionCookie
 		webChanged = true
 	}
 	if imported.WebAccountID != "" && staged.WebAccountID != imported.WebAccountID {

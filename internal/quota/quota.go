@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,9 @@ type WebToken struct {
 	AccountID   string
 	UserID      string
 	Email       string
+	// SessionToken is the __Secure-next-auth.session-token login cookie. It
+	// outlives the 10-day access token and can renew it via /api/auth/session.
+	SessionToken string
 }
 
 // TokenExpiry decodes the unverified exp claim from a JWT access token for UI
@@ -98,7 +102,47 @@ func validAccountID(value string) bool {
 var (
 	bearerJWTExtractPattern  = regexp.MustCompile(`(?i)bearer\s+([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)`)
 	accountIDHeaderExtractRe = regexp.MustCompile(`(?i)chatgpt-account-id["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{1,128})`)
+	sessionTokenExtractRe    = regexp.MustCompile(`__Secure-next-auth\.session-token(?:\.(\d+))?=([A-Za-z0-9._~-]+)`)
 )
+
+// extractSessionToken pulls the NextAuth session cookie out of a cookie
+// header, a bash or Windows-cmd cURL snippet, or a fetch copy. NextAuth
+// chunks long values into .0/.1/... cookies; chunks are concatenated in
+// index order.
+func extractSessionToken(input string) string {
+	matches := sessionTokenExtractRe.FindAllStringSubmatch(input, -1)
+	if len(matches) == 0 {
+		return ""
+	}
+	chunks := map[int]string{}
+	chunked := false
+	single := ""
+	for _, m := range matches {
+		if m[1] == "" {
+			single = m[2]
+			continue
+		}
+		chunked = true
+		index, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		chunks[index] = m[2]
+	}
+	if !chunked {
+		return single
+	}
+	ordered := make([]int, 0, len(chunks))
+	for index := range chunks {
+		ordered = append(ordered, index)
+	}
+	sort.Ints(ordered)
+	var joined strings.Builder
+	for _, index := range ordered {
+		joined.WriteString(chunks[index])
+	}
+	return joined.String()
+}
 
 // ParseWebTokenInput accepts:
 //  1. Complete JSON copied from https://chatgpt.com/api/auth/session
@@ -111,28 +155,39 @@ func ParseWebTokenInput(input string) (WebToken, error) {
 		return WebToken{}, errors.New("quota: web token input is empty")
 	}
 	if !strings.HasPrefix(input, "{") {
+		var result WebToken
 		if m := bearerJWTExtractPattern.FindStringSubmatch(input); len(m) == 2 {
-			jwt := strings.TrimSpace(m[1])
-			result := WebToken{AccessToken: jwt, AccountID: accountIDFromJWT(jwt)}
+			result.AccessToken = strings.TrimSpace(m[1])
+			result.AccountID = accountIDFromJWT(result.AccessToken)
 			if am := accountIDHeaderExtractRe.FindStringSubmatch(input); len(am) == 2 && validAccountID(am[1]) {
 				result.AccountID = am[1]
 			}
-			return result, nil
+		} else if len(strings.Split(input, ".")) == 3 && !strings.ContainsAny(input, " \t\r\n") {
+			result.AccessToken = input
+			result.AccountID = accountIDFromJWT(input)
 		}
-		if len(strings.Split(input, ".")) != 3 || strings.ContainsAny(input, " \t\r\n") {
+		result.SessionToken = extractSessionToken(input)
+		if result.SessionToken == "" && result.AccessToken == "" &&
+			len(strings.Split(input, ".")) == 5 && !strings.ContainsAny(input, " \t\r\n") {
+			// A bare NextAuth JWE (5 dot-separated segments, some possibly
+			// empty) is the session cookie value pasted on its own.
+			result.SessionToken = input
+		}
+		if result.AccessToken == "" && result.SessionToken == "" {
 			return WebToken{}, errors.New("quota: raw web token is not a JWT")
 		}
-		return WebToken{AccessToken: input, AccountID: accountIDFromJWT(input)}, nil
+		return result, nil
 	}
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(input), &raw); err != nil {
 		return WebToken{}, fmt.Errorf("quota: session JSON is invalid: %w", err)
 	}
 	token := stringValue(raw, "accessToken", "access_token", "token")
-	if token == "" {
+	result := WebToken{AccessToken: token, AccountID: accountIDFromJWT(token)}
+	result.SessionToken = stringValue(raw, "sessionToken", "session_token")
+	if result.AccessToken == "" && result.SessionToken == "" {
 		return WebToken{}, errors.New("quota: session JSON does not contain accessToken")
 	}
-	result := WebToken{AccessToken: token, AccountID: accountIDFromJWT(token)}
 	if account, ok := raw["account"].(map[string]any); ok {
 		result.AccountID = stringValue(account, "id", "account_id", "accountId")
 	}

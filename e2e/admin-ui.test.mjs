@@ -174,3 +174,22 @@ test('api() describes proxy HTML error pages instead of dumping raw markup', asy
   assert.match(message, /Bad gateway/);
   assert.ok(!message.includes('<html'), 'message must not contain raw HTML: ' + message);
 });
+
+test('generated client snippets use the browser origin behind an HTTPS proxy', () => {
+  const ui = browser({ window: { location: { hash: '', origin: 'https://gateway.example.com' } } });
+  ui.include('function clientBaseURL(', '/* ---------- Models & Runtime Diagnostics ---------- */');
+  ui.run('state.clientConfig = { baseUrl: "http://gateway.example.com/v1" }; state.apiKeys = []; state.models = [];');
+  const snippet = ui.run('buildSnippet("codex")');
+  assert.match(snippet, /base_url = "https:\/\/gateway\.example\.com\/v1"/);
+  assert.ok(!snippet.includes('http://gateway.example.com'));
+});
+
+test('webTokenStatus reports auto-renewal when a login cookie is bound', async () => {
+  const ui = browser({});
+  ui.include('function webTokenStatus(', 'function accountNeedsAttention(');
+  const expired = ui.run('webTokenStatus({ hasWebSessionToken: true, hasWebSessionCookie: true, webTokenExpiresAt: "2020-01-01T00:00:00Z" })');
+  assert.equal(expired.state, 'ok');
+  assert.equal(expired.short, '自动续期');
+  const missing = ui.run('webTokenStatus({ hasWebSessionToken: false, hasWebSessionCookie: false })');
+  assert.equal(missing.state, 'missing');
+});

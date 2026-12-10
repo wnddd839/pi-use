@@ -40,6 +40,7 @@ type tokenRecord struct {
 	Scope            string    `json:"scope,omitempty"`
 	TokenExpiresAt   time.Time `json:"tokenExpiresAt"`
 	WebSessionToken  string    `json:"webSessionToken,omitempty"`
+	WebSessionCookie string    `json:"webSessionCookie,omitempty"`
 	WebAccountID     string    `json:"webAccountId,omitempty"`
 }
 
@@ -62,7 +63,7 @@ func (p *Pool) ExportTokens(ids ...string) ([]byte, error) {
 			ID: a.ID, Label: a.Label, Email: a.Email, Subject: a.Subject, Name: a.Name,
 			ChatGPTAccountID: a.ChatGPTAccountID, ClientID: a.ClientID, AccessToken: a.AccessToken,
 			RefreshToken: a.RefreshToken, IDToken: a.IDToken, Scope: a.Scope, TokenExpiresAt: a.TokenExpiresAt,
-			WebSessionToken: a.WebSessionToken, WebAccountID: a.WebAccountID,
+			WebSessionToken: a.WebSessionToken, WebSessionCookie: a.WebSessionCookie, WebAccountID: a.WebAccountID,
 		}
 		if record.complete() {
 			file.Accounts = append(file.Accounts, record)
@@ -90,7 +91,7 @@ func (p *Pool) ImportTokens(raw []byte) (ImportResult, error) {
 			ID: r.ID, Label: r.Label, Email: r.Email, Subject: r.Subject, Name: r.Name,
 			ChatGPTAccountID: r.ChatGPTAccountID, ClientID: r.ClientID, AccessToken: r.AccessToken,
 			RefreshToken: r.RefreshToken, IDToken: r.IDToken, Scope: r.Scope, TokenExpiresAt: r.TokenExpiresAt,
-			WebSessionToken: r.WebSessionToken, WebAccountID: r.WebAccountID,
+			WebSessionToken: r.WebSessionToken, WebSessionCookie: r.WebSessionCookie, WebAccountID: r.WebAccountID,
 		}, map[string]any{"enabled": false}, true)
 		if err != nil {
 			return result, err

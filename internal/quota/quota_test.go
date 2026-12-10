@@ -32,6 +32,59 @@ func TestParseWebTokenInputRawAndSessionJSON(t *testing.T) {
 	}
 }
 
+func TestParseWebTokenInputSessionCookieExtraction(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		wantToken string
+		wantST    string
+	}{
+		{
+			name:      "session JSON with sessionToken",
+			input:     `{"accessToken":"jwt.token.value","sessionToken":"st-json","account":{"id":"acct-1"}}`,
+			wantToken: "jwt.token.value",
+			wantST:    "st-json",
+		},
+		{
+			name:   "cookie header",
+			input:  "cookie: __Secure-next-auth.session-token=st-single; oai-did=x",
+			wantST: "st-single",
+		},
+		{
+			name:   "chunked cookie out of order",
+			input:  "cookie: __Secure-next-auth.session-token.1=unk; __Secure-next-auth.session-token.0=st-ch",
+			wantST: "st-chunk",
+		},
+		{
+			name:   "windows cmd curl",
+			input:  `curl -b ^"__Secure-next-auth.session-token=abc.def^" https://chatgpt.com/`,
+			wantST: "abc.def",
+		},
+		{
+			name:   "bare 5-part jwe",
+			input:  "eyJhbGciOiJkaXIifQ..aXY.CGNpcGhlcg.dGFn",
+			wantST: "eyJhbGciOiJkaXIifQ..aXY.CGNpcGhlcg.dGFn",
+		},
+		{
+			name:      "bearer curl with cookie yields both",
+			input:     "curl 'https://chatgpt.com/backend-api/wham/usage' -H 'authorization: Bearer aaa.bbb.ccc' -b '__Secure-next-auth.session-token=st-both'",
+			wantToken: "aaa.bbb.ccc",
+			wantST:    "st-both",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			token, err := ParseWebTokenInput(tc.input)
+			if err != nil {
+				t.Fatalf("parse failed: %v", err)
+			}
+			if token.AccessToken != tc.wantToken || token.SessionToken != tc.wantST {
+				t.Fatalf("got access=%q st=%q, want access=%q st=%q", token.AccessToken, token.SessionToken, tc.wantToken, tc.wantST)
+			}
+		})
+	}
+}
+
 func TestFetchHeadersAndNestedUsageJSON(t *testing.T) {
 	reset := time.Now().Add(20 * time.Minute).UTC().Truncate(time.Second)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -115,10 +115,12 @@ func run() error {
 		journal, _ = usage.Open("")
 	}
 	gatewayService.Journal = journal
+	quotaClient := quota.NewClient(cfg.UsageURL)
+	quotaClient.SessionURL = cfg.SessionURL
 	adminHandler := &admin.Handler{
 		Pool:          accountPool,
 		OAuth:         oauthManager,
-		Quota:         quota.NewClient(cfg.UsageURL),
+		Quota:         quotaClient,
 		Gateway:       gatewayService,
 		AdminPassword: cfg.AdminPassword,
 		ConfigInfo:    cfg.Public(),

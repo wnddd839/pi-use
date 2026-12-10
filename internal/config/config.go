@@ -22,6 +22,7 @@ const (
 	DefaultTokenURL          = "https://auth.openai.com/api/accounts/oauth/token"
 	DefaultResource          = "https://api.openai.com/v1"
 	DefaultUsageURL          = "https://chatgpt.com/backend-api/wham/usage"
+	DefaultSessionURL        = "https://chatgpt.com/api/auth/session"
 	DefaultOAuthRedirectURI  = "http://127.0.0.1:1455/auth/callback"
 	DefaultMaxBodyBytes      = int64(32 << 20)
 	DefaultRetryBudget       = 3
@@ -43,6 +44,7 @@ type Config struct {
 	TokenURL                 string
 	OAuthResource            string
 	UsageURL                 string
+	SessionURL               string
 	MaxBodyBytes             int64
 	RetryBudget              int
 	ModelsCacheTTL           time.Duration
@@ -67,6 +69,7 @@ func Default() Config {
 		TokenURL:            DefaultTokenURL,
 		OAuthResource:       DefaultResource,
 		UsageURL:            DefaultUsageURL,
+		SessionURL:          DefaultSessionURL,
 		MaxBodyBytes:        DefaultMaxBodyBytes,
 		RetryBudget:         DefaultRetryBudget,
 		ModelsCacheTTL:      time.Minute,
@@ -105,6 +108,7 @@ func LoadEnv(getenv func(string) string) (Config, error) {
 	setString(getenv, "PI_CODEX_AUTH_TOKEN_URL", &c.TokenURL)
 	setString(getenv, "PI_CODEX_OAUTH_RESOURCE", &c.OAuthResource)
 	setString(getenv, "PI_CODEX_CHATGPT_USAGE_URL", &c.UsageURL)
+	setString(getenv, "PI_CODEX_CHATGPT_SESSION_URL", &c.SessionURL)
 	if raw := strings.TrimSpace(getenv("PI_CODEX_API_KEYS")); raw != "" {
 		c.APIKeys = splitCSV(raw)
 	} else if raw = strings.TrimSpace(getenv("PI_CODEX_API_KEY")); raw != "" {
@@ -150,11 +154,12 @@ func LoadEnv(getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("config: durations must be positive")
 	}
 	for name, value := range map[string]string{
-		"PI_CODEX_UPSTREAM_BASE_URL":  c.UpstreamBaseURL,
-		"PI_CODEX_AUTH_AUTHORIZE_URL": c.AuthorizeURL,
-		"PI_CODEX_AUTH_TOKEN_URL":     c.TokenURL,
-		"PI_CODEX_OAUTH_RESOURCE":     c.OAuthResource,
-		"PI_CODEX_CHATGPT_USAGE_URL":  c.UsageURL,
+		"PI_CODEX_UPSTREAM_BASE_URL":   c.UpstreamBaseURL,
+		"PI_CODEX_AUTH_AUTHORIZE_URL":  c.AuthorizeURL,
+		"PI_CODEX_AUTH_TOKEN_URL":      c.TokenURL,
+		"PI_CODEX_OAUTH_RESOURCE":      c.OAuthResource,
+		"PI_CODEX_CHATGPT_USAGE_URL":   c.UsageURL,
+		"PI_CODEX_CHATGPT_SESSION_URL": c.SessionURL,
 	} {
 		if err := egress.ValidateEndpointURL(value, name); err != nil {
 			return Config{}, err
@@ -258,6 +263,7 @@ func (c Config) Public() map[string]any {
 		"tokenUrl":            c.TokenURL,
 		"oauthResource":       c.OAuthResource,
 		"usageUrl":            c.UsageURL,
+		"sessionUrl":          c.SessionURL,
 		"maxBodyBytes":        c.MaxBodyBytes,
 		"retryBudget":         c.RetryBudget,
 		"modelsCacheTtl":      c.ModelsCacheTTL.String(),

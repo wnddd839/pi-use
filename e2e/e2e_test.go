@@ -52,12 +52,13 @@ type recordedRequest struct {
 }
 
 type fakeUpstream struct {
-	t          *testing.T
-	server     *httptest.Server
-	mu         sync.Mutex
-	requests   []recordedRequest
-	failModels bool
-	modelsBody string
+	t                 *testing.T
+	server            *httptest.Server
+	mu                sync.Mutex
+	requests          []recordedRequest
+	failModels        bool
+	modelsBody        string
+	lastSessionCookie string
 }
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {
@@ -109,9 +110,35 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 			_, _ = fmt.Fprint(w, `<html><title>Just a moment...</title></html>`)
 			return
 		}
+		if strings.Contains(auth, "web-expired") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = fmt.Fprint(w, `{"detail":"expired"}`)
+			return
+		}
 		time.Sleep(time.Second)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"plan_type":"plus","email":"web@example.com","account_id":"acct-web","rate_limit":{"allowed":true,"limit_reached":false},"credits":{"has_credits":false}}`)
+	})
+	mux.HandleFunc("/api/auth/session", func(w http.ResponseWriter, r *http.Request) {
+		cookie := ""
+		if c, err := r.Cookie("__Secure-next-auth.session-token"); err == nil {
+			cookie = c.Value
+		}
+		f.mu.Lock()
+		f.lastSessionCookie = cookie
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch cookie {
+		case "st-good":
+			_, _ = fmt.Fprintf(w, `{"accessToken":%q,"sessionToken":"st-rotated","user":{"email":"web@example.com"}}`, webJWT("web-renewed"))
+		case "st-setcookie":
+			w.Header().Add("Set-Cookie", "__Secure-next-auth.session-token.0=st-ch; Path=/")
+			w.Header().Add("Set-Cookie", "__Secure-next-auth.session-token.1=unk; Path=/")
+			_, _ = fmt.Fprintf(w, `{"accessToken":%q}`, webJWT("web-renewed2"))
+		default:
+			_, _ = fmt.Fprint(w, `{}`)
+		}
 	})
 	f.server = httptest.NewServer(mux)
 	t.Cleanup(f.server.Close)
@@ -264,6 +291,7 @@ func startGatewayIn(t *testing.T, fake *fakeUpstream, dir string) *gateway {
 		fmt.Sprintf("PI_CODEX_OAUTH_CALLBACK_ADDR=127.0.0.1:%d", callbackPort),
 		"PI_CODEX_UPSTREAM_BASE_URL="+fake.server.URL+"/v1",
 		"PI_CODEX_CHATGPT_USAGE_URL="+fake.server.URL+"/backend-api/wham/usage",
+		"PI_CODEX_CHATGPT_SESSION_URL="+fake.server.URL+"/api/auth/session",
 		"PI_CODEX_API_KEYS=test-key",
 		"PI_CODEX_MODELS_CACHE_TTL=1s",
 	)
@@ -1278,6 +1306,128 @@ func TestWebQuotaRefreshErrorsAndConcurrency(t *testing.T) {
 	}
 	if elapsed >= 3*time.Second {
 		t.Fatalf("refresh-all took %v, want < 3s (concurrent)", elapsed)
+	}
+}
+
+func TestWebSessionCookieRenewal(t *testing.T) {
+	fake := newFakeUpstream(t)
+	// credential exports require a configured admin password, so this gateway
+	// runs with one and every admin call below authenticates
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pi.env"), []byte("PI_CODEX_ADMIN_PASSWORD=test-admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := startGatewayIn(t, fake, dir)
+	authed := func(method, path, payload string) (int, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(method, g.base+path, strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer test-admin")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, body
+	}
+	importPayload, _ := json.Marshal(map[string]any{"accounts": []map[string]any{account("web", "tok-web")}})
+	if status, body := authed("POST", "/admin/api/accounts/import", string(importPayload)); status != 200 {
+		t.Fatalf("import status=%d body=%s", status, body)
+	}
+	var accountID string
+	{
+		status, body := authed("GET", "/admin/api/accounts", "")
+		if status != 200 {
+			t.Fatalf("accounts status=%d body=%s", status, body)
+		}
+		var out struct {
+			Accounts []map[string]any `json:"accounts"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil || len(out.Accounts) != 1 {
+			t.Fatalf("accounts decode: %v: %s", err, body)
+		}
+		accountID, _ = out.Accounts[0]["id"].(string)
+	}
+	patch := func(input string) (int, []byte) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"webSessionToken": input, "fetchQuota": true})
+		return authed("PATCH", "/admin/api/accounts/"+accountID, string(payload))
+	}
+	quotaError := func(body []byte) string {
+		t.Helper()
+		var out struct {
+			Account    map[string]any `json:"account"`
+			QuotaError string         `json:"quotaError"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("patch decode: %v: %s", err, body)
+		}
+		return out.QuotaError
+	}
+	exportedCookie := func() string {
+		t.Helper()
+		status, body := authed("GET", "/admin/api/accounts/export?full=true&id="+accountID, "")
+		if status != 200 {
+			t.Fatalf("export status=%d body=%s", status, body)
+		}
+		var out struct {
+			Accounts []map[string]any `json:"accounts"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil || len(out.Accounts) != 1 {
+			t.Fatalf("export decode: %v: %s", err, body)
+		}
+		cookie, _ := out.Accounts[0]["webSessionCookie"].(string)
+		return cookie
+	}
+
+	// 1. expired access token + good cookie: 401 -> renew -> retry succeeds,
+	// and the rotated cookie from the JSON is stored
+	sessionJSON := `{"accessToken":"` + webJWT("web-expired") + `","sessionToken":"st-good","account":{"id":"acct-web"}}`
+	status, body := patch(sessionJSON)
+	if status != 200 {
+		t.Fatalf("patch status=%d body=%s", status, body)
+	}
+	if msg := quotaError(body); msg != "" {
+		t.Fatalf("unexpected quotaError: %q", msg)
+	}
+	var patched struct {
+		Account map[string]any `json:"account"`
+	}
+	if err := json.Unmarshal(body, &patched); err != nil {
+		t.Fatal(err)
+	}
+	if patched.Account["hasWebSessionCookie"] != true {
+		t.Fatalf("hasWebSessionCookie missing: %s", body)
+	}
+	if patched.Account["quota"] == nil {
+		t.Fatalf("quota snapshot missing after renewal retry: %s", body)
+	}
+	if got := exportedCookie(); got != "st-rotated" {
+		t.Fatalf("stored cookie=%q want st-rotated", got)
+	}
+
+	// 2. ST-only bash cURL input: renews before the first fetch, rotated
+	// cookie arrives chunked via Set-Cookie
+	curlSnippet := "curl 'https://chatgpt.com/api/auth/session' \\n  -b '__Secure-next-auth.session-token=st-setcookie; oai-did=x'"
+	status, body = patch(curlSnippet)
+	if status != 200 {
+		t.Fatalf("patch2 status=%d body=%s", status, body)
+	}
+	if msg := quotaError(body); msg != "" {
+		t.Fatalf("unexpected quotaError: %q", msg)
+	}
+	if got := exportedCookie(); got != "st-chunk" {
+		t.Fatalf("stored cookie=%q want st-chunk", got)
+	}
+
+	// 3. dead cookie: renewal fails with an actionable error
+	status, body = patch(`__Secure-next-auth.session-token=st-dead`)
+	if status != 200 {
+		t.Fatalf("patch3 status=%d body=%s", status, body)
+	}
+	if msg := quotaError(body); !strings.Contains(msg, "login cookie expired") {
+		t.Fatalf("quotaError=%q want login-cookie-expired detail", msg)
 	}
 }
 
