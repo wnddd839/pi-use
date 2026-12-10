@@ -783,8 +783,17 @@ func selectable(account *Account, now time.Time) bool {
 	return account != nil && account.Enabled && !effectiveCooldownUntil(account).After(now) && account.AccessToken != ""
 }
 
-func quotaEmpty(account *Account) bool {
-	return account.Quota != nil && account.Quota.ComputeRemainingPercent() <= 0
+func quotaEmpty(account *Account, now time.Time) bool {
+	if account.Quota == nil || account.Quota.ComputeRemainingPercent() > 0 {
+		return false
+	}
+	// Snapshots refresh only manually, so a snapshot whose windows have
+	// reset since it was fetched is stale and must not deprioritize the
+	// account.
+	if reset, ok := account.Quota.EarliestActiveReset(account.Quota.FetchedAt); ok && !reset.After(now) {
+		return false
+	}
+	return true
 }
 
 func (p *Pool) sweepSessionsLocked(now time.Time) {
@@ -879,7 +888,7 @@ func (p *Pool) AcquireWith(sessionKey string, sel Selection) (AccountSnapshot, e
 		}
 		fillFirst := sel.Strategy == StrategyFillFirst
 		sort.SliceStable(candidates, func(i, j int) bool {
-			iEmpty, jEmpty := quotaEmpty(candidates[i]), quotaEmpty(candidates[j])
+			iEmpty, jEmpty := quotaEmpty(candidates[i], now), quotaEmpty(candidates[j], now)
 			if iEmpty != jEmpty {
 				return !iEmpty
 			}

@@ -2,6 +2,7 @@ package pool
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +108,66 @@ func TestUpdateQuotaClearsOnlyQuotaCooldown(t *testing.T) {
 	account, _ = p.Get(id)
 	if account.CooldownSource != "upstream" || !account.CooldownUntil.Equal(upstreamUntil) {
 		t.Fatalf("healthy quota incorrectly cleared upstream cooldown: %+v", account)
+	}
+}
+
+func TestStaleQuotaSnapshotDoesNotDeprioritizeAccount(t *testing.T) {
+	fetchedAt := time.Now()
+	clock := fetchedAt
+	p, err := OpenWithClock(filepath.Join(t.TempDir(), "state.json"), time.Hour, func() time.Time { return clock })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	// fill_first prefers the earliest-created account; the stale account is
+	// created first so natural order picks it unless quotaEmpty forces it last.
+	staleID := addTestAccount(t, p, "stale@example.com", clock.Add(time.Hour))
+	// the mutable clock is frozen, so step it to keep CreatedAt ordering
+	// deterministic (fill_first ties break on random IDs otherwise)
+	clock = clock.Add(time.Second)
+	_ = addTestAccount(t, p, "other@example.com", clock.Add(time.Hour))
+	stale := quota.Snapshot{
+		Allowed: true, LimitReached: true, FetchedAt: fetchedAt,
+		PrimaryWindow: &quota.RateWindow{UsedPercent: 100, ResetAt: fetchedAt.Add(time.Hour)},
+	}
+	if err := p.UpdateQuotaIfVersion(staleID, 0, stale); err != nil {
+		t.Fatal(err)
+	}
+	account, _ := p.Get(staleID)
+	if account.Quota == nil {
+		t.Fatal("quota snapshot not stored")
+	}
+	// advance past the window reset: the quota cooldown has expired, and the
+	// now-stale snapshot must not keep the account sorted last either
+	clock = fetchedAt.Add(2 * time.Hour)
+	got, err := p.AcquireWith("", Selection{Strategy: StrategyFillFirst})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != staleID {
+		t.Fatalf("stale-quota account not in natural order, picked %q", got.ID)
+	}
+
+	// control: while the window is still active the exhausted account sorts last
+	clock2 := fetchedAt
+	p2, err := OpenWithClock(filepath.Join(t.TempDir(), "state.json"), time.Hour, func() time.Time { return clock2 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p2.Close() }()
+	staleID2 := addTestAccount(t, p2, "stale@example.com", fetchedAt.Add(time.Hour))
+	clock2 = clock2.Add(time.Second)
+	otherID2 := addTestAccount(t, p2, "other@example.com", fetchedAt.Add(time.Hour))
+	if err := p2.UpdateQuotaIfVersion(staleID2, 0, stale); err != nil {
+		t.Fatal(err)
+	}
+	clock2 = fetchedAt.Add(30 * time.Minute)
+	got, err = p2.AcquireWith("", Selection{Strategy: StrategyFillFirst})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != otherID2 {
+		t.Fatalf("active exhausted account must sort last, picked %q (want %q)", got.ID, otherID2)
 	}
 }
 

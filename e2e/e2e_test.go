@@ -91,6 +91,12 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = fmt.Fprint(w, `{"error":{"code":"subscription_sharing_user_not_eligible","message":"not eligible"}}`)
 			return
+		case strings.Contains(auth, "tok-edge"):
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>`)
+			return
 		}
 		serveResponsesStream(w, body)
 	})
@@ -408,7 +414,7 @@ func (g *gateway) adminAccounts(t *testing.T) []map[string]any {
 }
 
 func tokOf(auth string) string {
-	for _, tok := range []string{"tok-quota", "tok-ineligible", "tok-ok", "tok-ok2"} {
+	for _, tok := range []string{"tok-quota", "tok-ineligible", "tok-edge", "tok-ok", "tok-ok2"} {
 		if strings.Contains(auth, tok) {
 			return tok
 		}
@@ -1085,6 +1091,58 @@ func TestIneligibleAccountFailsOver(t *testing.T) {
 				t.Fatalf("cooldown=%v want ~30min", remaining)
 			}
 		}
+	}
+}
+
+func TestEdgeBlockedAccountFailsOver(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+	// fill_first prefers the earliest-created account, so the edge-blocked
+	// account imported first is tried before the healthy one.
+	g.importAccounts(t, account("edge", "tok-edge"), account("ok", "tok-ok"))
+	headers := map[string]string{"Session-Id": "edge-failover-test"}
+	for i := 0; i < 2; i++ {
+		status, body, _ := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "x", "stream": false}, headers)
+		if status != 200 {
+			t.Fatalf("request %d status=%d body=%s", i, status, body)
+		}
+	}
+	seenEdge := false
+	for _, r := range fake.responsesRequests() {
+		if tokOf(r.Auth) == "tok-edge" {
+			seenEdge = true
+		}
+	}
+	if !seenEdge {
+		t.Fatal("edge account was never tried upstream")
+	}
+	edgeCooled := false
+	for _, a := range g.adminAccounts(t) {
+		if a["label"] == "edge" {
+			until, _ := a["upstreamCooldownUntil"].(string)
+			if until != "" && !strings.HasPrefix(until, "0001-") {
+				edgeCooled = true
+			}
+		}
+	}
+	if !edgeCooled {
+		t.Fatal("edge-blocked account has no upstream cooldown")
+	}
+
+	// with only the blocked account, clients must get JSON, never the raw
+	// Cloudflare HTML page
+	fresh := newFakeUpstream(t)
+	g2 := startGateway(t, fresh)
+	g2.importAccounts(t, account("edge", "tok-edge"))
+	status, body, header := g2.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "x", "stream": false}, nil)
+	if status != 403 {
+		t.Fatalf("lone edge account status=%d body=%s", status, body)
+	}
+	if ct := header.Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("content-type=%q want json", ct)
+	}
+	if strings.Contains(string(body), "<html") {
+		t.Fatalf("response leaked HTML: %s", body)
 	}
 }
 

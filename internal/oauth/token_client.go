@@ -131,6 +131,9 @@ func (c *HTTPTokenClient) do(ctx context.Context, proxy string, form url.Values,
 	var decoded tokenEndpointResponse
 	if len(body) > 0 {
 		if err := json.Unmarshal(body, &decoded); err != nil {
+			if response.StatusCode < 200 || response.StatusCode >= 300 {
+				return TokenSet{}, fmt.Errorf("oauth: token endpoint HTTP %d (non-JSON response, possibly blocked by Cloudflare)", response.StatusCode)
+			}
 			return TokenSet{}, fmt.Errorf("oauth: token endpoint returned invalid JSON")
 		}
 	}

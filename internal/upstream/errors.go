@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,7 +96,7 @@ func ClassifyHTTP(status int, body []byte, header http.Header) *Error {
 	lower := strings.ToLower(string(body))
 	kind := KindClient
 	switch {
-	case isAccountLevelHTTP(status, lower, body):
+	case isAccountLevelHTTP(status, lower, body, header):
 		kind = KindAccount
 	case status == http.StatusUnauthorized || strings.Contains(lower, "subscription_sharing_invalid_user"):
 		kind = KindAuth
@@ -122,14 +123,20 @@ func ClassifyHTTP(status int, body []byte, header http.Header) *Error {
 // isAccountLevelHTTP detects SIWC account-level failures: explicit account
 // error codes, or a direct-admission 403 carrying only a {"detail": ...}
 // policy message without a structured error object.
-func isAccountLevelHTTP(status int, lower string, body []byte) bool {
+func isAccountLevelHTTP(status int, lower string, body []byte, header http.Header) bool {
 	if strings.Contains(lower, "subscription_sharing_user_not_eligible") ||
 		strings.Contains(lower, "chatpass_v2_scope_not_authorized") ||
-		strings.Contains(lower, "chatpass_v2_invalid_authorization_context") {
+		strings.Contains(lower, "chatpass_v2_invalid_authorization_context") ||
+		strings.Contains(lower, "unsupported_country_region_territory") {
 		return true
 	}
 	if status != http.StatusForbidden {
 		return false
+	}
+	// A Cloudflare challenge or HTML error page on a 403 means the account's
+	// egress IP is blocked at the edge, not that the request is malformed.
+	if header.Get("Cf-Mitigated") == "challenge" || IsHTMLResponse(header, body) {
+		return true
 	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(body, &object); err != nil {
@@ -138,6 +145,17 @@ func isAccountLevelHTTP(status int, lower string, body []byte) bool {
 	_, hasDetail := object["detail"]
 	_, hasError := object["error"]
 	return hasDetail && !hasError
+}
+
+// IsHTMLResponse reports whether an upstream response is an HTML page rather
+// than an API payload, either by content type or by leading markup. Edge
+// blocks (Cloudflare challenge pages, nginx error pages) are HTML.
+func IsHTMLResponse(header http.Header, body []byte) bool {
+	if strings.Contains(header.Get("Content-Type"), "text/html") {
+		return true
+	}
+	trimmed := bytes.TrimSpace(body)
+	return len(trimmed) > 0 && trimmed[0] == '<'
 }
 
 func parseRetryAfter(value string) time.Duration {

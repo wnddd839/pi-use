@@ -227,6 +227,24 @@ func TestRefreshAllowsOmittedIDTokenButRequiresDirectScope(t *testing.T) {
 	}
 }
 
+func TestRefreshNonJSONErrorKeepsStatusAndStaysRetriable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<html><title>Just a moment...</title></html>`))
+	}))
+	defer server.Close()
+	client := NewHTTPTokenClient(server.URL)
+	client.ClientForProxy = testHTTPClient
+	_, err := client.Refresh(context.Background(), RefreshRequest{ClientID: "oaiapp", RefreshToken: "refresh-old", Resource: "https://api.openai.com/v1"})
+	if err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected HTTP 403 error, got %v", err)
+	}
+	if IsTerminalRefreshError(err) {
+		t.Fatalf("non-JSON error must not be terminal: %v", err)
+	}
+}
+
 func TestManualCallbackRejectsWrongOriginWithoutConsumingState(t *testing.T) {
 	manager := NewManager(ManagerConfig{
 		AuthorizeURL: "https://auth.test/authorize",

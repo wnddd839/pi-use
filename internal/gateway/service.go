@@ -476,15 +476,27 @@ func writeOpenAIError(w http.ResponseWriter, status int, errorType, message stri
 }
 
 func writeVerbatimUpstreamError(w http.ResponseWriter, upstreamErr *upstream.Error) {
+	status := upstreamErr.StatusCode
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
+	if upstream.IsHTMLResponse(upstreamErr.Header, upstreamErr.Body) {
+		// Never forward edge HTML pages (Cloudflare challenges, proxy error
+		// pages) to OpenAI-compatible clients; they expect JSON.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		encoded, _ := json.Marshal(map[string]any{"error": map[string]any{
+			"message": fmt.Sprintf("upstream returned an HTML error page (HTTP %d); the account egress may be blocked by Cloudflare", status),
+			"type":    "upstream_error",
+		}})
+		_, _ = w.Write(encoded)
+		return
+	}
 	contentType := upstreamErr.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/json"
 	}
 	w.Header().Set("Content-Type", contentType)
-	status := upstreamErr.StatusCode
-	if status == 0 {
-		status = http.StatusBadGateway
-	}
 	w.WriteHeader(status)
 	if len(upstreamErr.Body) > 0 {
 		_, _ = w.Write(upstreamErr.Body)
