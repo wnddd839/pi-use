@@ -556,7 +556,7 @@ func (m *Manager) CallbackHandler() http.Handler {
 		}
 		_, _ = w.Write([]byte(renderLaunchPage(
 			"官方 SIWC 登录完成",
-			"智能体 API 凭据已入池（直连 api.openai.com/v1）。如需在控制台查看 5 小时 / 7 天独立额度，可直接点击下方打开 chatgpt.com/api/auth/session 复制当前登录态 JSON，返回控制台粘贴即可完成（全程不走 Codex 授权）。",
+			"账号已添加。返回控制台绑定 ChatGPT 登录 Cookie，即可查询 5 小时和 7 天网页额度。",
 			true,
 			returnURL,
 			"https://chatgpt.com/api/auth/session",
@@ -574,11 +574,11 @@ func renderLaunchPage(title, message string, success bool, returnURL, sessionURL
 	}
 	extraActions := ""
 	if success && sessionURL != "" {
-		extraActions = `<a class="btn ghost" href="` + html.EscapeString(sessionURL) + `" target="_blank" rel="noreferrer">打开 session JSON ↗</a>`
+		extraActions = `<a class="btn ghost" href="` + html.EscapeString(sessionURL) + `" target="_blank" rel="noreferrer">打开备用会话 JSON ↗</a>`
 	}
 	usageHint := ""
 	if success {
-		usageHint = `<div class="tip">提示：浏览器已处于登录态，打开 <code>chatgpt.com/api/auth/session</code> 后直接全选复制（Ctrl+A / Ctrl+C），再切回控制台粘贴即可同步 5 小时与 7 天额度；官网明细页位于 <a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer">chatgpt.com/settings/usage</a>。</div>`
+		usageHint = `<div class="tip">在已登录的 <a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer">ChatGPT 用量页</a>打开开发者工具，从「Application → Cookies」复制 <code>__Secure-next-auth.session-token</code> 的值，再回控制台粘贴。</div>`
 	}
 	return `<!doctype html>
 <html lang="zh-CN">

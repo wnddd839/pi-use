@@ -51,6 +51,11 @@ func TestParseWebTokenInputSessionCookieExtraction(t *testing.T) {
 			wantST: "st-single",
 		},
 		{
+			name:   "named cookie with three segments",
+			input:  "__Secure-next-auth.session-token=aaa.bbb.ccc",
+			wantST: "aaa.bbb.ccc",
+		},
+		{
 			name:   "chunked cookie out of order",
 			input:  "cookie: __Secure-next-auth.session-token.1=unk; __Secure-next-auth.session-token.0=st-ch",
 			wantST: "st-chunk",

@@ -155,18 +155,17 @@ func ParseWebTokenInput(input string) (WebToken, error) {
 		return WebToken{}, errors.New("quota: web token input is empty")
 	}
 	if !strings.HasPrefix(input, "{") {
-		var result WebToken
+		result := WebToken{SessionToken: extractSessionToken(input)}
 		if m := bearerJWTExtractPattern.FindStringSubmatch(input); len(m) == 2 {
 			result.AccessToken = strings.TrimSpace(m[1])
 			result.AccountID = accountIDFromJWT(result.AccessToken)
 			if am := accountIDHeaderExtractRe.FindStringSubmatch(input); len(am) == 2 && validAccountID(am[1]) {
 				result.AccountID = am[1]
 			}
-		} else if len(strings.Split(input, ".")) == 3 && !strings.ContainsAny(input, " \t\r\n") {
+		} else if result.SessionToken == "" && len(strings.Split(input, ".")) == 3 && !strings.ContainsAny(input, " \t\r\n") {
 			result.AccessToken = input
 			result.AccountID = accountIDFromJWT(input)
 		}
-		result.SessionToken = extractSessionToken(input)
 		if result.SessionToken == "" && result.AccessToken == "" &&
 			len(strings.Split(input, ".")) == 5 && !strings.ContainsAny(input, " \t\r\n") {
 			// A bare NextAuth JWE (5 dot-separated segments, some possibly

@@ -42,6 +42,8 @@ func TestMain(m *testing.M) {
 
 // ---------- fake upstream ----------
 
+const fakeWebLoginCookie = "eyJhbGciOiJkaXIifQ..aXY.CGNpcGhlcg.dGFn"
+
 type recordedRequest struct {
 	Method  string
 	Path    string
@@ -132,7 +134,7 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 		switch cookie {
 		case "st-good":
 			_, _ = fmt.Fprintf(w, `{"accessToken":%q,"sessionToken":"st-rotated","user":{"email":"web@example.com"}}`, webJWT("web-renewed"))
-		case "st-setcookie":
+		case fakeWebLoginCookie:
 			w.Header().Add("Set-Cookie", "__Secure-next-auth.session-token.0=st-ch; Path=/")
 			w.Header().Add("Set-Cookie", "__Secure-next-auth.session-token.1=unk; Path=/")
 			_, _ = fmt.Fprintf(w, `{"accessToken":%q}`, webJWT("web-renewed2"))
@@ -1407,10 +1409,9 @@ func TestWebSessionCookieRenewal(t *testing.T) {
 		t.Fatalf("stored cookie=%q want st-rotated", got)
 	}
 
-	// 2. ST-only bash cURL input: renews before the first fetch, rotated
+	// 2. Pasting just the Cookie value renews before the first fetch. The rotated
 	// cookie arrives chunked via Set-Cookie
-	curlSnippet := "curl 'https://chatgpt.com/api/auth/session' \\n  -b '__Secure-next-auth.session-token=st-setcookie; oai-did=x'"
-	status, body = patch(curlSnippet)
+	status, body = patch(fakeWebLoginCookie)
 	if status != 200 {
 		t.Fatalf("patch2 status=%d body=%s", status, body)
 	}
@@ -1420,6 +1421,15 @@ func TestWebSessionCookieRenewal(t *testing.T) {
 	if got := exportedCookie(); got != "st-chunk" {
 		t.Fatalf("stored cookie=%q want st-chunk", got)
 	}
+	fake.mu.Lock()
+	lastCookie := fake.lastSessionCookie
+	fake.mu.Unlock()
+	if lastCookie != fakeWebLoginCookie {
+		t.Fatal("session endpoint did not receive the pasted Cookie value")
+	}
+	if status, body := authed("POST", "/admin/api/accounts/"+accountID+"/quota", "{}"); status != 200 {
+		t.Fatalf("repeat refresh status=%d body=%s", status, body)
+	}
 
 	// 3. dead cookie: renewal fails with an actionable error
 	status, body = patch(`__Secure-next-auth.session-token=st-dead`)
@@ -1428,6 +1438,20 @@ func TestWebSessionCookieRenewal(t *testing.T) {
 	}
 	if msg := quotaError(body); !strings.Contains(msg, "login cookie expired") {
 		t.Fatalf("quotaError=%q want login-cookie-expired detail", msg)
+	}
+
+	// A still-valid access token can query usage even if the Cookie is dead.
+	payload := fmt.Appendf(nil, `{"exp":%d}`, time.Now().Add(30*time.Minute).Unix())
+	validWebToken := "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(payload) + ".still-valid"
+	sessionJSON = fmt.Sprintf(`{"accessToken":%q,"sessionToken":"st-dead"}`, validWebToken)
+	if status, body := patch(sessionJSON); status != 200 || quotaError(body) != "" {
+		t.Fatalf("valid access token could not query quota: status=%d body=%s", status, body)
+	}
+	if status, body := patch(webJWT("replacement")); status != 200 || quotaError(body) != "" {
+		t.Fatalf("token-only replacement failed: status=%d body=%s", status, body)
+	}
+	if got := exportedCookie(); got != "" {
+		t.Fatal("token-only replacement retained the previous Cookie")
 	}
 }
 

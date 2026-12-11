@@ -49,6 +49,7 @@ type Handler struct {
 	ProbeEndpoint     string
 	envMu             sync.Mutex
 	passwordMu        sync.RWMutex
+	quotaRefreshes    sync.Map // account ID -> completion channel for the active refresh
 }
 
 func (h *Handler) maxBodyBytes() int64 {
@@ -521,11 +522,8 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 				return
 			}
 			patch.WebSessionToken = &parsed.AccessToken
-			parsedAccountID := parsed.AccountID
-			patch.WebAccountID = &parsedAccountID
-			if parsed.SessionToken != "" {
-				patch.WebSessionCookie = &parsed.SessionToken
-			}
+			patch.WebAccountID = &parsed.AccountID
+			patch.WebSessionCookie = &parsed.SessionToken
 		}
 	}
 	for _, key := range []string{"webAccountId", "webAccountID", "web_account_id"} {
@@ -551,10 +549,8 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 	}
 	quotaErr := ""
 	if fetchQuota {
-		if updated, ok := h.Pool.Get(id); ok {
-			if err := h.refreshQuotaForAccount(r.Context(), updated); err != nil {
-				quotaErr = err.Error()
-			}
+		if err := h.refreshQuotaForAccount(r.Context(), id); err != nil {
+			quotaErr = err.Error()
 		}
 	}
 	account, _ := h.Pool.Get(id)
@@ -568,7 +564,7 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 func (h *Handler) webTokenForAccount(account pool.AccountSnapshot) (quota.WebToken, error) {
 	raw := strings.TrimSpace(account.WebSessionToken)
 	if raw == "" && strings.TrimSpace(account.WebSessionCookie) == "" {
-		return quota.WebToken{}, errors.New("未绑定 ChatGPT 网页 Token：请打开 chatgpt.com/api/auth/session 复制 JSON 后绑定")
+		return quota.WebToken{}, errors.New("未绑定 ChatGPT 网页额度凭据，请在管理台粘贴 ChatGPT 登录 Cookie")
 	}
 	if strings.HasPrefix(raw, "{") {
 		return quota.ParseWebTokenInput(raw)
@@ -581,9 +577,31 @@ func (h *Handler) webTokenForAccount(account pool.AccountSnapshot) (quota.WebTok
 	return token, nil
 }
 
-func (h *Handler) refreshQuotaForAccount(ctx context.Context, account pool.AccountSnapshot) error {
-	hasCookie := strings.TrimSpace(account.WebSessionCookie) != ""
-	renewed := false
+func (h *Handler) refreshQuotaForAccount(ctx context.Context, id string) error {
+	done := make(chan struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		active, exists := h.quotaRefreshes.LoadOrStore(id, done)
+		if !exists {
+			break
+		}
+		select {
+		case <-active.(chan struct{}):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	defer func() {
+		h.quotaRefreshes.Delete(id)
+		close(done)
+	}()
+
+	account, ok := h.Pool.Get(id)
+	if !ok {
+		return os.ErrNotExist
+	}
 	renew := func() error {
 		tok, err := h.Quota.RenewWebToken(ctx, account.WebSessionCookie, account.Proxy)
 		if err != nil {
@@ -594,34 +612,30 @@ func (h *Handler) refreshQuotaForAccount(ctx context.Context, account pool.Accou
 			return fmt.Errorf("网页 Token 自动续期失败：%w", err)
 		}
 		account = updated
-		renewed = true
 		return nil
 	}
-	if hasCookie {
-		expiring := false
-		if exp := quota.TokenExpiry(strings.TrimSpace(account.WebSessionToken)); !exp.IsZero() && !exp.After(time.Now().Add(time.Hour)) {
-			expiring = true
+	canRenew := strings.TrimSpace(account.WebSessionCookie) != ""
+	access := strings.TrimSpace(account.WebSessionToken)
+	expiresAt := quota.TokenExpiry(access)
+	if canRenew && (access == "" || (!expiresAt.IsZero() && !expiresAt.After(time.Now()))) {
+		if err := renew(); err != nil {
+			return err
 		}
-		if strings.TrimSpace(account.WebSessionToken) == "" || expiring {
-			if err := renew(); err != nil {
-				return err
-			}
+		canRenew = false
+	}
+	fetch := func() (quota.Snapshot, error) {
+		token, err := h.webTokenForAccount(account)
+		if err != nil {
+			return quota.Snapshot{}, err
 		}
+		return h.Quota.Fetch(ctx, token, account.Proxy)
 	}
-	token, err := h.webTokenForAccount(account)
-	if err != nil {
-		return err
-	}
-	snapshot, err := h.Quota.Fetch(ctx, token, account.Proxy)
-	if err != nil && quota.IsUnauthorized(err) && hasCookie && !renewed {
+	snapshot, err := fetch()
+	if canRenew && quota.IsUnauthorized(err) {
 		if renewErr := renew(); renewErr != nil {
 			return renewErr
 		}
-		token, err = h.webTokenForAccount(account)
-		if err != nil {
-			return err
-		}
-		snapshot, err = h.Quota.Fetch(ctx, token, account.Proxy)
+		snapshot, err = fetch()
 	}
 	if err != nil {
 		return err
@@ -630,12 +644,11 @@ func (h *Handler) refreshQuotaForAccount(ctx context.Context, account pool.Accou
 }
 
 func (h *Handler) refreshOneQuota(w http.ResponseWriter, r *http.Request, id string) {
-	account, ok := h.Pool.Get(id)
-	if !ok {
+	if _, ok := h.Pool.Get(id); !ok {
 		writeError(w, http.StatusNotFound, "account not found")
 		return
 	}
-	if err := h.refreshQuotaForAccount(r.Context(), account); err != nil {
+	if err := h.refreshQuotaForAccount(r.Context(), id); err != nil {
 		writeError(w, statusUpstreamFailed, err.Error())
 		return
 	}
@@ -659,7 +672,7 @@ func (h *Handler) refreshAllQuota(w http.ResponseWriter, r *http.Request) {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if err := h.refreshQuotaForAccount(ctx, account); err != nil {
+			if err := h.refreshQuotaForAccount(ctx, account.ID); err != nil {
 				entry["ok"] = false
 				entry["error"] = err.Error()
 			} else {

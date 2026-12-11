@@ -1,10 +1,14 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,6 +105,67 @@ func TestPatchAccountWithFetchQuotaReturnsSplitWindowsAndExpiry(t *testing.T) {
 	}
 	if out.Account.Quota.SecondaryWindow.LimitWindowSeconds != 604800 || out.Account.Quota.SecondaryWindow.UsedPercent != 41 {
 		t.Fatalf("unexpected 7d window: %+v", out.Account.Quota.SecondaryWindow)
+	}
+}
+
+func TestConcurrentQuotaRefreshReusesRenewedWebToken(t *testing.T) {
+	h := newAdminHarness(t)
+	id := addPhase2Account(t, h, "concurrent-webquota@example.com")
+	started := make(chan struct{})
+	allowRenewal := make(chan struct{})
+	release := sync.OnceFunc(func() { close(allowRenewal) })
+	defer release()
+	var renewals atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/session" {
+			if renewals.Add(1) == 1 {
+				close(started)
+				select {
+				case <-allowRenewal:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			_, _ = w.Write([]byte(`{"accessToken":"new-web-token","sessionToken":"rotated-cookie"}`))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer new-web-token" {
+			t.Error("usage request did not use the renewed Web token")
+		}
+		_, _ = w.Write([]byte(`{"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false}}`))
+	}))
+	t.Cleanup(srv.Close)
+	h.handler.Quota = quota.NewClient(srv.URL + "/usage")
+	h.handler.Quota.SessionURL = srv.URL + "/session"
+	res := adminRequest(h.handler, http.MethodPatch, "/admin/api/accounts/"+id,
+		`{"webSessionToken":"__Secure-next-auth.session-token=original-cookie"}`, true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("bind status=%d body=%s", res.Code, res.Body.String())
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- h.handler.refreshQuotaForAccount(ctx, id) }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("first renewal did not start")
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelWait()
+	if err := h.handler.refreshQuotaForAccount(waitCtx, id); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second refresh did not wait for the active renewal: %v", err)
+	}
+	release()
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := h.handler.refreshQuotaForAccount(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if got := renewals.Load(); got != 1 {
+		t.Fatalf("renewal requests = %d, want 1", got)
 	}
 }
 

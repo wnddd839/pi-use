@@ -112,7 +112,7 @@ test('late OAuth result cannot change the active flow; manual submit uses only t
   assert.equal(ui.run('state.webBindAccountId'), 'old-account');
 });
 
-test('pasting a Web Token waits for an explicit save or quota action', async () => {
+test('pasting a login cookie checks quota with one click', async () => {
   const payloads = [];
   const ui = browser({
     api: async (_, options) => { payloads.push(JSON.parse(options.body)); return { account: {} }; },
@@ -120,13 +120,19 @@ test('pasting a Web Token waits for an explicit save or quota action', async () 
   });
   ui.include('function setOAuthModalError(', 'function initBookmarklet(');
   assert.doesNotMatch(html.match(/<textarea id="bindWebInput"[^>]*>/)[0], /\boninput=/);
-  ui.node('bindWebInput').value = 'test-token';
+  const cookie = '__Secure-next-auth.session-token=example-test-cookie';
+  ui.node('bindWebInput').value = cookie;
   ui.run('state.webBindAccountId = "test-account"');
   assert.equal(payloads.length, 0);
+  const primaryAction = html.match(/id="btnSaveWebToken"[^>]* onclick="([^"]+)"/)[1];
+  await ui.run(primaryAction);
+  assert.equal(ui.node('bindWebInput').value, '');
+  ui.node('bindWebInput').value = cookie;
   await ui.run('submitBindWebToken(false)');
-  ui.node('bindWebInput').value = 'test-token';
-  await ui.run('submitBindWebToken(true)');
-  assert.deepEqual(payloads.map(p => p.fetchQuota), [false, true]);
+  assert.deepEqual(payloads, [
+    { webSessionToken: cookie, fetchQuota: true },
+    { webSessionToken: cookie, fetchQuota: false }
+  ]);
 });
 
 test('changing usage range or filters supersedes the in-flight response', async () => {
