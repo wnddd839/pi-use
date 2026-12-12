@@ -504,6 +504,7 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 		proxy := entry.URL
 		patch.Proxy = &proxy
 	}
+	newBinding := false
 	if raw, present := fields["webSessionToken"]; present {
 		value, err := decodeOptionalString(raw)
 		if err != nil {
@@ -524,6 +525,7 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 			patch.WebSessionToken = &parsed.AccessToken
 			patch.WebAccountID = &parsed.AccountID
 			patch.WebSessionCookie = &parsed.SessionToken
+			newBinding = true
 		}
 	}
 	for _, key := range []string{"webAccountId", "webAccountID", "web_account_id"} {
@@ -543,20 +545,31 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 			return
 		}
 	}
-	if err := h.Pool.Patch(id, patch); err != nil {
+	validateBinding := fetchQuota && newBinding
+	var quotaErr error
+	if validateBinding {
+		quotaErr = h.refreshQuota(r.Context(), id, &patch)
+	} else if err := h.Pool.Patch(id, patch); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "account not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "保存账户失败")
+		}
+		return
+	} else if fetchQuota {
+		quotaErr = h.refreshQuotaForAccount(r.Context(), id)
+	}
+	account, ok := h.Pool.Get(id)
+	if !ok {
 		writeError(w, http.StatusNotFound, "account not found")
 		return
 	}
-	quotaErr := ""
-	if fetchQuota {
-		if err := h.refreshQuotaForAccount(r.Context(), id); err != nil {
-			quotaErr = err.Error()
-		}
-	}
-	account, _ := h.Pool.Get(id)
 	resp := map[string]any{"account": pool.Public(account, egress.Mask(account.Proxy))}
-	if quotaErr != "" {
-		resp["quotaError"] = quotaErr
+	if validateBinding {
+		resp["webBindingSaved"] = quotaErr == nil
+	}
+	if quotaErr != nil {
+		resp["quotaError"] = quotaErr.Error()
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -578,6 +591,12 @@ func (h *Handler) webTokenForAccount(account pool.AccountSnapshot) (quota.WebTok
 }
 
 func (h *Handler) refreshQuotaForAccount(ctx context.Context, id string) error {
+	return h.refreshQuota(ctx, id, nil)
+}
+
+// A pending binding is private until usage succeeds. For an existing binding,
+// persist rotated cookies immediately so a usage outage cannot lose a renewal.
+func (h *Handler) refreshQuota(ctx context.Context, id string, binding *pool.PatchFields) error {
 	done := make(chan struct{})
 	for {
 		if err := ctx.Err(); err != nil {
@@ -602,12 +621,25 @@ func (h *Handler) refreshQuotaForAccount(ctx context.Context, id string) error {
 	if !ok {
 		return os.ErrNotExist
 	}
+	version := account.WebTokenVersion
+	if binding != nil {
+		account = account.WithPatch(*binding)
+	}
 	renew := func() error {
 		tok, err := h.Quota.RenewWebToken(ctx, account.WebSessionCookie, account.Proxy)
 		if err != nil {
 			return fmt.Errorf("网页 Token 自动续期失败：%w", err)
 		}
-		updated, err := h.Pool.UpdateWebTokenIfVersion(account.ID, account.WebTokenVersion, tok.AccessToken, tok.AccountID, tok.SessionToken)
+		if binding != nil {
+			binding.WebSessionToken = &tok.AccessToken
+			binding.WebSessionCookie = &tok.SessionToken
+			if tok.AccountID != "" && account.WebAccountID == "" {
+				binding.WebAccountID = &tok.AccountID
+			}
+			account = account.WithPatch(*binding)
+			return nil
+		}
+		updated, err := h.Pool.UpdateWebTokenIfVersion(id, version, tok.AccessToken, tok.AccountID, tok.SessionToken)
 		if err != nil {
 			return fmt.Errorf("网页 Token 自动续期失败：%w", err)
 		}
@@ -640,7 +672,10 @@ func (h *Handler) refreshQuotaForAccount(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return h.Pool.UpdateQuotaIfVersion(account.ID, account.WebTokenVersion, snapshot)
+	if binding != nil {
+		return h.Pool.PatchWithQuota(id, *binding, version, snapshot)
+	}
+	return h.Pool.UpdateQuotaIfVersion(id, version, snapshot)
 }
 
 func (h *Handler) refreshOneQuota(w http.ResponseWriter, r *http.Request, id string) {

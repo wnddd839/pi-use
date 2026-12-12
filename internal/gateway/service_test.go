@@ -300,6 +300,110 @@ func TestStreamingNeverFailsOverAfterCommit(t *testing.T) {
 	if !strings.Contains(recorder.Body.String(), "response.output_text.delta") {
 		t.Fatalf("partial upstream event was not forwarded before EOF:\n%s", recorder.Body.String())
 	}
+	var cooled int
+	for _, account := range accountPool.List() {
+		if account.UpstreamCooldownUntil.After(time.Now()) {
+			cooled++
+		}
+	}
+	if cooled != 1 {
+		t.Fatalf("interrupted stream cooled %d accounts, want 1", cooled)
+	}
+}
+
+func TestFirstEventFailover(t *testing.T) {
+	for _, endpoint := range []string{"responses", "chat"} {
+		t.Run(endpoint, func(t *testing.T) {
+			var hits atomic.Int32
+			service, accounts, _ := newGatewayHarness(t, func(writer http.ResponseWriter, request *http.Request) {
+				writer.Header().Set("Content-Type", "text/event-stream")
+				hits.Add(1)
+				switch request.Header.Get("Authorization") {
+				case "Bearer primary":
+					_, _ = io.WriteString(writer, failedSSE("rate_limit_exceeded", "quota exhausted"))
+					return
+				case "Bearer secondary":
+					_, _ = io.WriteString(writer, "event: response.created\ndata: {\"response\":{\"id\":\"resp_discard\"}}\n\n")
+					_, _ = io.WriteString(writer, "data: {\"type\":\"response.in_progress\"}\n\n")
+					_, _ = io.WriteString(writer, errorSSE("busy"))
+					return
+				}
+				_, _ = io.WriteString(writer, "event: response.created\ndata: {\"response\":{\"id\":\"resp_backup\"}}\n\n")
+				_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_backup", "recovered")))
+			})
+			primary := addGatewayAccount(t, accounts, "primary@example.com", "primary")
+			secondary := addGatewayAccount(t, accounts, "secondary@example.com", "secondary")
+			backup := addGatewayAccount(t, accounts, "backup@example.com", "backup")
+			input := ProxyInput{SessionID: "same-session", Selection: pool.Selection{Accounts: []string{primary, secondary, backup}, Strategy: pool.StrategyFillFirst}}
+			recorder := httptest.NewRecorder()
+			if endpoint == "chat" {
+				input.Body = []byte(`{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hello"}]}`)
+				service.ProxyChatCompletions(t.Context(), recorder, input)
+			} else {
+				input.Body = []byte(`{"model":"gpt-5","stream":true,"input":"hello"}`)
+				service.ProxyResponses(t.Context(), recorder, input)
+			}
+			body := recorder.Body.String()
+			if hits.Load() != 3 || recorder.Header().Get("Content-Type") != "text/event-stream" || strings.Count(body, "recovered") != 1 {
+				t.Fatalf("hits=%d, body=%s", hits.Load(), body)
+			}
+			if strings.Contains(body, "quota exhausted") || strings.Contains(body, "discard") || strings.Contains(body, "busy") {
+				t.Fatalf("failed account leaked into the successful response: %s", body)
+			}
+		})
+	}
+}
+
+func TestInBandAuthRefreshThenFailover(t *testing.T) {
+	var hits, refreshes atomic.Int32
+	service, accounts, _ := newGatewayHarness(t, func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		hits.Add(1)
+		if request.Header.Get("Authorization") == "Bearer backup" {
+			_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_backup", "recovered")))
+			return
+		}
+		_, _ = io.WriteString(writer, failedSSE("invalid_api_key", "revoked"))
+	})
+	service.Refresh = func(context.Context, pool.AccountSnapshot) (oauth.TokenSet, error) {
+		refreshes.Add(1)
+		return oauth.TokenSet{AccessToken: "rotated", RefreshToken: "new-refresh", ExpiresAt: time.Now().Add(time.Hour)}, nil
+	}
+	primary := addGatewayAccount(t, accounts, "primary@example.com", "primary")
+	backup := addGatewayAccount(t, accounts, "backup@example.com", "backup")
+	service.RetryBudget = 2
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(t.Context(), recorder, ProxyInput{
+		Body:      []byte(`{"model":"gpt-5","input":"hello"}`),
+		Selection: pool.Selection{Accounts: []string{primary, backup}, Strategy: pool.StrategyFillFirst},
+	})
+	failed, _ := accounts.Get(primary)
+	if hits.Load() != 3 || refreshes.Load() != 1 || !failed.UpstreamCooldownUntil.After(time.Now()) || !strings.Contains(recorder.Body.String(), "resp_backup") {
+		t.Fatalf("hits=%d refreshes=%d cooldown=%v response=%s", hits.Load(), refreshes.Load(), failed.UpstreamCooldownUntil, recorder.Body.String())
+	}
+}
+
+func TestRetryAfterUsesFirstRecoveryWithinSelection(t *testing.T) {
+	service, accounts, _ := newGatewayHarness(t, func(writer http.ResponseWriter, request *http.Request) {
+		delay := "600"
+		if request.Header.Get("Authorization") == "Bearer primary" {
+			delay = "120"
+		}
+		writer.Header().Set("Retry-After", delay)
+		writer.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(writer, `{"error":{"message":"quota exhausted"}}`)
+	})
+	primary := addGatewayAccount(t, accounts, "primary@example.com", "primary")
+	backup := addGatewayAccount(t, accounts, "backup@example.com", "backup")
+	addGatewayAccount(t, accounts, "outside@example.com", "outside")
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(t.Context(), recorder, ProxyInput{
+		Body:      []byte(`{"model":"gpt-5","input":"hello"}`),
+		Selection: pool.Selection{Accounts: []string{primary, backup}, Strategy: pool.StrategyFillFirst},
+	})
+	if delay := recorder.Header().Get("Retry-After"); recorder.Code != http.StatusTooManyRequests || delay != "120" {
+		t.Fatalf("status=%d Retry-After=%s", recorder.Code, delay)
+	}
 }
 
 func TestResponsesRejectsJSONNullAsNonObject(t *testing.T) {

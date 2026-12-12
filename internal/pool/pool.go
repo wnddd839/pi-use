@@ -614,14 +614,9 @@ type PatchFields struct {
 	WebAccountID     *string
 }
 
-// Patch updates mutable non-OAuth fields and persists them.
-func (p *Pool) Patch(id string, patch PatchFields) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	account, ok := p.accounts[id]
-	if !ok {
-		return os.ErrNotExist
-	}
+// WithPatch previews an edit without publishing it to the account pool.
+func (snapshot AccountSnapshot) WithPatch(patch PatchFields) AccountSnapshot {
+	account := &snapshot.Account
 	webChanged := false
 	if patch.Label != nil {
 		account.Label = strings.TrimSpace(*patch.Label)
@@ -655,9 +650,48 @@ func (p *Pool) Patch(id string, patch PatchFields) error {
 	}
 	if webChanged {
 		account.WebTokenVersion++
+		account.Quota = nil
+		account.QuotaCooldownUntil = time.Time{}
+		account.QuotaCooldownReason = ""
+		syncLegacyCooldown(account)
 	}
-	account.UpdatedAt = p.now()
-	return p.saveLocked()
+	return snapshot
+}
+
+// Patch updates mutable non-OAuth fields and persists them.
+func (p *Pool) Patch(id string, patch PatchFields) error {
+	return p.patch(id, patch, 0, nil)
+}
+
+// PatchWithQuota commits a validated binding and its first quota snapshot together.
+func (p *Pool) PatchWithQuota(id string, patch PatchFields, expectedVersion uint64, snapshot quota.Snapshot) error {
+	return p.patch(id, patch, expectedVersion, &snapshot)
+}
+
+func (p *Pool) patch(id string, patch PatchFields, expectedVersion uint64, snapshot *quota.Snapshot) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account, ok := p.accounts[id]
+	if !ok {
+		return os.ErrNotExist
+	}
+	if snapshot != nil && account.WebTokenVersion != expectedVersion {
+		return ErrWebTokenChanged
+	}
+	staged := AccountSnapshot{Account: *account}.WithPatch(patch)
+	staged.UpdatedAt = p.now()
+	if snapshot != nil {
+		p.updateQuotaLocked(&staged.Account, *snapshot)
+	}
+	return p.saveAccountLocked(&staged.Account)
+}
+
+func (p *Pool) saveAccountLocked(staged *Account) error {
+	if err := p.saveLockedWithOverrides(map[string]*Account{staged.ID: staged}, nil); err != nil {
+		return err
+	}
+	p.accounts[staged.ID] = staged
+	return nil
 }
 
 // Remove deletes an account. The per-account refresh lock is held so delete
@@ -1153,10 +1187,11 @@ func (p *Pool) UpdateQuotaIfVersion(id string, expectedVersion uint64, snapshot 
 		return os.ErrNotExist
 	}
 	if account.WebTokenVersion != expectedVersion {
-		return nil
+		return ErrWebTokenChanged
 	}
-	p.updateQuotaLocked(account, snapshot)
-	return p.saveLocked()
+	staged := *account
+	p.updateQuotaLocked(&staged, snapshot)
+	return p.saveAccountLocked(&staged)
 }
 
 // ErrWebTokenChanged means the web credential was edited while a renewal
@@ -1177,18 +1212,19 @@ func (p *Pool) UpdateWebTokenIfVersion(id string, expectedVersion uint64, access
 	if account.WebTokenVersion != expectedVersion {
 		return AccountSnapshot{}, ErrWebTokenChanged
 	}
-	account.WebSessionToken = accessToken
+	staged := *account
+	staged.WebSessionToken = accessToken
 	if strings.TrimSpace(accountID) != "" {
-		account.WebAccountID = strings.TrimSpace(accountID)
+		staged.WebAccountID = strings.TrimSpace(accountID)
 	}
 	if strings.TrimSpace(sessionCookie) != "" {
-		account.WebSessionCookie = strings.TrimSpace(sessionCookie)
+		staged.WebSessionCookie = strings.TrimSpace(sessionCookie)
 	}
-	account.UpdatedAt = p.now()
-	if err := p.saveLocked(); err != nil {
+	staged.UpdatedAt = p.now()
+	if err := p.saveAccountLocked(&staged); err != nil {
 		return AccountSnapshot{}, err
 	}
-	return copyAccount(account), nil
+	return copyAccount(&staged), nil
 }
 
 // RefreshFunc exchanges a refresh token for a new token set.

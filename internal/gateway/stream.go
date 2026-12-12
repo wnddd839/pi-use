@@ -15,6 +15,25 @@ import (
 
 const perWriteDeadline = 30 * time.Second
 
+type streamWriter struct {
+	*statusWriter
+	writeErr error
+}
+
+func (writer *streamWriter) Write(data []byte) (int, error) {
+	if writer.status == 0 {
+		writeSSEHeaders(writer)
+	}
+	written, err := writer.statusWriter.Write(data)
+	writer.writeErr = err
+	return written, err
+}
+
+func pendingStream(writer http.ResponseWriter) bool {
+	stream, ok := writer.(*streamWriter)
+	return ok && stream.status == 0
+}
+
 type sseReadResult struct {
 	event upstream.SSEEvent
 	err   error
@@ -191,6 +210,10 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 	idle := newIdleTimer(upstreamIdle)
 	defer idle.Stop()
 	textSent := false
+	// Keep the response ID private until this attempt produces output. Bound
+	// the delay by the first heartbeat and the memory by the prelude size.
+	const maxPrelude = 256 << 10
+	var prelude []byte
 	for {
 		select {
 		case result := <-events:
@@ -201,6 +224,25 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 				return StreamOutcome{}, result.err
 			}
 			idle.Reset(upstreamIdle)
+			if pendingStream(w) {
+				if failure := failureFromTerminal(result.event); failure != nil {
+					return StreamOutcome{Failure: failure}, nil
+				}
+				switch eventType(result.event) {
+				case "response.created", "response.queued", "response.in_progress":
+					frame := result.event.Format()
+					if len(prelude)+len(frame) <= maxPrelude {
+						prelude = append(prelude, frame...)
+						continue
+					}
+				}
+			}
+			if len(prelude) > 0 {
+				if err := writeWithDeadline(w, prelude); err != nil {
+					return StreamOutcome{}, err
+				}
+				prelude = nil
+			}
 			if err := writeWithDeadline(w, result.event.Format()); err != nil {
 				return StreamOutcome{}, err
 			}
@@ -212,6 +254,13 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event), Failure: failureFromTerminal(result.event)}, nil
 			}
 		case <-ticks:
+			if len(prelude) > 0 {
+				if err := writeWithDeadline(w, prelude); err != nil {
+					return StreamOutcome{}, err
+				}
+				prelude = nil
+				continue
+			}
 			if err := writeKeepAlive(w); err != nil {
 				return StreamOutcome{}, err
 			}
@@ -257,6 +306,9 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 			}
 			idle.Reset(upstreamIdle)
 			if failure := failureFromTerminal(result.event); failure != nil {
+				if pendingStream(w) {
+					return StreamOutcome{Failure: failure}, nil
+				}
 				if err := writeSSEError(w, failure.Body); err != nil {
 					return StreamOutcome{}, err
 				}

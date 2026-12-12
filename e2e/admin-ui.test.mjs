@@ -135,6 +135,46 @@ test('pasting a login cookie checks quota with one click', async () => {
   ]);
 });
 
+test('a rejected binding stays editable and can be retried without another login', async () => {
+  let attempts = 0;
+  const ui = browser({
+    api: async () => ++attempts === 1
+      ? { webBindingSaved: false, quotaError: 'login cookie expired' }
+      : { webBindingSaved: true, account: { hasWebSessionCookie: true } },
+    refreshAll() {}, esc: String
+  });
+  ui.include('function formatApiError(', 'function showError(');
+  ui.include('function setOAuthModalError(', 'function initBookmarklet(');
+  ui.run('resetAddFlow(); activatePostSIWCWebBind("new-account")');
+  ui.node('bindWebInput').value = 'bad-cookie';
+  await ui.run('submitBindWebToken()');
+  assert.match(ui.node('bindWebResult').innerHTML, /未保存.*Cookie 已失效/);
+  assert.equal(ui.node('bindWebInput').value, 'bad-cookie');
+  assert.equal(ui.node('btnSaveWebToken').disabled, false);
+  ui.node('bindWebInput').value = 'fresh-cookie';
+  await ui.run('submitBindWebToken()');
+  assert.equal(ui.node('bindWebInput').value, '');
+  assert.equal(ui.node('btnFinishWebBind').textContent, '完成');
+  assert.equal(ui.node('webBindFields').classList.contains('hidden'), true);
+});
+
+test('signing in again reuses the saved cookie for a quota refresh', async () => {
+  const requests = [];
+  const ui = browser({
+    api: async (path, options) => {
+      requests.push([path, options.method, options.body]);
+      return { account: { hasWebSessionCookie: true } };
+    },
+    refreshAll() {}, accountName: account => account.id
+  });
+  ui.include('function setOAuthModalError(', 'function initBookmarklet(');
+  ui.run('state.accounts = [{id:"existing", hasWebSessionCookie:true}]');
+  ui.run('finishOAuth({status:"completed", accountId:"existing"})');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [['/admin/api/accounts/existing/quota', 'POST', '{}']]);
+  assert.match(ui.node('webBindAccountTag').textContent, /自动续期/);
+});
+
 test('changing usage range or filters supersedes the in-flight response', async () => {
   const requests = [];
   const rendered = [];

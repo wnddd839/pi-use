@@ -54,13 +54,14 @@ type recordedRequest struct {
 }
 
 type fakeUpstream struct {
-	t                 *testing.T
-	server            *httptest.Server
-	mu                sync.Mutex
-	requests          []recordedRequest
-	failModels        bool
-	modelsBody        string
-	lastSessionCookie string
+	t                  *testing.T
+	server             *httptest.Server
+	mu                 sync.Mutex
+	requests           []recordedRequest
+	failModels         bool
+	modelsBody         string
+	lastSessionCookie  string
+	expireRenewedToken bool
 }
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {
@@ -112,7 +113,10 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 			_, _ = fmt.Fprint(w, `<html><title>Just a moment...</title></html>`)
 			return
 		}
-		if strings.Contains(auth, "web-expired") {
+		f.mu.Lock()
+		expired := f.expireRenewedToken && strings.Contains(auth, "web-renewed2")
+		f.mu.Unlock()
+		if expired || strings.Contains(auth, "web-expired") {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = fmt.Fprint(w, `{"detail":"expired"}`)
@@ -138,6 +142,8 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 			w.Header().Add("Set-Cookie", "__Secure-next-auth.session-token.0=st-ch; Path=/")
 			w.Header().Add("Set-Cookie", "__Secure-next-auth.session-token.1=unk; Path=/")
 			_, _ = fmt.Fprintf(w, `{"accessToken":%q}`, webJWT("web-renewed2"))
+		case "st-chunk":
+			_, _ = fmt.Fprintf(w, `{"accessToken":%q,"sessionToken":"st-next"}`, webJWT("web-renewed3"))
 		default:
 			_, _ = fmt.Fprint(w, `{}`)
 		}
@@ -1438,6 +1444,23 @@ func TestWebSessionCookieRenewal(t *testing.T) {
 	}
 	if msg := quotaError(body); !strings.Contains(msg, "login cookie expired") {
 		t.Fatalf("quotaError=%q want login-cookie-expired detail", msg)
+	}
+	if !bytes.Contains(body, []byte(`"webBindingSaved":false`)) || exportedCookie() != "st-chunk" {
+		t.Fatal("failed replacement overwrote the previously verified binding")
+	}
+	if err := g.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = g.cmd.Wait()
+	fake.mu.Lock()
+	fake.expireRenewedToken = true
+	fake.mu.Unlock()
+	g = startGatewayIn(t, fake, dir)
+	if status, body := authed("POST", "/admin/api/accounts/"+accountID+"/quota", "{}"); status != 200 {
+		t.Fatalf("refresh after restart status=%d body=%s", status, body)
+	}
+	if exportedCookie() != "st-next" {
+		t.Fatal("renewal after restart did not persist the next rotated cookie")
 	}
 
 	// A still-valid access token can query usage even if the Cookie is dead.

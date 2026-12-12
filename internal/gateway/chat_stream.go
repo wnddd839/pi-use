@@ -66,8 +66,6 @@ func (t *ChatStreamTranslator) Handle(event upstream.SSEEvent) ([][]byte, error)
 		t.adoptResponseMetadata(response)
 	}
 	switch {
-	case eventType == "response.created":
-		chunks = t.appendRoleChunk(chunks)
 	case eventType == "response.output_text.delta":
 		if delta, ok := data["delta"].(string); ok && delta != "" {
 			t.textSeen = true

@@ -90,6 +90,17 @@ func TestParseWebTokenInputSessionCookieExtraction(t *testing.T) {
 	}
 }
 
+func TestIncompleteCookieChunksCannotReplaceBinding(t *testing.T) {
+	const partial = "__Secure-next-auth.session-token.1=tail"
+	if _, err := ParseWebTokenInput(partial); err == nil {
+		t.Fatal("accepted a cookie without its first chunk")
+	}
+	response := &http.Response{Header: http.Header{"Set-Cookie": {partial}}}
+	if rotatedSessionToken("", response, "original") != "original" {
+		t.Fatal("partial rotation replaced the working cookie")
+	}
+}
+
 func TestFetchHeadersAndNestedUsageJSON(t *testing.T) {
 	reset := time.Now().Add(20 * time.Minute).UTC().Truncate(time.Second)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

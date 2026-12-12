@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -109,36 +108,40 @@ var (
 // header, a bash or Windows-cmd cURL snippet, or a fetch copy. NextAuth
 // chunks long values into .0/.1/... cookies; chunks are concatenated in
 // index order.
-func extractSessionToken(input string) string {
+func extractSessionToken(input string) (string, error) {
 	matches := sessionTokenExtractRe.FindAllStringSubmatch(input, -1)
 	if len(matches) == 0 {
-		return ""
+		return "", nil
 	}
 	chunks := map[int]string{}
-	chunked := false
 	single := ""
 	for _, m := range matches {
 		if m[1] == "" {
 			single = m[2]
 			continue
 		}
-		chunked = true
 		index, err := strconv.Atoi(m[1])
 		if err != nil {
-			continue
+			return "", errors.New("quota: invalid session cookie chunk index")
 		}
 		chunks[index] = m[2]
 	}
-	if !chunked {
-		return single
+	if len(chunks) == 0 {
+		return single, nil
 	}
-	ordered := make([]int, 0, len(chunks))
-	for index := range chunks {
-		ordered = append(ordered, index)
+	joined := joinSessionChunks(chunks)
+	if joined == "" {
+		return "", errors.New("登录 Cookie 分片不完整，请复制完整 Cookie 请求头")
 	}
-	sort.Ints(ordered)
+	return joined, nil
+}
+
+func joinSessionChunks(chunks map[int]string) string {
 	var joined strings.Builder
-	for _, index := range ordered {
+	for index := range len(chunks) {
+		if chunks[index] == "" {
+			return ""
+		}
 		joined.WriteString(chunks[index])
 	}
 	return joined.String()
@@ -155,7 +158,11 @@ func ParseWebTokenInput(input string) (WebToken, error) {
 		return WebToken{}, errors.New("quota: web token input is empty")
 	}
 	if !strings.HasPrefix(input, "{") {
-		result := WebToken{SessionToken: extractSessionToken(input)}
+		cookie, err := extractSessionToken(input)
+		if err != nil {
+			return WebToken{}, err
+		}
+		result := WebToken{SessionToken: cookie}
 		if m := bearerJWTExtractPattern.FindStringSubmatch(input); len(m) == 2 {
 			result.AccessToken = strings.TrimSpace(m[1])
 			result.AccountID = accountIDFromJWT(result.AccessToken)

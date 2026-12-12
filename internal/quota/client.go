@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -288,10 +287,11 @@ func (c *Client) RenewWebToken(ctx context.Context, sessionToken, proxy string) 
 		}
 	}
 	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err == nil {
-		if message, _ := raw["error"].(string); message != "" {
-			return WebToken{}, ErrSessionExpired
-		}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return WebToken{}, errors.New("quota: session endpoint returned invalid JSON")
+	}
+	if message, _ := raw["error"].(string); message != "" {
+		return WebToken{}, ErrSessionExpired
 	}
 	token, err := ParseWebTokenInput(string(body))
 	if err != nil || token.AccessToken == "" {
@@ -309,7 +309,6 @@ func rotatedSessionToken(jsonToken string, response *http.Response, sent string)
 		return jsonToken
 	}
 	chunks := map[int]string{}
-	chunked := false
 	single := ""
 	for _, cookie := range response.Cookies() {
 		if cookie.Value == "" || cookie.MaxAge < 0 {
@@ -321,22 +320,12 @@ func rotatedSessionToken(jsonToken string, response *http.Response, sent string)
 		}
 		if suffix, ok := strings.CutPrefix(cookie.Name, "__Secure-next-auth.session-token."); ok {
 			if index, err := strconv.Atoi(suffix); err == nil {
-				chunked = true
 				chunks[index] = cookie.Value
 			}
 		}
 	}
-	if chunked {
-		ordered := make([]int, 0, len(chunks))
-		for index := range chunks {
-			ordered = append(ordered, index)
-		}
-		sort.Ints(ordered)
-		var joined strings.Builder
-		for _, index := range ordered {
-			joined.WriteString(chunks[index])
-		}
-		return joined.String()
+	if joined := joinSessionChunks(chunks); joined != "" {
+		return joined
 	}
 	if single != "" {
 		return single

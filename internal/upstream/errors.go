@@ -120,14 +120,18 @@ func ClassifyHTTP(status int, body []byte, header http.Header) *Error {
 	return err
 }
 
+func hasAccountErrorCode(lower string) bool {
+	return strings.Contains(lower, "subscription_sharing_user_not_eligible") ||
+		strings.Contains(lower, "chatpass_v2_scope_not_authorized") ||
+		strings.Contains(lower, "chatpass_v2_invalid_authorization_context") ||
+		strings.Contains(lower, "unsupported_country_region_territory")
+}
+
 // isAccountLevelHTTP detects SIWC account-level failures: explicit account
 // error codes, or a direct-admission 403 carrying only a {"detail": ...}
 // policy message without a structured error object.
 func isAccountLevelHTTP(status int, lower string, body []byte, header http.Header) bool {
-	if strings.Contains(lower, "subscription_sharing_user_not_eligible") ||
-		strings.Contains(lower, "chatpass_v2_scope_not_authorized") ||
-		strings.Contains(lower, "chatpass_v2_invalid_authorization_context") ||
-		strings.Contains(lower, "unsupported_country_region_territory") {
+	if hasAccountErrorCode(lower) {
 		return true
 	}
 	if status != http.StatusForbidden {
@@ -249,9 +253,14 @@ func InBandError(eventType string, data []byte) *Error {
 	if status == 0 {
 		status = intFromAny(errorObject["status_code"])
 	}
+	if status < 400 || status > 599 {
+		status = 0
+	}
 	kind := classifyInBand(status, classification)
 	if status == 0 {
 		switch kind {
+		case KindAccount:
+			status = http.StatusForbidden
 		case KindAuth:
 			status = http.StatusUnauthorized
 		case KindQuota:
@@ -320,12 +329,14 @@ func intFromAny(value any) int {
 
 func classifyInBand(status int, text string) ErrorKind {
 	switch {
-	case strings.Contains(text, "subscription_sharing_user_not_eligible") || strings.Contains(text, "chatpass_v2_scope_not_authorized") || strings.Contains(text, "chatpass_v2_invalid_authorization_context"):
+	case hasAccountErrorCode(text):
 		return KindAccount
 	case status == http.StatusUnauthorized || strings.Contains(text, "subscription_sharing_invalid_user") || strings.Contains(text, "authentication") || strings.Contains(text, "invalid_api_key") || strings.Contains(text, "unauthorized"):
 		return KindAuth
 	case status == http.StatusTooManyRequests || strings.Contains(text, "rate_limit") || strings.Contains(text, "usage_limit") || strings.Contains(text, "quota") || strings.Contains(text, "subscription_sharing_usage_limit"):
 		return KindQuota
+	case strings.HasPrefix(text, "invalid_request_error ") && status < 500:
+		return KindClient
 	case status >= 500 || strings.Contains(text, "server_error") || strings.Contains(text, "internal_error") || strings.Contains(text, "overloaded") || strings.Contains(text, "unavailable") || strings.Contains(text, "timeout"):
 		return KindTransient
 	default:

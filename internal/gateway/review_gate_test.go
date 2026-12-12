@@ -66,6 +66,7 @@ func TestInBandFailureFailsOverBeforeCommitForChatAndResponses(t *testing.T) {
 func TestInBandFailureAfterCommitNeverSucceedsOrEmitsDone(t *testing.T) {
 	service, pool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("event: response.output_text.delta\ndata: {\"delta\":\"partial\"}\n\n"))
 		_, _ = w.Write([]byte(errorSSE("stream failed")))
 	})
 	id := addGatewayAccount(t, pool, "stream-fail@example.com", "access-stream")
@@ -73,7 +74,7 @@ func TestInBandFailureAfterCommitNeverSucceedsOrEmitsDone(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	service.ProxyChatCompletions(context.Background(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hello"}]}`)})
 	out := recorder.Body.String()
-	if strings.Contains(out, "[DONE]") || strings.Contains(out, `"finish_reason"`) {
+	if !strings.Contains(out, "partial") || strings.Contains(out, "[DONE]") || strings.Contains(out, `"finish_reason":"`) {
 		t.Fatalf("failed stream fabricated success: %s", out)
 	}
 	if !strings.Contains(out, "event: error") {

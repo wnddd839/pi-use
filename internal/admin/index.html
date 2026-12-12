@@ -2206,7 +2206,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
     <div class="dialog-head">
       <div>
         <h3 id="addModalTitle">添加账号至号池</h3>
-        <p id="addModalSub" class="dialog-sub">通过官方 SIWC 登录添加账号，再绑定 ChatGPT 登录 Cookie 查询网页额度。</p>
+        <p id="addModalSub" class="dialog-sub">登录后即可使用账号。需要查额度时，绑定一次 ChatGPT 登录 Cookie。</p>
       </div>
       <button type="button" class="btn icon-only" aria-label="关闭" onclick="closeAddModal()">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -2243,7 +2243,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             <input id="oauthProxy" class="input mono" placeholder="socks5h://127.0.0.1:1080 或 http://user:pass@host:8080">
           </div>
           <div class="row-wrap">
-            <button type="button" id="btnStartOAuth" class="btn primary" onclick="startOAuth(this)">第 1 步：开始官方 SIWC 登录</button>
+            <button type="button" id="btnStartOAuth" class="btn primary" onclick="startOAuth(this)">登录并添加账号</button>
             <span id="oauthModalCbBadge" class="badge neutral">检测回调监听器…</span>
           </div>
         </div>
@@ -2282,13 +2282,8 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
           </div>
         </div>
 
-        <!-- 手动粘贴回调 URL 卡片（远程服务器默认展开可见，无需翻找折叠框，关闭重开弹窗亦可直接粘贴） -->
-        <div id="manualCallbackCard" class="surface-2 stepper hidden">
-          <div class="row-between">
-            <strong style="font-size:12.5px;color:var(--fg)">手动粘贴登录回调 URL</strong>
-            <span class="badge warn">远程部署 / 无法自动回调时使用</span>
-          </div>
-          <div class="muted" style="line-height:1.55">完成授权后，如未自动回调，请粘贴浏览器地址栏中的完整 URL。</div>
+        <details id="manualCallbackCard" class="subtle-details hidden">
+          <summary>无法自动回调？手动粘贴回调 URL</summary>
           <div class="field">
             <label class="field-label" for="manualCallback">完整回调 URL</label>
             <textarea id="manualCallback" class="textarea" style="min-height:72px" spellcheck="false" placeholder="粘贴浏览器地址栏中的完整回调 URL" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault(); completeOAuth()}"></textarea>
@@ -2297,24 +2292,24 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             <span class="muted" style="font-size:11px">支持在关闭弹窗后直接粘贴（自动按 state 匹配会话）</span>
             <button type="button" id="btnCompleteOAuth" class="btn primary xs" onclick="completeOAuth()">提交回调 URL 完成登录</button>
           </div>
-        </div>
+        </details>
 
         <div id="webBindPane" class="surface-2 stepper hidden">
           <div class="row-between">
             <span style="font-size:12px;font-weight:500;color:var(--fg)" id="webBindTitle">绑定 ChatGPT 登录 Cookie</span>
             <span id="webBindAccountTag" class="badge ok">已入池</span>
           </div>
-          <div class="muted" style="line-height:1.6">在已登录的 <a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer">ChatGPT 用量页 ↗</a>打开开发者工具，从「Application → Cookies → chatgpt.com」复制 <code>__Secure-next-auth.session-token</code> 的值。若 Cookie 分成 <code>.0</code>、<code>.1</code> 等，从「Network」复制完整 Cookie 请求头。</div>
-          <div class="field">
+          <div id="webBindFields" class="field">
+            <div class="muted" style="line-height:1.6">在 <a href="https://chatgpt.com/settings/usage?tab=overview" target="_blank" rel="noreferrer">ChatGPT 用量页 ↗</a> 打开开发者工具，从「Application → Cookies → chatgpt.com」复制 <code>__Secure-next-auth.session-token</code> 的值。若有 .0、.1 等分片，请从「Network」复制完整 Cookie 请求头。</div>
             <label class="field-label" for="bindWebInput">ChatGPT 登录 Cookie</label>
-            <textarea id="bindWebInput" class="textarea" style="min-height:84px" spellcheck="false" autocomplete="off" placeholder="粘贴 Cookie 值或完整 Cookie 请求头"></textarea>
+            <textarea id="bindWebInput" class="textarea" style="min-height:84px" spellcheck="false" autocomplete="off" placeholder="粘贴 Cookie 值或完整 Cookie 请求头" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault(); submitBindWebToken()}"></textarea>
           </div>
           <div id="bindWebResult" class="hidden"></div>
           <div class="row-between">
-            <button type="button" class="btn xs" onclick="closeAddModal()">稍后绑定</button>
+            <button type="button" id="btnFinishWebBind" class="btn xs" onclick="closeAddModal()">稍后绑定</button>
             <button type="button" id="btnSaveWebToken" class="btn primary xs" onclick="submitBindWebToken()">保存并查额度</button>
           </div>
-          <details class="subtle-details">
+          <details id="webBindOptions" class="subtle-details">
             <summary>其他凭据与保存选项</summary>
             <div class="stack-sm">
               <div class="muted" style="line-height:1.55">同一输入框也支持会话 JSON、access token 和 Copy as cURL。可将书签拖到书签栏，再在 ChatGPT 页面点击以复制会话 JSON。</div>
@@ -2574,6 +2569,7 @@ function isLocalAdminHost() {
 }
 function formatApiError(err) {
   const raw = String((err && err.message) || err || '未知错误');
+  if (raw.includes('login cookie expired')) return '登录 Cookie 已失效，请从 ChatGPT 复制最新的 Cookie 重新绑定。';
   if (raw === 'cross-origin admin mutations are rejected') {
     return '管理台同源校验未通过：若经反向代理（Nginx/Caddy/CDN）访问，请确认使用 HTTPS 或代理透传了与浏览器一致的 Host 与 Sec-Fetch-Site 头。';
   }
@@ -3466,19 +3462,28 @@ function resetAddFlow() {
   state.webBindAccountId = '';
   state.webBindSubmitting = false;
   $('btnStartOAuth').disabled = false;
-  $('btnStartOAuth').textContent = '第 1 步：开始官方 SIWC 登录';
+  $('btnStartOAuth').textContent = '登录并添加账号';
   $('btnCompleteOAuth').disabled = false;
   $('btnCompleteOAuth').textContent = '提交回调 URL 完成登录';
   $('btnSaveWebToken').disabled = false;
   $('btnSaveWebToken').textContent = '保存并查额度';
   $('btnSaveWebTokenOnly').disabled = false;
+  $('bindWebInput').value = '';
+  $('webBindOptions').open = false;
+  showWebBindForm(true);
+}
+function showWebBindForm(show) {
+  for (const id of ['webBindFields', 'webBindOptions', 'btnSaveWebToken']) {
+    $(id).classList.toggle('hidden', !show);
+  }
+  $('btnFinishWebBind').textContent = show ? '稍后绑定' : '完成';
 }
 function openAddModal(tab = 'oauth') {
   resetAddFlow();
   setOAuthModalError(null);
   $('addAccountModal').classList.add('open');
   $('addModalTitle').textContent = '添加账号至号池';
-  $('addModalSub').textContent = '通过官方 SIWC 登录添加账号，再绑定 ChatGPT 登录 Cookie 查询网页额度。';
+  $('addModalSub').textContent = '登录后即可使用账号。需要查额度时，绑定一次 ChatGPT 登录 Cookie。';
   $('addTabRow').classList.remove('hidden');
   $('oauthNewFields').classList.remove('hidden');
   $('oauthBox').classList.add('hidden');
@@ -3488,6 +3493,7 @@ function openAddModal(tab = 'oauth') {
   $('bindWebResult').classList.add('hidden');
   $('bindWebResult').innerHTML = '';
   $('manualCallback').value = '';
+  $('manualCallbackCard').open = false;
   $('remoteOAuthNotice').classList.toggle('hidden', isLocalAdminHost());
   $('manualCallbackCard').classList.remove('hidden');
   renderExportAccountSelector();
@@ -3568,18 +3574,24 @@ function updateOAuthStepperUI(snap) {
 
 function activatePostSIWCWebBind(accountId) {
   state.webBindAccountId = accountId;
-  $('oauthPendingActions').classList.add('hidden');
-  $('manualCallbackCard').classList.add('hidden');
+  for (const id of ['addTabRow', 'remoteOAuthNotice', 'oauthNewFields', 'oauthBox', 'manualCallbackCard']) {
+    $(id).classList.add('hidden');
+  }
   $('webBindPane').classList.remove('hidden');
   const account = state.accounts.find(a => a.id === accountId);
-  const displayName = account ? accountName(account) : accountId;
-  $('webBindTitle').textContent = '绑定 ChatGPT 登录 Cookie · ' + displayName;
+  $('addModalTitle').textContent = '账号已添加';
+  $('addModalSub').textContent = '绑定一次登录 Cookie，后续查额度时会按需自动续期。';
+  $('webBindTitle').textContent = account ? accountName(account) : '绑定 ChatGPT 登录 Cookie';
   $('webBindAccountTag').className = 'badge ok';
   $('webBindAccountTag').textContent = 'SIWC 已入池';
   $('bindWebInput').value = '';
   $('bindWebResult').classList.add('hidden');
   $('bindWebResult').innerHTML = '';
-  $('bindWebInput').focus();
+  if (account?.hasWebSessionCookie) {
+    submitBindWebToken(true, true);
+  } else {
+    $('bindWebInput').focus();
+  }
 }
 
 async function startOAuth(btn) {
@@ -3611,6 +3623,7 @@ async function startOAuth(btn) {
       ? '完成授权后，若浏览器无法打开 ' + data.redirectUri + '，请将地址栏中的完整 URL 粘贴到下方提交。'
       : '已打开官方 SIWC 授权页。登录完成后即可绑定 ChatGPT 登录 Cookie。';
     $('manualCallbackCard').classList.remove('hidden');
+    $('manualCallbackCard').open = needManual;
     updateOAuthStepperUI({ status: 'pending' });
     window.open(data.authorizeUrl, '_blank', 'noopener');
     state.oauthTimer = setInterval(pollOAuth, 1800);
@@ -3628,7 +3641,7 @@ function finishOAuth(status) {
   updateOAuthStepperUI(status);
   if (status.status === 'completed') {
     setOAuthModalError(null);
-    toast('SIWC 登录成功。可绑定 ChatGPT 登录 Cookie 查额度。');
+    toast('登录成功，账号已可用');
     if (status.accountId) activatePostSIWCWebBind(status.accountId);
     refreshAll();
   } else if (status.error) {
@@ -3689,12 +3702,12 @@ async function completeOAuth() {
   }
 }
 
-async function submitBindWebToken(fetchQuota = true) {
+async function submitBindWebToken(fetchQuota = true, reuseBinding = false) {
   const id = state.webBindAccountId;
   const flow = state.addFlow;
   if (!id) { showError('未指定目标账号'); return; }
   const raw = $('bindWebInput').value.trim();
-  if (!raw) { showError('请先粘贴 ChatGPT 登录 Cookie'); return; }
+  if (!raw && !reuseBinding) { showError('请先粘贴 ChatGPT 登录 Cookie'); return; }
   if (state.webBindSubmitting) return;
   state.webBindSubmitting = true;
   const btn = $('btnSaveWebToken');
@@ -3703,15 +3716,24 @@ async function submitBindWebToken(fetchQuota = true) {
   if (btnOnly) btnOnly.disabled = true;
   const resEl = $('bindWebResult');
   resEl.classList.remove('hidden');
-  resEl.innerHTML = '<div class="muted" style="font-size:12px">' + (fetchQuota ? '正在保存并查询额度…' : '正在保存…') + '</div>';
+  if (reuseBinding) showWebBindForm(false);
+  resEl.textContent = reuseBinding ? '正在用已绑定的 Cookie 查询额度…' : (fetchQuota ? '正在验证并查询额度…' : '正在保存…');
   try {
-    const resp = await api('/admin/api/accounts/' + encodeURIComponent(id), {
-      method: 'PATCH',
-      body: JSON.stringify({ webSessionToken: raw, fetchQuota: !!fetchQuota })
-    });
+    const path = '/admin/api/accounts/' + encodeURIComponent(id);
+    const resp = reuseBinding
+      ? await api(path + '/quota', { method: 'POST', body: '{}' })
+      : await api(path, { method: 'PATCH', body: JSON.stringify({ webSessionToken: raw, fetchQuota: !!fetchQuota }) });
     if (flow !== state.addFlow) return;
+    if (resp.webBindingSaved === false) {
+      resEl.innerHTML = '<div class="error-inline">本次修改未保存。' + esc(formatApiError(resp.quotaError)) + '</div>';
+      $('bindWebInput').focus();
+      return;
+    }
     const acct = resp.account || {};
     updateOAuthStepperUI({ status: 'completed', webBound: true });
+    showWebBindForm(false);
+    $('webBindAccountTag').textContent = acct.hasWebSessionCookie ? '已绑定 · 自动续期' : '已保存';
+    $('webBindTitle').textContent = acct.id ? accountName(acct) : '网页额度';
     $('bindWebInput').value = '';
     if (resp.quotaError) {
       resEl.innerHTML = '<div class="notice-bar"><strong>凭据已保存，查询额度失败</strong><br><code>' + esc(resp.quotaError) + '</code></div>';
@@ -3724,7 +3746,7 @@ async function submitBindWebToken(fetchQuota = true) {
         renderQuotaWindowBlock('5 小时限额', win5h) +
         renderQuotaWindowBlock('7 天限额', win7d) +
       '</div>';
-      toast('已绑定，5 小时和 7 天额度已刷新');
+      toast('网页额度已刷新');
     } else {
       resEl.innerHTML = '<div class="badge ok">凭据已保存</div>';
       toast('凭据已保存');
@@ -3732,6 +3754,7 @@ async function submitBindWebToken(fetchQuota = true) {
     await refreshAll();
   } catch (err) {
     if (flow !== state.addFlow || err instanceof AdminAuthError) return;
+    showWebBindForm(true);
     resEl.innerHTML = '<div class="error-inline">' + esc(formatApiError(err)) + '</div>';
     showError(err);
   } finally {
@@ -3819,6 +3842,11 @@ async function accountAction(action, id, btn) {
     }
     await refreshAll();
   } catch (err) {
+    if (action === 'quota' && err.message?.includes('login cookie expired')) {
+      openWebBindModal(id);
+      setOAuthModalError(err);
+      return;
+    }
     showError(err);
     if (hadMenu) renderAccounts();
   } finally {
@@ -3896,6 +3924,10 @@ async function saveAccountPatch(btn) {
   try {
     const resp = await api('/admin/api/accounts/' + encodeURIComponent($('editId').value), { method: 'PATCH', body: JSON.stringify(patch) });
     if (flow !== state.drawerFlow) return;
+    if (resp.webBindingSaved === false) {
+      setDrawerError('本次修改未保存。' + formatApiError(resp.quotaError));
+      return;
+    }
     closeDrawer();
     if (resp && resp.quotaError) {
       toast('账户已保存，但即时查额度失败：' + resp.quotaError, 'error');
@@ -3913,6 +3945,10 @@ async function saveAccountPatch(btn) {
 }
 
 async function refreshQuotaOne(btn) {
+  if ($('editWebToken').value.trim()) {
+    setDrawerError('点击「保存更改」即可验证新凭据并刷新额度。');
+    return;
+  }
   const flow = state.drawerFlow;
   setDrawerError(null);
   const orig = btn ? btn.textContent : '';

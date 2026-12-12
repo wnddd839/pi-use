@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -63,13 +62,6 @@ func NewService(accountPool *pool.Pool, upstreamClient *upstream.Client, refresh
 	}
 }
 
-type openResult struct {
-	response  *http.Response
-	account   pool.AccountSnapshot
-	clientErr *upstream.Error
-	err       error
-}
-
 func classifyUnexpected(err error) *upstream.Error {
 	var upstreamErr *upstream.Error
 	if errors.As(err, &upstreamErr) {
@@ -92,179 +84,12 @@ func (s *Service) cooldownAndRecord(accountID string, upstreamErr *upstream.Erro
 	log.Printf("pi-codex: account %s %s failure (%s), cooling until %s", accountID, category, diagnostic, until.Format(time.RFC3339))
 }
 
-func logClientError(accountID string, upstreamErr *upstream.Error) {
-	message := strings.TrimSpace(string(upstreamErr.Body))
-	if len(message) > 400 {
-		message = message[:400]
-	}
-	log.Printf("pi-codex: account %s upstream rejected request with HTTP %d: %s", accountID, upstreamErr.StatusCode, message)
-}
-
 func validAffinityIDs(sessionID, clientRequestID string) bool {
 	return upstream.ValidateAffinityID(sessionID) && upstream.ValidateAffinityID(clientRequestID)
 }
 
 func callerCancellation(ctx context.Context, err error) bool {
 	return ctx.Err() != nil || errors.Is(err, context.Canceled)
-}
-
-// openResponsesStream selects accounts and retries only while absolutely no
-// downstream bytes have been written. Client errors are returned separately so
-// callers can forward them verbatim without failover.
-func (s *Service) openResponsesStream(ctx context.Context, payload []byte, sessionID, clientRequestID string) openResult {
-	budget := s.RetryBudget
-	return s.openResponsesStreamWithBudget(ctx, payload, sessionID, clientRequestID, &budget)
-}
-
-// openResponsesStreamWithBudget is openResponsesStream with a caller-owned
-// attempt budget. Non-streaming aggregation can therefore count a truncated
-// upstream stream against the same transport retry budget instead of restarting
-// the budget for every failover stage.
-func (s *Service) openResponsesStreamWithBudget(ctx context.Context, payload []byte, sessionID, clientRequestID string, budget *int) openResult {
-	if !validAffinityIDs(sessionID, clientRequestID) {
-		return openResult{err: errors.New("gateway: invalid session or client request id")}
-	}
-	var lastErr error
-	for *budget > 0 {
-		*budget = *budget - 1
-		routing := routingFrom(ctx)
-		account, err := s.Pool.AcquireWith(routing.pin(sessionID), routing.selection)
-		if err != nil {
-			if lastErr != nil {
-				return openResult{err: lastErr}
-			}
-			return openResult{err: err}
-		}
-		trace := traceFrom(ctx)
-		trace.attempt(account)
-		started := s.now()
-		accessToken, err := s.Pool.EnsureFreshToken(ctx, account.ID, 3*time.Minute, s.Refresh)
-		if err != nil {
-			if callerCancellation(ctx, err) {
-				return openResult{err: err}
-			}
-			latency := time.Since(started)
-			authErr := &upstream.Error{Kind: upstream.KindAuth, StatusCode: 401, Transport: err, Header: make(http.Header)}
-			s.cooldownAndRecord(account.ID, authErr, latency)
-			trace.failover(account, authErr)
-			s.Pool.UnpinSession(routing.pin(sessionID), account.ID)
-			lastErr = err
-			continue
-		}
-		call := func(token string) (*http.Response, error) {
-			return s.Upstream.Responses(ctx, upstream.Request{
-				AccessToken:     token,
-				Proxy:           account.Proxy,
-				SessionID:       sessionID,
-				ClientRequestID: clientRequestID,
-				Payload:         payload,
-			})
-		}
-		response, err := call(accessToken)
-		if err == nil {
-			return openResult{response: response, account: account}
-		}
-		if callerCancellation(ctx, err) {
-			return openResult{err: err}
-		}
-		upstreamErr := classifyUnexpected(err)
-		if upstreamErr.Kind == upstream.KindAuth {
-			// A proactive token can still be revoked. Force exactly one refresh
-			// for the token that failed, then retry the same account once.
-			refreshed, refreshErr := s.Pool.ForceRefreshToken(ctx, account.ID, accessToken, s.Refresh)
-			if refreshErr == nil && refreshed != "" {
-				response, err = call(refreshed)
-				if err == nil {
-					return openResult{response: response, account: account}
-				}
-				upstreamErr = classifyUnexpected(err)
-			} else if refreshErr != nil {
-				upstreamErr = &upstream.Error{Kind: upstream.KindAuth, StatusCode: 401, Transport: refreshErr, Header: make(http.Header)}
-			}
-		}
-		if callerCancellation(ctx, err) {
-			return openResult{err: err}
-		}
-		latency := time.Since(started)
-		if upstreamErr.Kind == upstream.KindClient {
-			s.Pool.RecordFailure(account.ID, "client", upstreamErr.StatusCode, latency, upstreamErr.Diagnostic())
-			logClientError(account.ID, upstreamErr)
-			return openResult{clientErr: upstreamErr, account: account}
-		}
-		s.cooldownAndRecord(account.ID, upstreamErr, latency)
-		if upstreamErr.Kind == upstream.KindQuota || upstreamErr.Kind == upstream.KindAuth || upstreamErr.Kind == upstream.KindAccount {
-			s.Pool.UnpinSession(routing.pin(sessionID), account.ID)
-		}
-		trace.failover(account, upstreamErr)
-		lastErr = upstreamErr
-	}
-	if lastErr == nil {
-		lastErr = errors.New("gateway: upstream retry budget exhausted")
-	}
-	return openResult{err: lastErr}
-}
-
-type aggregateOutcome struct {
-	result     AggregateResult
-	clientErr  *upstream.Error
-	failureErr *upstream.Error
-	err        error
-	truncated  bool
-}
-
-// aggregateResponses opens the forced-upstream-streaming Responses call and
-// retries a truncated or malformed stream while downstream is still completely
-// uncommitted. Once a terminal response object is available, token usage and
-// success are recorded exactly once for the account that produced it.
-func (s *Service) aggregateResponses(ctx context.Context, payload []byte, sessionID, clientRequestID string) aggregateOutcome {
-	budget := s.RetryBudget
-	var lastErr error
-	for budget > 0 {
-		opened := s.openResponsesStreamWithBudget(ctx, payload, sessionID, clientRequestID, &budget)
-		if opened.clientErr != nil {
-			return aggregateOutcome{clientErr: opened.clientErr}
-		}
-		if opened.err != nil {
-			return aggregateOutcome{err: opened.err}
-		}
-		aggregated, err := AggregateResponsesStreamWithIdle(ctx, opened.response.Body, s.UpstreamIdleTimeout)
-		if err == nil {
-			if aggregated.Failure != nil {
-				failure := aggregated.Failure
-				traceFrom(ctx).failover(opened.account, failure)
-				if failure.Kind == upstream.KindQuota || failure.Kind == upstream.KindTransient || failure.Kind == upstream.KindAccount {
-					s.cooldownAndRecord(opened.account.ID, failure, 0)
-					if failure.Kind != upstream.KindTransient {
-						s.Pool.UnpinSession(routingFrom(ctx).pin(sessionID), opened.account.ID)
-					}
-					if budget > 0 {
-						lastErr = failure
-						continue
-					}
-				} else {
-					s.Pool.RecordFailure(opened.account.ID, string(failure.Kind), failure.StatusCode, 0, failure.Diagnostic())
-				}
-				return aggregateOutcome{failureErr: failure}
-			}
-			recordUsage(s.Pool, opened.account.ID, aggregated.Response)
-			s.Pool.RecordSuccess(opened.account.ID, 0)
-			return aggregateOutcome{result: aggregated}
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return aggregateOutcome{err: ctxErr}
-		}
-		streamErr := upstream.TransportError(err)
-		s.Pool.RecordFailure(opened.account.ID, "transient", 0, 0, streamErr.Diagnostic())
-		_ = s.Pool.SetCooldown(opened.account.ID, "upstream", streamErr.CooldownUntil(s.now()), streamErr.Diagnostic())
-		traceFrom(ctx).failover(opened.account, streamErr)
-		lastErr = streamErr
-	}
-	if lastErr == nil {
-		lastErr = errors.New("gateway: upstream retry budget exhausted")
-	}
-	var upstreamErr *upstream.Error
-	truncated := !errors.As(lastErr, &upstreamErr) || upstreamErr.Transport != nil || len(upstreamErr.Body) == 0
-	return aggregateOutcome{err: lastErr, truncated: truncated}
 }
 
 // ProxyInput is a downstream API request plus optional affinity metadata.
@@ -280,23 +105,11 @@ type ProxyInput struct {
 	Selection pool.Selection
 }
 
-type routingKey struct{}
-
-type requestRouting struct {
-	keyID     string
-	selection pool.Selection
-}
-
-func routingFrom(ctx context.Context) requestRouting {
-	routing, _ := ctx.Value(routingKey{}).(requestRouting)
-	return routing
-}
-
-func (r requestRouting) pin(sessionID string) string {
-	if sessionID == "" || r.keyID == "" {
-		return sessionID
+func (input ProxyInput) pin() string {
+	if input.SessionID == "" || input.KeyID == "" {
+		return input.SessionID
 	}
-	return r.keyID + "\x00" + sessionID
+	return input.KeyID + "\x00" + input.SessionID
 }
 
 // proxyMode is what differs between the Responses and Chat Completions
@@ -308,51 +121,97 @@ type proxyMode struct {
 	render   func(response map[string]any) any
 }
 
+func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, request upstream.Request, writer *streamWriter, consume func(io.ReadCloser) (StreamOutcome, error)) (StreamOutcome, error) {
+	request.Proxy = account.Proxy
+	token, err := s.Pool.EnsureFreshToken(ctx, account.ID, 3*time.Minute, s.Refresh)
+	for refreshed := false; ; refreshed = true {
+		if err != nil {
+			return StreamOutcome{}, &upstream.Error{Kind: upstream.KindAuth, StatusCode: http.StatusUnauthorized, Transport: err}
+		}
+		request.AccessToken = token
+		response, callErr := s.Upstream.Responses(ctx, request)
+		var result StreamOutcome
+		if callErr == nil {
+			result, callErr = consume(response.Body)
+			if result.Failure != nil {
+				callErr = result.Failure
+			}
+		}
+		if refreshed || writer.status != 0 || !upstream.IsKind(callErr, upstream.KindAuth) || ctx.Err() != nil {
+			return result, callErr
+		}
+		token, err = s.Pool.ForceRefreshToken(ctx, account.ID, token, s.Refresh)
+	}
+}
+
 // proxy runs one downstream request through account selection, failover, and
 // streaming or aggregation, and records it in the request journal.
 func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyInput, downstream map[string]any, payload []byte, stream bool, mode proxyMode) {
-	ctx = context.WithValue(ctx, routingKey{}, requestRouting{keyID: input.KeyID, selection: input.Selection})
 	ctx, trace, payload := s.beginTrace(ctx, mode.endpoint, stream, input, downstream, payload)
-	allowed := input.Selection.Accounts
 	sw := &statusWriter{ResponseWriter: w}
 	defer func() { s.finishTrace(trace, sw.status) }()
-	if stream {
-		result := s.openResponsesStream(ctx, payload, input.SessionID, input.ClientRequestID)
-		if result.clientErr != nil {
-			trace.setResult(string(upstream.KindClient), result.clientErr, nil)
-			writeVerbatimUpstreamError(sw, result.clientErr)
-			return
+	writer := &streamWriter{statusWriter: sw}
+	consume := func(body io.ReadCloser) (StreamOutcome, error) {
+		if stream {
+			return mode.stream(ctx, writer, body)
 		}
-		if result.err != nil {
-			trace.setOutcomeFromError(result.err)
-			s.writePoolExhaustedError(sw, result.err, allowed)
-			return
+		result, err := AggregateResponsesStreamWithIdle(ctx, body, s.UpstreamIdleTimeout)
+		if err != nil && !callerCancellation(ctx, err) {
+			failure := upstream.TransportError(err)
+			failure.StatusCode = http.StatusBadGateway
+			return StreamOutcome{}, failure
 		}
-		writeSSEHeaders(sw)
-		outcome, err := mode.stream(ctx, sw, result.response.Body)
-		recordStreamOutcome(s.Pool, result.account.ID, err, outcome)
-		trace.setStreamOutcome(outcome, err)
-		return
+		return StreamOutcome(result), err
 	}
-	aggregated := s.aggregateResponses(ctx, payload, input.SessionID, input.ClientRequestID)
-	switch {
-	case aggregated.clientErr != nil:
-		trace.setResult(string(upstream.KindClient), aggregated.clientErr, nil)
-		writeVerbatimUpstreamError(sw, aggregated.clientErr)
-	case aggregated.failureErr != nil:
-		trace.setResult(string(aggregated.failureErr.Kind), aggregated.failureErr, nil)
-		writeVerbatimUpstreamError(sw, aggregated.failureErr)
-	case aggregated.err != nil:
-		trace.setOutcomeFromError(aggregated.err)
-		if aggregated.truncated {
-			writeOpenAIError(sw, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
+	request := upstream.Request{Payload: payload, SessionID: input.SessionID, ClientRequestID: input.ClientRequestID}
+	pin := input.pin()
+	var lastErr error = pool.ErrNoAvailableAccounts
+	for range s.RetryBudget {
+		if ctx.Err() != nil {
+			trace.setOutcomeFromError(ctx.Err())
 			return
 		}
-		s.writePoolExhaustedError(sw, aggregated.err, allowed)
-	default:
-		trace.setResult(terminalStatus(aggregated.result.TerminalType), nil, aggregated.result.Response)
-		writeJSON(sw, http.StatusOK, mode.render(aggregated.result.Response))
+		account, err := s.Pool.AcquireWith(pin, input.Selection)
+		if err != nil {
+			break
+		}
+		trace.attempt(account)
+		started := time.Now()
+		result, err := s.tryAccount(ctx, account, request, writer, consume)
+		latency := time.Since(started)
+		if err == nil {
+			recordUsage(s.Pool, account.ID, result.Response)
+			s.Pool.RecordSuccess(account.ID, latency)
+			trace.setStreamOutcome(result, nil)
+			if !stream {
+				writeJSON(sw, http.StatusOK, mode.render(result.Response))
+			}
+			return
+		}
+		if writer.writeErr != nil || callerCancellation(ctx, err) {
+			trace.setOutcomeFromError(err)
+			return
+		}
+		failure := classifyUnexpected(err)
+		if failure.Kind == upstream.KindClient {
+			s.Pool.RecordFailure(account.ID, "client", failure.StatusCode, latency, failure.Diagnostic())
+			trace.setOutcomeFromError(failure)
+			if sw.status == 0 {
+				writeVerbatimUpstreamError(sw, failure)
+			}
+			return
+		}
+		s.cooldownAndRecord(account.ID, failure, latency)
+		s.Pool.UnpinSession(pin, account.ID)
+		if sw.status != 0 {
+			trace.setStreamOutcome(result, failure)
+			return
+		}
+		trace.failover(account, failure)
+		lastErr = failure
 	}
+	trace.setOutcomeFromError(lastErr)
+	s.writePoolExhaustedError(sw, lastErr, input.Selection.Accounts)
 }
 
 // ProxyResponses proxies POST /responses. Non-stream downstream requests are
@@ -382,18 +241,18 @@ func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, inp
 // verbatim with its status and a Retry-After header. When no account was ever
 // selectable, the client instead learns when the earliest cooldown ends.
 func (s *Service) writePoolExhaustedError(w http.ResponseWriter, err error, allowed []string) {
-	var upstreamErr *upstream.Error
-	if errors.As(err, &upstreamErr) && len(upstreamErr.Body) > 0 {
-		delay := upstreamErr.RetryAfter
-		if delay <= 0 {
-			delay = time.Until(upstreamErr.CooldownUntil(s.now()))
-		}
-		writeRetryAfterHeader(w, delay)
-		writeVerbatimUpstreamError(w, upstreamErr)
-		return
-	}
 	if until, ok := s.Pool.EarliestEnabledCooldownEnd(allowed...); ok {
 		writeRetryAfterHeader(w, time.Until(until))
+	}
+	if upstreamErr, ok := errors.AsType[*upstream.Error](err); ok {
+		if upstreamErr.StatusCode >= 400 && upstreamErr.Transport == nil {
+			writeVerbatimUpstreamError(w, upstreamErr)
+			return
+		}
+		if upstreamErr.StatusCode == http.StatusBadGateway {
+			writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
+			return
+		}
 	}
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{
 		"message": "no upstream account is currently available",
@@ -406,9 +265,9 @@ func writeRetryAfterHeader(w http.ResponseWriter, delay time.Duration) {
 	if delay < 0 {
 		delay = 0
 	}
-	seconds := int(delay.Round(time.Second).Seconds())
-	if seconds < 1 && delay > 0 {
-		seconds = 1
+	seconds := int(delay / time.Second)
+	if delay%time.Second != 0 {
+		seconds++
 	}
 	if seconds > 0 {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
@@ -504,25 +363,6 @@ func writeVerbatimUpstreamError(w http.ResponseWriter, upstreamErr *upstream.Err
 	}
 	encoded, _ := json.Marshal(map[string]any{"error": map[string]any{"message": upstreamErr.Error(), "type": "upstream_error"}})
 	_, _ = w.Write(encoded)
-}
-
-func recordStreamOutcome(accountPool *pool.Pool, accountID string, err error, outcome StreamOutcome) {
-	if outcome.Failure != nil {
-		accountPool.RecordFailure(accountID, string(outcome.Failure.Kind), outcome.Failure.StatusCode, 0, outcome.Failure.Diagnostic())
-		_ = accountPool.SetCooldown(accountID, "upstream", outcome.Failure.CooldownUntil(time.Now()), outcome.Failure.Diagnostic())
-		return
-	}
-	if err == nil {
-		if outcome.Response != nil {
-			recordUsage(accountPool, accountID, outcome.Response)
-		}
-		accountPool.RecordSuccess(accountID, 0)
-		return
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return
-	}
-	accountPool.RecordFailure(accountID, "transient", 0, 0, upstream.TransportError(err).Diagnostic())
 }
 
 func recordUsage(accountPool *pool.Pool, accountID string, response map[string]any) {
