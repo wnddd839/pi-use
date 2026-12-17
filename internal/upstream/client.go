@@ -75,6 +75,7 @@ func (c *Client) transportFor(proxyURL string) (*http.Transport, error) {
 	if err != nil {
 		return nil, err
 	}
+	transport.ResponseHeaderTimeout = 120 * time.Second
 	c.transports[key] = transport
 	return transport, nil
 }

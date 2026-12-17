@@ -127,6 +127,96 @@ func TestClassifyHTTPAndCooldowns(t *testing.T) {
 	}
 }
 
+func TestResponsesHeaderTimeoutAllowsSlowStarts(test *testing.T) {
+	transport, err := NewClient("https://example.com").transportFor("")
+	if err != nil {
+		test.Fatal(err)
+	}
+	if transport.ResponseHeaderTimeout != 120*time.Second {
+		test.Fatalf("response header timeout=%s", transport.ResponseHeaderTimeout)
+	}
+}
+
+func TestQuotaSignalsWithoutHTTP429(test *testing.T) {
+	for _, sample := range []struct {
+		status int
+		body   string
+		want   ErrorKind
+	}{
+		{400, `{"error":{"type":"usage_limit_reached","message":"Try again later"}}`, KindQuota},
+		{402, `{"error":{"code":"insufficient_quota"}}`, KindQuota},
+		{403, `{"error":{"code":"rate_limit_exceeded"}}`, KindQuota},
+		{403, `{"detail":"The ChatGPT user has reached their Subscription Sharing usage limit."}`, KindQuota},
+		{400, `{"error":{"type":"invalid_request_error","message":"Unknown parameter: quota","param":"usage_limit_reached"}}`, KindClient},
+		{400, `{"error":{"code":"context_length_exceeded","message":"Maximum context length exceeded"}}`, KindClient},
+		{403, `{"detail":"policy denied"}`, KindAccount},
+	} {
+		if got := ClassifyHTTP(sample.status, []byte(sample.body), nil); got.Kind != sample.want || got.StatusCode != sample.status || string(got.Body) != sample.body {
+			test.Errorf("HTTP %d %s classified as %s, want %s with original response", sample.status, sample.body, got.Kind, sample.want)
+		}
+	}
+}
+
+func TestInBandQuotaStatusAndReset(test *testing.T) {
+	for _, payload := range []string{
+		`{"type":"error","status":429,"error":{"message":"Try again later","resets_at":2000000000}}`,
+		`{"type":"error","message":"The ChatGPT user has reached their Subscription Sharing usage limit.","resets_at":2000000000}`,
+		`{"type":"error","error":{"message":"You've hit your usage limit.","resets_at":2000000000}}`,
+	} {
+		failure := InBandError("error", []byte(payload))
+		if failure.Kind != KindQuota || failure.StatusCode != http.StatusTooManyRequests || failure.ResetAt.Unix() != 2000000000 {
+			test.Errorf("%s classified as %s HTTP %d reset=%v", payload, failure.Kind, failure.StatusCode, failure.ResetAt)
+		}
+	}
+}
+
+func TestStructuredUpstreamErrors(test *testing.T) {
+	for _, sample := range []struct {
+		status int
+		body   string
+		kind   ErrorKind
+	}{
+		{403, `{"detail":{"code":"usage_limit_reached"}}`, KindQuota},
+		{400, `{"detail":{"error":{"type":"insufficient_quota"}}}`, KindQuota},
+		{403, `{"error":{"code":"account_deactivated"}}`, KindAccount},
+		{403, `{"error":{"type":"permission_denied_error"}}`, KindAccount},
+		{403, `{"error":{"code":"content_policy_violation"}}`, KindClient},
+		{400, `{"error":{"type":"invalid_request_error","code":"invalid_value","message":"unauthorized authentication parameter"}}`, KindClient},
+	} {
+		payload := []byte(sample.body)
+		if got := ClassifyHTTP(sample.status, payload, nil); got.Kind != sample.kind {
+			test.Errorf("HTTP %s got %s, want %s", payload, got.Kind, sample.kind)
+		}
+		if got := InBandError("error", payload); got.Kind != sample.kind {
+			test.Errorf("SSE %s got %s, want %s", payload, got.Kind, sample.kind)
+		}
+	}
+}
+
+func TestUpstreamResetWindows(test *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	first := now.Add(time.Hour)
+	later := now.Add(24 * time.Hour)
+	body := []byte(`{"error":{"windows":[{"reset_at":0},{"reset_at":-1},{"reset_at":1},{"resets_at":` + strconv.FormatInt(later.Unix(), 10) + `},{"reset_at":` + strconv.FormatInt(first.UnixMilli(), 10) + `}]}}`)
+	for _, failure := range []*Error{ClassifyHTTP(429, body, nil), InBandError("error", body)} {
+		if !failure.ResetAt.Equal(first) {
+			test.Errorf("reset=%v, want earliest future window %v", failure.ResetAt, first)
+		}
+	}
+	for _, key := range []string{"resets_in_seconds", "reset_after_seconds", "retry_after"} {
+		payload := []byte(`{"error":{"code":"usage_limit_reached","` + key + `":"42"}}`)
+		for _, failure := range []*Error{ClassifyHTTP(429, payload, nil), InBandError("error", payload)} {
+			if got := failure.CooldownUntil(now).Sub(now); got != 42*time.Second {
+				test.Errorf("%s cooldown=%v, want 42s", key, got)
+			}
+		}
+		failure := ClassifyHTTP(429, payload, http.Header{"Retry-After": {"60"}})
+		if got := failure.CooldownUntil(now).Sub(now); got != time.Minute {
+			test.Errorf("%s overrode longer Retry-After: %v", key, got)
+		}
+	}
+}
+
 func TestSSEScannerHandlesHugeLinesMultilineAndEOF(t *testing.T) {
 	huge := strings.Repeat("x", 128*1024)
 	stream := "event: response.output_text.delta\ndata: {\"delta\":\"" + huge + "\"}\n\n" +
@@ -171,7 +261,7 @@ func TestServerSuppliedShortRetryAfterOverridesDefaultCooldown(t *testing.T) {
 func TestUpstreamResetAtAcceptsNumericString(t *testing.T) {
 	reset := time.Now().Add(5 * time.Minute).Unix()
 	body := []byte(`{"error":{"reset_at":"` + strconv.FormatInt(reset, 10) + `"}}`)
-	parsed := findResetAt(body)
+	parsed := ClassifyHTTP(http.StatusTooManyRequests, body, nil).ResetAt
 	if parsed.Unix() != reset {
 		t.Fatalf("reset_at = %d, want %d", parsed.Unix(), reset)
 	}

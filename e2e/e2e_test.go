@@ -1171,7 +1171,7 @@ func TestEdgeBlockedAccountFailsOver(t *testing.T) {
 	g2 := startGateway(t, fresh)
 	g2.importAccounts(t, account("edge", "tok-edge"))
 	status, body, header := g2.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "x", "stream": false}, nil)
-	if status != 403 {
+	if status != http.StatusServiceUnavailable || header.Get("Retry-After") == "" || !bytes.Contains(body, []byte("no_available_account")) {
 		t.Fatalf("lone edge account status=%d body=%s", status, body)
 	}
 	if ct := header.Get("Content-Type"); !strings.Contains(ct, "application/json") {

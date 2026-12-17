@@ -13,17 +13,27 @@ import (
 	"pi-codex/internal/upstream"
 )
 
-const perWriteDeadline = 30 * time.Second
+const (
+	perWriteDeadline = 30 * time.Second
+	maxPrelude       = 2 << 20
+)
 
 type streamWriter struct {
 	*statusWriter
-	writeErr error
+	committed bool
+	writeErr  error
+	heartbeat <-chan time.Time
 }
 
-func (writer *streamWriter) Write(data []byte) (int, error) {
+func (writer *streamWriter) startSSE() {
 	if writer.status == 0 {
 		writeSSEHeaders(writer)
 	}
+}
+
+func (writer *streamWriter) Write(data []byte) (int, error) {
+	writer.startSSE()
+	writer.committed = true
 	written, err := writer.statusWriter.Write(data)
 	writer.writeErr = err
 	return written, err
@@ -31,7 +41,7 @@ func (writer *streamWriter) Write(data []byte) (int, error) {
 
 func pendingStream(writer http.ResponseWriter) bool {
 	stream, ok := writer.(*streamWriter)
-	return ok && stream.status == 0
+	return ok && !stream.committed
 }
 
 type sseReadResult struct {
@@ -87,8 +97,35 @@ func writeWithDeadline(w http.ResponseWriter, data []byte) error {
 	return flushWriter(w)
 }
 
+func heartbeatTicks(writer http.ResponseWriter, interval time.Duration) (<-chan time.Time, func()) {
+	if stream, ok := writer.(*streamWriter); ok && stream.heartbeat != nil {
+		return stream.heartbeat, func() {}
+	}
+	if interval <= 0 {
+		return nil, func() {}
+	}
+	ticker := time.NewTicker(interval)
+	return ticker.C, ticker.Stop
+}
+
 func writeKeepAlive(w http.ResponseWriter) error {
-	return writeWithDeadline(w, []byte(": keep-alive\n\n"))
+	comment := []byte(": keep-alive\n\n")
+	if stream, ok := w.(*streamWriter); ok {
+		stream.startSSE()
+		stream.writeErr = writeWithDeadline(stream.statusWriter, comment)
+		return stream.writeErr
+	}
+	return writeWithDeadline(w, comment)
+}
+
+func streamInterrupted(ctx context.Context, writer http.ResponseWriter, err error) (StreamOutcome, error) {
+	const payload = `{"type":"error","code":"server_error","message":"upstream stream interrupted","error":{"type":"server_error","message":"upstream stream interrupted"}}`
+	if !pendingStream(writer) && !callerCancellation(ctx, err) {
+		if writeErr := writeSSEError(writer, []byte(payload)); writeErr != nil {
+			return StreamOutcome{}, writeErr
+		}
+	}
+	return StreamOutcome{}, err
 }
 
 func writeSSEJSON(w http.ResponseWriter, payload []byte) error {
@@ -114,11 +151,49 @@ func eventType(event upstream.SSEEvent) string {
 	}
 	var data map[string]any
 	if json.Unmarshal([]byte(event.Data), &data) == nil {
-		if value, ok := data["type"].(string); ok {
+		if value, ok := data["type"].(string); ok && value != "" {
 			return value
+		}
+		if data["error"] != nil {
+			return "error"
 		}
 	}
 	return ""
+}
+
+func isStreamPrelude(event upstream.SSEEvent) bool {
+	switch eventType(event) {
+	case "response.created", "response.queued", "response.in_progress", "ping", "rate_limits.updated":
+		return true
+	case "response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.refusal.delta", "response.output_refusal.delta":
+		var data struct{ Delta *string }
+		return json.Unmarshal([]byte(event.Data), &data) == nil && data.Delta != nil && *data.Delta == ""
+	case "response.output_item.added":
+		var data struct {
+			Item struct {
+				Type             string
+				Content, Summary []json.RawMessage
+				EncryptedContent string `json:"encrypted_content"`
+			}
+		}
+		if json.Unmarshal([]byte(event.Data), &data) != nil {
+			return false
+		}
+		item := data.Item
+		return (item.Type == "message" || item.Type == "reasoning") && len(item.Content) == 0 && len(item.Summary) == 0 && item.EncryptedContent == ""
+	case "response.content_part.added", "response.reasoning_summary_part.added":
+		var data struct {
+			Part struct{ Type, Text, Refusal string }
+		}
+		if json.Unmarshal([]byte(event.Data), &data) != nil {
+			return false
+		}
+		switch data.Part.Type {
+		case "output_text", "summary_text", "reasoning_text", "refusal":
+			return data.Part.Text == "" && data.Part.Refusal == ""
+		}
+	}
+	return false
 }
 
 func terminalResponseEvent(event upstream.SSEEvent) bool {
@@ -200,36 +275,27 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 	defer body.Close()
 	events, stop := pumpSSE(body)
 	defer stop()
-	var ticker *time.Ticker
-	var ticks <-chan time.Time
-	if keepAlive > 0 {
-		ticker = time.NewTicker(keepAlive)
-		ticks = ticker.C
-		defer ticker.Stop()
-	}
+	ticks, stopHeartbeat := heartbeatTicks(w, keepAlive)
+	defer stopHeartbeat()
 	idle := newIdleTimer(upstreamIdle)
 	defer idle.Stop()
 	textSent := false
-	// Keep the response ID private until this attempt produces output. Bound
-	// the delay by the first heartbeat and the memory by the prelude size.
-	const maxPrelude = 256 << 10
 	var prelude []byte
 	for {
 		select {
 		case result := <-events:
 			if result.err != nil {
 				if errors.Is(result.err, io.EOF) {
-					return StreamOutcome{}, errors.New("gateway: upstream stream ended before a terminal response event")
+					result.err = errors.New("gateway: upstream stream ended before a terminal response event")
 				}
-				return StreamOutcome{}, result.err
+				return streamInterrupted(ctx, w, result.err)
 			}
 			idle.Reset(upstreamIdle)
 			if pendingStream(w) {
 				if failure := failureFromTerminal(result.event); failure != nil {
 					return StreamOutcome{Failure: failure}, nil
 				}
-				switch eventType(result.event) {
-				case "response.created", "response.queued", "response.in_progress":
+				if isStreamPrelude(result.event) {
 					frame := result.event.Format()
 					if len(prelude)+len(frame) <= maxPrelude {
 						prelude = append(prelude, frame...)
@@ -254,19 +320,12 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event), Failure: failureFromTerminal(result.event)}, nil
 			}
 		case <-ticks:
-			if len(prelude) > 0 {
-				if err := writeWithDeadline(w, prelude); err != nil {
-					return StreamOutcome{}, err
-				}
-				prelude = nil
-				continue
-			}
 			if err := writeKeepAlive(w); err != nil {
 				return StreamOutcome{}, err
 			}
 		case <-idle.ch:
 			stop()
-			return StreamOutcome{}, errors.New("gateway: upstream SSE idle timeout")
+			return streamInterrupted(ctx, w, errors.New("gateway: upstream SSE idle timeout"))
 		case <-ctx.Done():
 			return StreamOutcome{}, ctx.Err()
 		}
@@ -286,13 +345,8 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 	events, stop := pumpSSE(body)
 	defer stop()
 	translator := NewChatStreamTranslator(includeUsage)
-	var ticker *time.Ticker
-	var ticks <-chan time.Time
-	if keepAlive > 0 {
-		ticker = time.NewTicker(keepAlive)
-		ticks = ticker.C
-		defer ticker.Stop()
-	}
+	ticks, stopHeartbeat := heartbeatTicks(w, keepAlive)
+	defer stopHeartbeat()
 	idle := newIdleTimer(upstreamIdle)
 	defer idle.Stop()
 	for {
@@ -300,9 +354,9 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 		case result := <-events:
 			if result.err != nil {
 				if errors.Is(result.err, io.EOF) {
-					return StreamOutcome{}, errors.New("gateway: upstream stream ended before a terminal response event")
+					result.err = errors.New("gateway: upstream stream ended before a terminal response event")
 				}
-				return StreamOutcome{}, result.err
+				return streamInterrupted(ctx, w, result.err)
 			}
 			idle.Reset(upstreamIdle)
 			if failure := failureFromTerminal(result.event); failure != nil {
@@ -317,7 +371,7 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 			textSent := translator.textSeen
 			chunks, err := translator.Handle(result.event)
 			if err != nil {
-				return StreamOutcome{}, err
+				return streamInterrupted(ctx, w, err)
 			}
 			for _, chunk := range chunks {
 				if err := writeSSEJSON(w, chunk); err != nil {
@@ -339,7 +393,7 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 			}
 		case <-idle.ch:
 			stop()
-			return StreamOutcome{}, errors.New("gateway: upstream SSE idle timeout")
+			return streamInterrupted(ctx, w, errors.New("gateway: upstream SSE idle timeout"))
 		case <-ctx.Done():
 			return StreamOutcome{}, ctx.Err()
 		}
@@ -381,10 +435,7 @@ func AggregateResponsesStreamWithIdle(ctx context.Context, body io.ReadCloser, u
 			terminalType := eventType(result.event)
 			failure := failureFromTerminal(result.event)
 			response := responseFromTerminal(result.event)
-			if terminalType == "error" {
-				return AggregateResult{TerminalType: terminalType, Failure: failure}, nil
-			}
-			if response == nil {
+			if response == nil && failure == nil {
 				return AggregateResult{}, fmt.Errorf("gateway: terminal SSE event has no response object")
 			}
 			return AggregateResult{Response: response, TerminalType: terminalType, Failure: failure}, nil

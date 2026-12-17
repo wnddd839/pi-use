@@ -2,9 +2,11 @@ package upstream
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -79,6 +81,38 @@ func (e *Error) Diagnostic() string {
 	return fmt.Sprintf("upstream %s error", e.Kind)
 }
 
+func (e *Error) SSEPayload(retryAfter int) []byte {
+	var root map[string]any
+	if !IsHTMLResponse(e.Header, e.Body) {
+		_ = json.Unmarshal(e.Body, &root)
+	}
+	details := extractErrorObject("", root)
+	if details == nil {
+		details = make(map[string]any)
+	}
+	fallback := "server_error"
+	switch e.Kind {
+	case KindClient:
+		fallback = "invalid_request_error"
+	case KindQuota:
+		fallback = "rate_limit_exceeded"
+	}
+	code := cmp.Or(firstString(details, "code", "type", "error"), fallback)
+	message := cmp.Or(firstString(details, "message", "error_description", "detail"), http.StatusText(e.StatusCode), "upstream request failed")
+	details["code"] = code
+	details["message"] = message
+	details["type"] = cmp.Or(firstString(details, "type"), fallback)
+	event := map[string]any{"type": "error", "code": code, "message": message, "status": e.StatusCode, "error": details}
+	if param, ok := details["param"]; ok {
+		event["param"] = param
+	}
+	if retryAfter > 0 {
+		event["retry_after"] = retryAfter
+	}
+	encoded, _ := json.Marshal(event)
+	return encoded
+}
+
 // IsKind reports whether err is an upstream Error of kind.
 func IsKind(err error, kind ErrorKind) bool {
 	var upstreamErr *Error
@@ -94,57 +128,74 @@ func TransportError(err error) *Error {
 // ClassifyHTTP implements the exact SIWC failover classes from the design.
 func ClassifyHTTP(status int, body []byte, header http.Header) *Error {
 	lower := strings.ToLower(string(body))
+	var payload any
+	_ = json.Unmarshal(body, &payload)
+	root, _ := payload.(map[string]any)
+	object := extractErrorObject("", root)
 	kind := KindClient
 	switch {
-	case isAccountLevelHTTP(status, lower, body, header):
+	case status == http.StatusTooManyRequests || hasSubscriptionLimitCode(lower) || hasQuotaError(object):
+		kind = KindQuota
+	case hasAccountErrorCode(lower, object):
 		kind = KindAccount
 	case status == http.StatusUnauthorized || strings.Contains(lower, "subscription_sharing_invalid_user"):
 		kind = KindAuth
-	case status == http.StatusTooManyRequests ||
-		strings.Contains(lower, "subscription_sharing_usage_limit_exceeded") ||
-		strings.Contains(lower, "subscription_sharing_workplace_individual_usage_limit_exceeded"):
-		kind = KindQuota
+	case status == http.StatusForbidden && isAccountForbidden(body, header, root):
+		kind = KindAccount
 	case status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout || status >= 500 ||
 		strings.Contains(lower, "subscription_sharing_usage_unavailable") ||
 		strings.Contains(lower, "subscription_sharing_user_unavailable"):
 		kind = KindTransient
 	}
-	err := &Error{
+	reset, delay := cooldownHints(payload, time.Now())
+	return &Error{
 		Kind:       kind,
 		StatusCode: status,
 		Body:       append([]byte(nil), body...),
 		Header:     header.Clone(),
-		RetryAfter: parseRetryAfter(header.Get("Retry-After")),
-		ResetAt:    findResetAt(body),
+		RetryAfter: max(delay, parseRetryAfter(header.Get("Retry-After"))),
+		ResetAt:    reset,
 	}
-	return err
 }
 
-func hasAccountErrorCode(lower string) bool {
+func hasAccountErrorCode(lower string, object map[string]any) bool {
+	for _, key := range []string{"code", "type"} {
+		switch strings.ToLower(firstString(object, key)) {
+		case "account_deactivated", "account_disabled", "account_suspended", "account_banned", "organization_deactivated", "permission_denied", "permission_denied_error", "insufficient_permissions":
+			return true
+		}
+	}
 	return strings.Contains(lower, "subscription_sharing_user_not_eligible") ||
 		strings.Contains(lower, "chatpass_v2_scope_not_authorized") ||
 		strings.Contains(lower, "chatpass_v2_invalid_authorization_context") ||
 		strings.Contains(lower, "unsupported_country_region_territory")
 }
 
-// isAccountLevelHTTP detects SIWC account-level failures: explicit account
-// error codes, or a direct-admission 403 carrying only a {"detail": ...}
-// policy message without a structured error object.
-func isAccountLevelHTTP(status int, lower string, body []byte, header http.Header) bool {
-	if hasAccountErrorCode(lower) {
-		return true
+func hasSubscriptionLimitCode(text string) bool {
+	return strings.Contains(text, "subscription_sharing_usage_limit_exceeded") ||
+		strings.Contains(text, "subscription_sharing_workplace_individual_usage_limit_exceeded")
+}
+
+func hasQuotaError(object map[string]any) bool {
+	for _, key := range []string{"code", "type", "error"} {
+		switch strings.ToLower(firstString(object, key)) {
+		case "usage_limit_reached", "usage_limit_exceeded", "rate_limit_exceeded", "insufficient_quota", "quota_exceeded":
+			return true
+		}
 	}
-	if status != http.StatusForbidden {
-		return false
-	}
+	message := strings.ToLower(firstString(object, "message", "error_description", "detail", "error"))
+	return strings.Contains(message, "subscription sharing usage limit") ||
+		strings.Contains(message, "you've hit your usage limit") ||
+		strings.Contains(message, "you have reached your usage limit") ||
+		strings.Contains(message, "you exceeded your current quota") ||
+		strings.Contains(message, "quota exhausted") || strings.Contains(message, "rate limit reached")
+}
+
+func isAccountForbidden(body []byte, header http.Header, object map[string]any) bool {
 	// A Cloudflare challenge or HTML error page on a 403 means the account's
 	// egress IP is blocked at the edge, not that the request is malformed.
 	if header.Get("Cf-Mitigated") == "challenge" || IsHTMLResponse(header, body) {
 		return true
-	}
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(body, &object); err != nil {
-		return false
 	}
 	_, hasDetail := object["detail"]
 	_, hasError := object["error"]
@@ -167,8 +218,8 @@ func parseRetryAfter(value string) time.Duration {
 	if value == "" {
 		return 0
 	}
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
-		return time.Duration(seconds) * time.Second
+	if delay := positiveDelay(value); delay > 0 {
+		return delay
 	}
 	if at, err := http.ParseTime(value); err == nil {
 		return time.Until(at)
@@ -176,56 +227,71 @@ func parseRetryAfter(value string) time.Duration {
 	return 0
 }
 
-func findResetAt(body []byte) time.Time {
-	var value any
-	if err := json.Unmarshal(body, &value); err != nil {
-		return time.Time{}
-	}
-	return scanResetAt(value)
-}
-
-func scanResetAt(value any) time.Time {
-	switch typed := value.(type) {
-	case map[string]any:
-		for key, child := range typed {
-			normalized := strings.ToLower(strings.ReplaceAll(key, "_", ""))
-			if normalized == "resetat" {
-				if parsed := parseResetValue(child); !parsed.IsZero() {
-					return parsed
+func cooldownHints(payload any, now time.Time) (time.Time, time.Duration) {
+	var reset time.Time
+	var relative, retry time.Duration
+	var scan func(any)
+	scan = func(value any) {
+		switch typed := value.(type) {
+		case map[string]any:
+			for key, child := range typed {
+				switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
+				case "resetat", "resetsat":
+					if at := parseResetValue(child); at.After(now) && (reset.IsZero() || at.Before(reset)) {
+						reset = at
+					}
+				case "resetsinseconds", "resetafterseconds":
+					if delay := positiveDelay(child); delay > 0 && (relative == 0 || delay < relative) {
+						relative = delay
+					}
+				case "retryafter":
+					retry = max(retry, positiveDelay(child))
+				default:
+					scan(child)
 				}
 			}
-			if parsed := scanResetAt(child); !parsed.IsZero() {
-				return parsed
-			}
-		}
-	case []any:
-		for _, child := range typed {
-			if parsed := scanResetAt(child); !parsed.IsZero() {
-				return parsed
+		case []any:
+			for _, child := range typed {
+				scan(child)
 			}
 		}
 	}
-	return time.Time{}
+	scan(payload)
+	if relative > 0 && (reset.IsZero() || relative < reset.Sub(now)) {
+		return time.Time{}, max(retry, relative)
+	}
+	return reset, retry
+}
+
+func numericSeconds(value any) float64 {
+	if text, ok := value.(string); ok {
+		seconds, _ := strconv.ParseFloat(strings.TrimSpace(text), 64)
+		return seconds
+	}
+	seconds, _ := value.(float64)
+	return seconds
+}
+
+func positiveDelay(value any) time.Duration {
+	if seconds := numericSeconds(value); seconds > 0 && seconds < float64(math.MaxInt64)/float64(time.Second) {
+		return time.Duration(seconds * float64(time.Second))
+	}
+	return 0
 }
 
 func parseResetValue(value any) time.Time {
-	switch typed := value.(type) {
-	case string:
-		if parsed, err := time.Parse(time.RFC3339Nano, typed); err == nil {
+	const firstSecondOfYear10000 = 253_402_300_800
+	if text, ok := value.(string); ok {
+		if parsed, err := time.Parse(time.RFC3339Nano, text); err == nil {
 			return parsed
 		}
-		if seconds, err := strconv.ParseFloat(strings.TrimSpace(typed), 64); err == nil && seconds > 0 {
-			if seconds > 1e12 {
-				seconds /= 1000
-			}
-			return time.Unix(int64(seconds), 0)
-		}
-	case float64:
-		if typed > 1e12 {
-			typed /= 1000
-		}
-		whole := int64(typed)
-		return time.Unix(whole, 0)
+	}
+	seconds := numericSeconds(value)
+	if seconds > 1e12 {
+		seconds /= 1000
+	}
+	if seconds > 0 && seconds < firstSecondOfYear10000 {
+		return time.UnixMilli(int64(seconds * 1000))
 	}
 	return time.Time{}
 }
@@ -238,7 +304,7 @@ func InBandError(eventType string, data []byte) *Error {
 	if err := json.Unmarshal(data, &root); err != nil {
 		return &Error{Kind: KindTransient, StatusCode: http.StatusBadGateway, Body: []byte(`{"error":{"message":"upstream stream failed","type":"server_error"}}`), Header: make(http.Header)}
 	}
-	errorObject := extractInBandErrorObject(eventType, root)
+	errorObject := extractErrorObject(eventType, root)
 	message := firstString(errorObject, "message", "error_description")
 	code := firstString(errorObject, "code", "type", "error")
 	typeName := firstString(errorObject, "type")
@@ -249,14 +315,8 @@ func InBandError(eventType string, data []byte) *Error {
 		code = typeName
 	}
 	classification := strings.ToLower(code + " " + typeName + " " + message)
-	status := intFromAny(errorObject["status"])
-	if status == 0 {
-		status = intFromAny(errorObject["status_code"])
-	}
-	if status < 400 || status > 599 {
-		status = 0
-	}
-	kind := classifyInBand(status, classification)
+	status := errorStatus(errorObject, root)
+	kind := classifyInBand(status, classification, errorObject)
 	if status == 0 {
 		switch kind {
 		case KindAccount:
@@ -279,16 +339,18 @@ func InBandError(eventType string, data []byte) *Error {
 		publicError["code"] = code
 	}
 	body, _ := json.Marshal(map[string]any{"error": publicError})
+	reset, delay := cooldownHints(root, time.Now())
 	return &Error{
 		Kind:       kind,
 		StatusCode: status,
 		Body:       body,
 		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		ResetAt:    scanResetAt(root),
+		ResetAt:    reset,
+		RetryAfter: delay,
 	}
 }
 
-func extractInBandErrorObject(eventType string, root map[string]any) map[string]any {
+func extractErrorObject(eventType string, root map[string]any) map[string]any {
 	if eventType == "response.failed" {
 		if response, ok := root["response"].(map[string]any); ok {
 			if errorObject, ok := response["error"].(map[string]any); ok {
@@ -299,7 +361,24 @@ func extractInBandErrorObject(eventType string, root map[string]any) map[string]
 	if errorObject, ok := root["error"].(map[string]any); ok {
 		return errorObject
 	}
+	if detail, ok := root["detail"].(map[string]any); ok {
+		if object, ok := detail["error"].(map[string]any); ok {
+			return object
+		}
+		return detail
+	}
 	return root
+}
+
+func errorStatus(objects ...map[string]any) int {
+	for _, object := range objects {
+		for _, key := range []string{"status", "status_code"} {
+			if status := intFromAny(object[key]); status >= 400 && status <= 599 {
+				return status
+			}
+		}
+	}
+	return 0
 }
 
 func firstString(object map[string]any, keys ...string) string {
@@ -327,16 +406,20 @@ func intFromAny(value any) int {
 	}
 }
 
-func classifyInBand(status int, text string) ErrorKind {
+func classifyInBand(status int, text string, object map[string]any) ErrorKind {
 	switch {
-	case hasAccountErrorCode(text):
-		return KindAccount
-	case status == http.StatusUnauthorized || strings.Contains(text, "subscription_sharing_invalid_user") || strings.Contains(text, "authentication") || strings.Contains(text, "invalid_api_key") || strings.Contains(text, "unauthorized"):
-		return KindAuth
-	case status == http.StatusTooManyRequests || strings.Contains(text, "rate_limit") || strings.Contains(text, "usage_limit") || strings.Contains(text, "quota") || strings.Contains(text, "subscription_sharing_usage_limit"):
+	case status == http.StatusTooManyRequests || hasSubscriptionLimitCode(text) || hasQuotaError(object):
 		return KindQuota
-	case strings.HasPrefix(text, "invalid_request_error ") && status < 500:
+	case hasAccountErrorCode(text, object):
+		return KindAccount
+	case status == http.StatusUnauthorized || strings.Contains(text, "subscription_sharing_invalid_user"):
+		return KindAuth
+	case status < 500 && (strings.HasPrefix(text, "invalid_request_error ") || strings.EqualFold(firstString(object, "type"), "invalid_request_error")):
 		return KindClient
+	case strings.Contains(text, "authentication") || strings.Contains(text, "invalid_api_key") || strings.Contains(text, "unauthorized"):
+		return KindAuth
+	case strings.Contains(text, "rate_limit") || strings.Contains(text, "usage_limit") || strings.Contains(text, "quota"):
+		return KindQuota
 	case status >= 500 || strings.Contains(text, "server_error") || strings.Contains(text, "internal_error") || strings.Contains(text, "overloaded") || strings.Contains(text, "unavailable") || strings.Contains(text, "timeout"):
 		return KindTransient
 	default:

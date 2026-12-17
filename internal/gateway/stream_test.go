@@ -10,7 +10,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"pi-codex/internal/upstream"
 )
 
 func sseFrame(t *testing.T, event string, data any) string {
@@ -167,6 +170,129 @@ func TestStreamResponsesPassThroughFlushesNamedEventsAndKeepsAlive(t *testing.T)
 		t.Fatalf("named events were not passed through:\n%s", body)
 	}
 	cancel()
+}
+
+func TestKeepAliveDoesNotCommitPendingQuotaFailure(test *testing.T) {
+	for _, endpoint := range []string{"responses", "chat"} {
+		test.Run(endpoint, func(test *testing.T) {
+			synctest.Test(test, func(test *testing.T) {
+				reader, source := io.Pipe()
+				go func() {
+					defer func() {
+						if err := source.Close(); err != nil {
+							test.Errorf("close upstream pipe: %v", err)
+						}
+					}()
+					_, _ = io.WriteString(source, "event: response.created\ndata: {\"response\":{\"id\":\"resp_discard\"}}\n\n")
+					time.Sleep(3500 * time.Millisecond)
+					_, _ = io.WriteString(source, failedSSE("rate_limit_exceeded", "quota exhausted"))
+				}()
+				recorder := httptest.NewRecorder()
+				writer := &streamWriter{statusWriter: &statusWriter{ResponseWriter: recorder}}
+				var outcome StreamOutcome
+				var err error
+				if endpoint == "chat" {
+					outcome, err = StreamChatCompletionOutcome(test.Context(), writer, reader, time.Second, time.Minute, true)
+				} else {
+					outcome, err = StreamResponsesPassThroughOutcome(test.Context(), writer, reader, time.Second, time.Minute)
+				}
+				if err != nil || outcome.Failure == nil || outcome.Failure.Kind != upstream.KindQuota || !pendingStream(writer) || recorder.Body.String() != strings.Repeat(": keep-alive\n\n", 3) {
+					test.Fatalf("failure=%v err=%v status=%d body=%s", outcome.Failure, err, writer.status, recorder.Body.String())
+				}
+			})
+		})
+	}
+}
+
+func TestDataOnlyQuotaError(test *testing.T) {
+	for _, data := range []string{
+		`{"error":{"code":"insufficient_quota","message":"Try again later"}}`,
+		`{"type":"response.failed","error":{"code":"usage_limit_reached"}}`,
+		`{"type":"error","error":{"type":"invalid_request_error","message":"subscription_sharing_usage_limit_exceeded"}}`,
+	} {
+		stream := io.NopCloser(strings.NewReader("data: " + data + "\n\n"))
+		result, err := AggregateResponsesStream(test.Context(), stream)
+		if err != nil || result.Failure == nil || result.Failure.Kind != upstream.KindQuota {
+			test.Errorf("data=%s failure=%v err=%v", data, result.Failure, err)
+		}
+	}
+}
+
+func TestSlowStreamKeepsPreludePrivateUntilOutput(test *testing.T) {
+	for _, endpoint := range []string{"responses", "chat"} {
+		test.Run(endpoint, func(test *testing.T) {
+			synctest.Test(test, func(test *testing.T) {
+				reader, source := io.Pipe()
+				recorder := newLockedRecorder()
+				writer := &streamWriter{statusWriter: &statusWriter{ResponseWriter: recorder}}
+				go func() {
+					_, _ = io.WriteString(source, "event: response.created\ndata: {\"response\":{\"id\":\"resp_slow\"}}\n\n")
+					for range 4 {
+						time.Sleep(5 * time.Second)
+						_, _ = io.WriteString(source, "event: ping\ndata: {}\n\n")
+					}
+					if body := recorder.String(); body != "" {
+						test.Errorf("flushed before configured heartbeat: %s", body)
+					}
+					time.Sleep(11 * time.Second)
+					if body := recorder.String(); body != ": keep-alive\n\n" {
+						test.Errorf("expected only one comment before output: %s", body)
+					}
+					_, _ = io.WriteString(source, finalSSE(simpleResponse("resp_slow", "ok")))
+					_ = source.Close()
+				}()
+				var err error
+				if endpoint == "responses" {
+					err = StreamResponsesPassThrough(test.Context(), writer, reader, 30*time.Second)
+				} else {
+					err = StreamChatCompletion(test.Context(), writer, reader, 30*time.Second)
+				}
+				if err != nil || pendingStream(writer) || !strings.Contains(recorder.String(), "ok") {
+					test.Fatalf("slow stream err=%v body=%s", err, recorder.String())
+				}
+				if endpoint == "responses" && !strings.HasPrefix(recorder.String(), ": keep-alive\n\nevent: response.created\n") {
+					test.Fatalf("successful prelude was lost or reordered: %s", recorder.String())
+				}
+			})
+		})
+	}
+}
+
+func TestChatInterruptedAfterOutputSendsError(test *testing.T) {
+	for _, idle := range []bool{false, true} {
+		synctest.Test(test, func(test *testing.T) {
+			reader, source := io.Pipe()
+			go func() {
+				_, _ = io.WriteString(source, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
+				if idle {
+					<-test.Context().Done()
+				}
+				_ = source.Close()
+			}()
+			recorder := httptest.NewRecorder()
+			writer := &streamWriter{statusWriter: &statusWriter{ResponseWriter: recorder}}
+			_, err := StreamChatCompletionOutcome(test.Context(), writer, reader, 0, time.Second, true)
+			body := recorder.Body.String()
+			if err == nil || !strings.Contains(body, "partial") || strings.Count(body, "event: error") != 1 || strings.Contains(body, "[DONE]") {
+				test.Fatalf("idle=%v err=%v body=%s", idle, err, body)
+			}
+		})
+	}
+}
+
+func TestLargePreludeAndEmptyDeltaStayRetryable(test *testing.T) {
+	for _, prelude := range []string{
+		`data: {"type":"response.output_text.delta","delta":""}` + "\n\n",
+		sseFrame(test, "response.created", map[string]any{"response": map[string]any{"instructions": strings.Repeat("x", 300<<10)}}),
+	} {
+		recorder := httptest.NewRecorder()
+		writer := &streamWriter{statusWriter: &statusWriter{ResponseWriter: recorder}}
+		stream := io.NopCloser(strings.NewReader(prelude + failedSSE("usage_limit_reached", "quota exhausted")))
+		outcome, err := StreamResponsesPassThroughOutcome(test.Context(), writer, stream, 0, time.Minute)
+		if err != nil || outcome.Failure == nil || writer.status != 0 || recorder.Body.Len() != 0 {
+			test.Errorf("prelude=%d bytes err=%v status=%d forwarded=%d", len(prelude), err, writer.status, recorder.Body.Len())
+		}
+	}
 }
 
 func TestAggregateResponsesStreamReturnsTerminalObject(t *testing.T) {

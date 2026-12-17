@@ -104,17 +104,20 @@ Reference verified from installed official `@earendil-works/pi-ai`:
   - Strip any `input` array elements whose `"type" == "configuration_update"`.
   - Preserve all other Responses API fields (`model`, `input`, `instructions`, `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning`, `include`, `text`, `prompt_cache_key`, `service_tier`, etc.).
 - **Error Classification**:
-  - `401` → AuthError (force refresh once on same account, then failover)
-  - `429` or body containing `subscription_sharing_usage_limit_exceeded` / `subscription_sharing_workplace_individual_usage_limit_exceeded` → QuotaLimitError (unpin session, cooldown account honoring `Retry-After` or quota `resetAt` or default 10m, failover)
+  - `401` → AuthError (force refresh once after an upstream token rejection, then fail over; a failed proactive refresh goes directly to failover).
+  - Account deactivation, permission errors and blocked account egress → AccountError (cool down and fail over without refreshing).
+  - `429` or an explicit quota error in HTTP or SSE, including `subscription_sharing_usage_limit_exceeded`, `subscription_sharing_workplace_individual_usage_limit_exceeded`, `usage_limit_reached`, `rate_limit_exceeded` and `insufficient_quota` → QuotaLimitError. Take the earliest future reset across `reset_at`, `resets_at`, `resets_in_seconds` and `reset_after_seconds`. Honor a longer `Retry-After` or `retry_after`. Default to 10 minutes without a valid hint.
   - `502`, `503`, `504`, transport error, or body containing `subscription_sharing_usage_unavailable` / `subscription_sharing_user_unavailable` → TransientUpstreamError (short cooldown 60s, failover within transport retry budget)
   - Other `4xx` (e.g. `400`, `404`, `422`) → ClientError (return verbatim to downstream, do NOT failover)
+- **Generation failover**: Cool down the failing account and release its session pin. Before sending the first application event, retry on the next eligible account within the key's scope, even if keep-alive comments have already been sent. Each account gets one turn per request, except for the token refresh above. Only transient failures consume `PI_CODEX_RETRY_BUDGET`. On quota exhaustion return `429`, including when a subsequent account fails authentication. Return `503 no_available_account` for account/auth exhaustion or an already unavailable pool. Set `Retry-After` to the earliest recovery within scope when known, without waiting in the request. After an SSE heartbeat has sent HTTP 200, report final failures via one `event: error` with the error code, intended status and optional `retry_after` in seconds instead of rewriting headers.
 
 ### 2.3 Web Token Quota Query (`internal/quota`)
 - Corresponding ChatGPT page: `https://chatgpt.com/settings/usage`
 - Session helper page: `https://chatgpt.com/api/auth/session`
 - Quota API endpoint: `GET https://chatgpt.com/backend-api/wham/usage`
 - Input acceptance (`ParseWebTokenInput`):
-  - Accept EITHER raw JWT `accessToken` string OR full JSON copied from `https://chatgpt.com/api/auth/session` (extracting `accessToken` and `account.id` / `user.id` if present).
+  - Accept a login cookie, a raw JWT `accessToken` or full JSON copied from `https://chatgpt.com/api/auth/session` (including `user.email` when present).
+  - For a new binding with `fetchQuota`, compare supplied, renewed and usage emails with the target before saving. Never substitute the target email as evidence. Reject conflicting account IDs when the usage endpoint and target both supply one, even when emails match. For temporary credentials on an account with a known email, require a matching email or a matching account ID returned by the usage endpoint. Failed verification leaves the previous binding intact.
 - Request headers:
   - `Authorization: Bearer <web_access_token>`
   - `ChatGPT-Account-Id: <web_account_id>` (if available)
@@ -173,6 +176,6 @@ Reference verified from installed official `@earendil-works/pi-ai`:
 2. **Thread safety & zero data races**: `go test -race ./...` MUST pass cleanly.
 3. **Refresh token safety**: Per-account refresh serialization lock; rotated `refresh_token` persisted synchronously via `atomicwrite.Write` (`temp + fsync + rename`, `0600`).
 4. **No secret leakage**: Tokens and API keys never returned raw in account listings or logs; constant-time comparison (`crypto/subtle`) for API key & admin password; request bodies capped (`MaxBytesReader`, default 32MB).
-5. **Streaming correctness**: Context cancellation propagates upstream; never retry/switch accounts after downstream SSE headers/bytes are already committed; flush every SSE event immediately; handle `bufio.Scanner` large lines (increase buffer or use `bufio.Reader.ReadBytes('\n')` so huge base64/tool responses never hit 64KB token limit!).
+5. **Streaming correctness**. Propagate cancellation upstream. Allow 120 seconds for upstream Responses headers. Buffer up to 2 MiB of initial Responses metadata and empty message, reasoning or text events. Flush them in order on first output, successful termination or buffer overflow. Discard them on failover. Both streaming endpoints use one heartbeat schedule per request (default 15 seconds) across account attempts, including token refresh and waiting for headers. Heartbeats send only SSE comments, never buffered events. Once the first application event is sent, flush each event immediately and never replay the request. Signal unexpected EOF or idle timeout on a committed stream with an SSE error, not `[DONE]`. Use `bufio.Reader.ReadBytes('\n')` to support large base64 and tool events.
 6. **Pure-stdlib Proxy Support**: Per-account `http`, `https`, `socks5`, `socks5h` proxy via `internal/egress` (RFC 1928/1929), never silently falling back to direct if a configured proxy fails.
 7. **Clean minimalist Admin UI**: Single embedded HTML/CSS/JS file, light/dark clean engineering dashboard aesthetic inspired by `codebuddy-proxy`, zero external CDN/fonts, works offline, clear UX for OAuth sign-in + manual URL fallback + Web Token paste & quota visualization.

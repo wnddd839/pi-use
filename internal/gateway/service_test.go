@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"pi-codex/internal/oauth"
@@ -354,6 +356,66 @@ func TestFirstEventFailover(t *testing.T) {
 	}
 }
 
+func TestQuotaFailoverAfterEmptyStreamEvents(test *testing.T) {
+	const prelude = `event: response.created
+data: {"response":{"id":"resp_discard"}}
+
+data: {"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_discard","summary":[]}}
+
+data: {"type":"response.output_item.added","item":{"type":"message","id":"msg_discard","content":[]}}
+
+data: {"type":"response.content_part.added","part":{"type":"output_text","text":""}}
+
+`
+	service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		if request.Header.Get("Authorization") == "Bearer primary" {
+			_, _ = io.WriteString(writer, prelude+failedSSE("subscription_sharing_usage_limit_exceeded", "usage limit reached"))
+			return
+		}
+		_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_backup", "recovered")))
+	})
+	primary := addGatewayAccount(test, accounts, "primary@example.com", "primary")
+	backup := addGatewayAccount(test, accounts, "backup@example.com", "backup")
+	input := ProxyInput{
+		Body: []byte(`{"model":"gpt-5","input":"hello","stream":true}`), SessionID: "session", KeyID: "key",
+		Selection: pool.Selection{Accounts: []string{primary, backup}, Strategy: pool.StrategyFillFirst},
+	}
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(test.Context(), recorder, input)
+	body := recorder.Body.String()
+	if strings.Contains(body, "discard") || strings.Contains(body, "usage limit") || strings.Count(body, "recovered") != 1 {
+		test.Fatalf("expected only the successful account's stream, got %s", body)
+	}
+	failed, _ := accounts.Get(primary)
+	succeeded, _ := accounts.Get(backup)
+	if failed.Stats.QuotaFailures != 1 || !failed.UpstreamCooldownUntil.After(time.Now()) || succeeded.Stats.Successes != 1 {
+		test.Fatalf("quota failures=%d cooldown=%v backup successes=%d", failed.Stats.QuotaFailures, failed.UpstreamCooldownUntil, succeeded.Stats.Successes)
+	}
+}
+
+func TestQuotaAfterOutputNeverReplays(test *testing.T) {
+	for _, output := range []string{
+		`{"type":"response.output_text.delta","delta":"partial"}`,
+		`{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup","call_id":"call_partial"}}`,
+		`{"type":"response.output_item.added","item":{"type":"message","content":[{"type":"output_text","text":"partial"}]}}`,
+	} {
+		var hits atomic.Int32
+		service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+			hits.Add(1)
+			_, _ = io.WriteString(writer, "data: "+output+"\n\n"+failedSSE("usage_limit_reached", "quota exhausted"))
+		})
+		addGatewayAccount(test, accounts, "primary@example.com", "primary")
+		addGatewayAccount(test, accounts, "backup@example.com", "backup")
+		recorder := httptest.NewRecorder()
+		service.ProxyResponses(test.Context(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello","stream":true}`)})
+		body := recorder.Body.String()
+		if hits.Load() != 1 || !strings.Contains(body, output) || !strings.Contains(body, "response.failed") {
+			test.Fatalf("hits=%d body=%s", hits.Load(), body)
+		}
+	}
+}
+
 func TestInBandAuthRefreshThenFailover(t *testing.T) {
 	var hits, refreshes atomic.Int32
 	service, accounts, _ := newGatewayHarness(t, func(writer http.ResponseWriter, request *http.Request) {
@@ -403,6 +465,290 @@ func TestRetryAfterUsesFirstRecoveryWithinSelection(t *testing.T) {
 	})
 	if delay := recorder.Header().Get("Retry-After"); recorder.Code != http.StatusTooManyRequests || delay != "120" {
 		t.Fatalf("status=%d Retry-After=%s", recorder.Code, delay)
+	}
+}
+
+func TestQuotaFailoverSkipsTriedAccountsWithinScope(test *testing.T) {
+	var hits atomic.Int32
+	service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+		hit := hits.Add(1)
+		if hit > 2 || request.Header.Get("Authorization") == "Bearer outside" {
+			test.Errorf("unexpected attempt %d on %s", hit, request.Header.Get("Authorization"))
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writer.Header().Set("Retry-After", "1")
+		writer.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(writer, `{"error":{"code":"usage_limit_reached"}}`)
+	})
+	service.now = func() time.Time { return time.Now().Add(-2 * time.Second) }
+	primary := addGatewayAccount(test, accounts, "primary@example.com", "primary")
+	backup := addGatewayAccount(test, accounts, "backup@example.com", "backup")
+	addGatewayAccount(test, accounts, "outside@example.com", "outside")
+	recorder := httptest.NewRecorder()
+	service.ProxyChatCompletions(test.Context(), recorder, ProxyInput{
+		Body:      []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`),
+		Selection: pool.Selection{Accounts: []string{primary, backup}, Strategy: pool.StrategyFillFirst},
+	})
+	second, _ := accounts.Get(backup)
+	if recorder.Code != http.StatusTooManyRequests || hits.Load() != 2 || second.Stats.QuotaFailures != 1 {
+		test.Fatalf("status=%d attempts=%d backup quota failures=%d", recorder.Code, hits.Load(), second.Stats.QuotaFailures)
+	}
+}
+
+func TestTransientFailuresStillRespectRetryBudget(test *testing.T) {
+	var hits atomic.Int32
+	service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+		hits.Add(1)
+		writer.WriteHeader(http.StatusServiceUnavailable)
+	})
+	service.RetryBudget = 1
+	addGatewayAccount(test, accounts, "primary@example.com", "primary")
+	addGatewayAccount(test, accounts, "backup@example.com", "backup")
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(test.Context(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello"}`)})
+	if recorder.Code != http.StatusServiceUnavailable || hits.Load() != 1 {
+		test.Fatalf("status=%d attempts=%d", recorder.Code, hits.Load())
+	}
+}
+
+func TestAccountFailuresDoNotExhaustTransportBudget(test *testing.T) {
+	for _, sample := range []struct {
+		name     string
+		tokens   []string
+		status   int
+		contains string
+	}{
+		{"mixed success", []string{"auth", "disabled", "quota", "healthy"}, 200, "recovered"},
+		{"auth exhausted", []string{"auth"}, 503, "no_available_account"},
+		{"disabled exhausted", []string{"disabled"}, 503, "no_available_account"},
+		{"quota then auth", []string{"quota", "auth"}, 429, "usage_limit_reached"},
+		{"disabled then quota", []string{"disabled", "quota"}, 429, "usage_limit_reached"},
+	} {
+		test.Run(sample.name, func(test *testing.T) {
+			service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+				switch request.Header.Get("Authorization") {
+				case "Bearer auth", "Bearer refreshed":
+					writer.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(writer, `{"error":{"message":"private account failure"}}`)
+				case "Bearer disabled":
+					writer.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(writer, `{"error":{"code":"account_deactivated","message":"private account failure"}}`)
+				case "Bearer quota":
+					writer.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(writer, `{"error":{"code":"usage_limit_reached","retry_after":45}}`)
+				case "Bearer healthy":
+					_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_ok", "recovered")))
+				default:
+					test.Error("request escaped key scope")
+				}
+			})
+			service.RetryBudget = 1
+			service.Refresh = func(context.Context, pool.AccountSnapshot) (oauth.TokenSet, error) {
+				return oauth.TokenSet{AccessToken: "refreshed", RefreshToken: "rotated", ExpiresAt: time.Now().Add(time.Hour)}, nil
+			}
+			addGatewayAccount(test, accounts, "outside@example.com", "outside")
+			selection := pool.Selection{Strategy: pool.StrategyFillFirst}
+			for _, token := range sample.tokens {
+				selection.Accounts = append(selection.Accounts, addGatewayAccount(test, accounts, token+"@example.com", token))
+			}
+			recorder := httptest.NewRecorder()
+			service.ProxyResponses(test.Context(), recorder, ProxyInput{Body: []byte(`{"input":"hello","model":"gpt-5"}`), Selection: selection})
+			body := recorder.Body.String()
+			if recorder.Code != sample.status || !strings.Contains(body, sample.contains) || strings.Contains(body, "private account failure") {
+				test.Fatalf("status=%d body=%s", recorder.Code, body)
+			}
+			if delay := recorder.Header().Get("Retry-After"); (delay == "") != (sample.status == 200) || sample.status == 429 && delay != "45" {
+				test.Fatalf("unexpected Retry-After %q", delay)
+			}
+		})
+	}
+}
+
+func TestFailedProactiveRefreshMovesToNextAccount(test *testing.T) {
+	service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") != "Bearer backup" {
+			test.Error("upstream received an expired credential")
+		}
+		_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_backup", "recovered")))
+	})
+	primary, err := accounts.UpsertOAuth(oauth.Completion{ClientID: "test", Token: oauth.TokenSet{
+		Email: "expired@example.com", AccessToken: "expired", RefreshToken: "expired", ExpiresAt: time.Now().Add(time.Minute),
+	}})
+	if err != nil {
+		test.Fatal(err)
+	}
+	backup := addGatewayAccount(test, accounts, "backup@example.com", "backup")
+	var refreshes atomic.Int32
+	service.Refresh = func(context.Context, pool.AccountSnapshot) (oauth.TokenSet, error) {
+		refreshes.Add(1)
+		return oauth.TokenSet{}, &oauth.TerminalError{Status: 401, Code: "invalid_grant"}
+	}
+	service.RetryBudget = 1
+	service.KeepAliveInterval = time.Second
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(test.Context(), recorder, ProxyInput{
+		Body:      []byte(`{"model":"gpt-5","input":"hello","stream":true}`),
+		Selection: pool.Selection{Accounts: []string{primary, backup}, Strategy: pool.StrategyFillFirst},
+	})
+	if refreshes.Load() != 1 || !strings.Contains(recorder.Body.String(), "resp_backup") {
+		test.Fatalf("refreshes=%d body=%s", refreshes.Load(), recorder.Body.String())
+	}
+}
+
+func TestHeartbeatWhileOpeningUpstream(test *testing.T) {
+	synctest.Test(test, func(test *testing.T) {
+		accounts, err := pool.Open(test.TempDir() + "/state.json")
+		if err != nil {
+			test.Fatal(err)
+		}
+		defer func() { _ = accounts.Close() }()
+		for _, name := range []string{"first", "second"} {
+			_, err := accounts.UpsertOAuth(oauth.Completion{ClientID: "test", Token: oauth.TokenSet{
+				Email: name + "@example.com", AccessToken: name, RefreshToken: name, ExpiresAt: time.Now().Add(time.Minute),
+			}})
+			if err != nil {
+				test.Fatal(err)
+			}
+		}
+		var refreshes atomic.Int32
+		service := NewService(accounts, nil, func(context.Context, pool.AccountSnapshot) (oauth.TokenSet, error) {
+			refreshes.Add(1)
+			time.Sleep(19 * time.Second)
+			return oauth.TokenSet{}, &oauth.TerminalError{Status: 401, Code: "invalid_grant"}
+		}, 3, time.Minute)
+		service.KeepAliveInterval = time.Second
+		recorder := httptest.NewRecorder()
+		service.ProxyResponses(test.Context(), recorder, ProxyInput{Body: []byte(`{"input":"slow","stream":true}`)})
+		body := recorder.Body.String()
+		if refreshes.Load() != 2 || strings.Count(body, ": keep-alive") < 2 || strings.Count(body, "event: error") != 1 || !strings.Contains(body, "no_available_account") || strings.Contains(body, "invalid_grant") {
+			test.Fatalf("refreshes=%d body=%s", refreshes.Load(), body)
+		}
+	})
+}
+
+type heartbeatRecorder struct {
+	*httptest.ResponseRecorder
+	onFlush func()
+}
+
+func (recorder *heartbeatRecorder) Flush() {
+	recorder.ResponseRecorder.Flush()
+	recorder.onFlush()
+}
+
+func TestGenerationAfterHeartbeat(test *testing.T) {
+	for _, sample := range []struct {
+		name, endpoint string
+		status         int
+		payload        string
+		backup         bool
+		wantCode       string
+	}{
+		{"quota failover", "responses", 429, `{"error":{"code":"usage_limit_reached"}}`, true, ""},
+		{"transient failover", "chat", 503, `{"error":{"code":"overloaded"}}`, true, ""},
+		{"auth refresh", "responses", 401, `{"error":{"code":"invalid_api_key"}}`, false, ""},
+		{"late quota event", "chat", 200, failedSSE("usage_limit_reached", "quota exhausted"), true, ""},
+		{"late quota event", "responses", 200, failedSSE("usage_limit_reached", "quota exhausted"), true, ""},
+		{"early EOF", "responses", 200, "", true, ""},
+		{"client error", "responses", 400, `{
+			"error": {"code":"context_length_exceeded","message":"too long","param":"input"}
+		}`, true, "context_length_exceeded"},
+		{"quota exhausted", "chat", 429, `{"error":{"code":"usage_limit_reached","retry_after":60}}`, false, "usage_limit_reached"},
+		{"nested quota", "responses", 403, `{"detail":{"code":"usage_limit_reached"}}`, false, "usage_limit_reached"},
+		{"blocked", "responses", 403, `{"error":{"code":"account_deactivated","message":"private"}}`, false, "no_available_account"},
+	} {
+		test.Run(sample.name+" "+sample.endpoint, func(test *testing.T) {
+			flushed := make(chan struct{})
+			recorder := &heartbeatRecorder{httptest.NewRecorder(), sync.OnceFunc(func() { close(flushed) })}
+			var hits, refreshes atomic.Int32
+			service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+				if hits.Add(1) == 1 {
+					if sample.status == http.StatusOK {
+						_, _ = io.WriteString(writer, "event: response.created\ndata: {\"response\":{\"id\":\"resp_discard\"}}\n\n")
+						writer.(http.Flusher).Flush()
+					}
+					select {
+					case <-flushed:
+					case <-time.After(time.Second):
+						test.Error("no heartbeat while waiting for upstream")
+					}
+					if sample.status != http.StatusOK {
+						writer.WriteHeader(sample.status)
+					}
+					_, _ = io.WriteString(writer, sample.payload)
+					return
+				}
+				want := "Bearer backup"
+				if sample.status == http.StatusUnauthorized {
+					want = "Bearer renewed"
+				}
+				if request.Header.Get("Authorization") != want {
+					test.Error("unexpected account on retry")
+				}
+				_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_success", "recovered")))
+			})
+			service.KeepAliveInterval = 5 * time.Millisecond
+			service.Refresh = func(context.Context, pool.AccountSnapshot) (oauth.TokenSet, error) {
+				refreshes.Add(1)
+				return oauth.TokenSet{AccessToken: "renewed", RefreshToken: "rotated", ExpiresAt: time.Now().Add(time.Hour)}, nil
+			}
+			primary := addGatewayAccount(test, accounts, "primary@example.com", "primary")
+			selection := pool.Selection{Accounts: []string{primary}, Strategy: pool.StrategyFillFirst}
+			if sample.backup {
+				selection.Accounts = append(selection.Accounts, addGatewayAccount(test, accounts, "backup@example.com", "backup"))
+			}
+			input := ProxyInput{Selection: selection}
+			if sample.endpoint == "chat" {
+				input.Body = []byte(`{"stream":true,"model":"gpt-5","messages":[{"role":"user","content":"hello"}]}`)
+				service.ProxyChatCompletions(test.Context(), recorder, input)
+			} else {
+				input.Body = []byte(`{"stream":true,"model":"gpt-5","input":"hello"}`)
+				service.ProxyResponses(test.Context(), recorder, input)
+			}
+			body := recorder.Body.String()
+			if !strings.HasPrefix(body, ": keep-alive\n\n") || strings.Contains(body, "discard") || strings.Contains(body, "private") || recorder.Code != http.StatusOK || recorder.Header().Get("Content-Type") != "text/event-stream" {
+				test.Fatalf("unexpected stream: %s", body)
+			}
+			if sample.wantCode == "" {
+				if hits.Load() != 2 || !strings.Contains(body, "recovered") || strings.Contains(body, "event: error") || strings.Contains(body, "response.failed") {
+					test.Fatalf("hits=%d body=%s", hits.Load(), body)
+				}
+				if sample.status == http.StatusUnauthorized && refreshes.Load() != 1 {
+					test.Fatalf("refreshes=%d", refreshes.Load())
+				}
+				return
+			}
+			if hits.Load() != 1 {
+				test.Fatalf("unexpected retry for terminal error %s", sample.wantCode)
+			}
+			checkHeartbeatError(test, body, sample.wantCode)
+		})
+	}
+}
+
+func checkHeartbeatError(test *testing.T, body, wantCode string) {
+	test.Helper()
+	scanner := upstream.NewSSEScanner(strings.NewReader(body))
+	event, err := scanner.Next()
+	var data struct {
+		Code, Message, Param string
+		Error                struct{ Code string }
+		Status               int
+		RetryAfter           int `json:"retry_after"`
+	}
+	if err != nil || event.Name != "error" || json.Unmarshal([]byte(event.Data), &data) != nil || data.Code != wantCode || data.Error.Code != wantCode {
+		test.Fatalf("expected %s error, got %s", wantCode, body)
+	}
+	if _, err := scanner.Next(); !errors.Is(err, io.EOF) {
+		test.Fatalf("unexpected event after terminal error: %s", body)
+	}
+	wantStatus := map[string]int{"context_length_exceeded": 400, "usage_limit_reached": 429, "no_available_account": 503}[wantCode]
+	if data.Status != wantStatus || (data.RetryAfter > 0) != (wantStatus != 400) {
+		test.Fatalf("unexpected status or retry delay: %s", body)
+	}
+	if wantCode == "context_length_exceeded" && (data.Message != "too long" || data.Param != "input") {
+		test.Fatalf("client error lost details: %s", body)
 	}
 }
 

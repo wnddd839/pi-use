@@ -887,18 +887,18 @@ func (p *Pool) Acquire(sessionKey string) (AccountSnapshot, error) {
 
 // candidatesLocked returns selectable accounts in allow-list order when
 // restricted, or all selectable accounts otherwise.
-func (p *Pool) candidatesLocked(sel Selection, now time.Time) []*Account {
+func (p *Pool) candidatesLocked(sel Selection, now time.Time, tried map[string]bool) []*Account {
 	candidates := make([]*Account, 0, len(p.accounts))
 	if sel.Accounts != nil {
 		for _, id := range sel.Accounts {
-			if account := p.accounts[id]; selectable(account, now) && !slices.Contains(candidates, account) {
+			if account := p.accounts[id]; !tried[id] && selectable(account, now) && !slices.Contains(candidates, account) {
 				candidates = append(candidates, account)
 			}
 		}
 		return candidates
 	}
-	for _, account := range p.accounts {
-		if selectable(account, now) {
+	for id, account := range p.accounts {
+		if !tried[id] && selectable(account, now) {
 			candidates = append(candidates, account)
 		}
 	}
@@ -907,6 +907,10 @@ func (p *Pool) candidatesLocked(sel Selection, now time.Time) []*Account {
 
 // AcquireWith is Acquire limited to sel's accounts and using sel's strategy.
 func (p *Pool) AcquireWith(sessionKey string, sel Selection) (AccountSnapshot, error) {
+	return p.AcquireUntried(sessionKey, sel, nil)
+}
+
+func (p *Pool) AcquireUntried(sessionKey string, sel Selection, tried map[string]bool) (AccountSnapshot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
@@ -916,7 +920,7 @@ func (p *Pool) AcquireWith(sessionKey string, sel Selection) (AccountSnapshot, e
 	var chosen *Account
 	if sessionKey != "" {
 		if pin, ok := p.sessions[sessionKey]; ok {
-			if !pin.ExpiresAt.After(now) {
+			if !pin.ExpiresAt.After(now) || tried[pin.AccountID] {
 				delete(p.sessions, sessionKey)
 			} else if account := p.accounts[pin.AccountID]; selectable(account, now) && sel.allows(account.ID) {
 				chosen = account
@@ -926,7 +930,7 @@ func (p *Pool) AcquireWith(sessionKey string, sel Selection) (AccountSnapshot, e
 		}
 	}
 	if chosen == nil {
-		candidates := p.candidatesLocked(sel, now)
+		candidates := p.candidatesLocked(sel, now, tried)
 		if len(candidates) == 0 {
 			return AccountSnapshot{}, ErrNoAvailableAccounts
 		}

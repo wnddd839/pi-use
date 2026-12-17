@@ -505,6 +505,7 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 		patch.Proxy = &proxy
 	}
 	newBinding := false
+	var sessionEmail string
 	if raw, present := fields["webSessionToken"]; present {
 		value, err := decodeOptionalString(raw)
 		if err != nil {
@@ -525,6 +526,7 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 			patch.WebSessionToken = &parsed.AccessToken
 			patch.WebAccountID = &parsed.AccountID
 			patch.WebSessionCookie = &parsed.SessionToken
+			sessionEmail = parsed.Email
 			newBinding = true
 		}
 	}
@@ -546,9 +548,20 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 		}
 	}
 	validateBinding := fetchQuota && newBinding
+	if raw, present := fields["verifyWebCookie"]; present {
+		var verify bool
+		if err := json.Unmarshal(raw, &verify); err != nil {
+			writeError(w, http.StatusBadRequest, "verifyWebCookie must be a boolean")
+			return
+		}
+		if verify && validateBinding && *patch.WebSessionCookie != "" {
+			// Exercise renewal even when the pasted session also has a valid access token.
+			patch.WebSessionToken = new(string)
+		}
+	}
 	var quotaErr error
 	if validateBinding {
-		quotaErr = h.refreshQuota(r.Context(), id, &patch)
+		quotaErr = h.refreshQuota(r.Context(), id, &patch, sessionEmail)
 	} else if err := h.Pool.Patch(id, patch); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeError(w, http.StatusNotFound, "account not found")
@@ -591,12 +604,12 @@ func (h *Handler) webTokenForAccount(account pool.AccountSnapshot) (quota.WebTok
 }
 
 func (h *Handler) refreshQuotaForAccount(ctx context.Context, id string) error {
-	return h.refreshQuota(ctx, id, nil)
+	return h.refreshQuota(ctx, id, nil, "")
 }
 
 // A pending binding is private until usage succeeds. For an existing binding,
 // persist rotated cookies immediately so a usage outage cannot lose a renewal.
-func (h *Handler) refreshQuota(ctx context.Context, id string, binding *pool.PatchFields) error {
+func (h *Handler) refreshQuota(ctx context.Context, id string, binding *pool.PatchFields, sessionEmail string) error {
 	done := make(chan struct{})
 	for {
 		if err := ctx.Err(); err != nil {
@@ -625,12 +638,26 @@ func (h *Handler) refreshQuota(ctx context.Context, id string, binding *pool.Pat
 	if binding != nil {
 		account = account.WithPatch(*binding)
 	}
+	checkEmail := func(email string) error {
+		email = strings.TrimSpace(email)
+		if binding != nil && account.Email != "" && email != "" && !strings.EqualFold(email, strings.TrimSpace(account.Email)) {
+			return errors.New("网页会话与目标账号邮箱不同，请确认当前登录的账号")
+		}
+		return nil
+	}
+	if err := checkEmail(sessionEmail); err != nil {
+		return err
+	}
 	renew := func() error {
 		tok, err := h.Quota.RenewWebToken(ctx, account.WebSessionCookie, account.Proxy)
 		if err != nil {
 			return fmt.Errorf("网页 Token 自动续期失败：%w", err)
 		}
+		if err := checkEmail(tok.Email); err != nil {
+			return err
+		}
 		if binding != nil {
+			sessionEmail = tok.Email
 			binding.WebSessionToken = &tok.AccessToken
 			binding.WebSessionCookie = &tok.SessionToken
 			if tok.AccountID != "" && account.WebAccountID == "" {
@@ -660,6 +687,9 @@ func (h *Handler) refreshQuota(ctx context.Context, id string, binding *pool.Pat
 		if err != nil {
 			return quota.Snapshot{}, err
 		}
+		if binding != nil {
+			token.Email = sessionEmail
+		}
 		return h.Quota.Fetch(ctx, token, account.Proxy)
 	}
 	snapshot, err := fetch()
@@ -673,6 +703,18 @@ func (h *Handler) refreshQuota(ctx context.Context, id string, binding *pool.Pat
 		return err
 	}
 	if binding != nil {
+		if err := checkEmail(snapshot.Email); err != nil {
+			return err
+		}
+		usageID, _ := snapshot.Raw["account_id"].(string)
+		usageID = strings.TrimSpace(usageID)
+		targetID := strings.TrimSpace(account.ChatGPTAccountID)
+		if usageID != "" && targetID != "" && usageID != targetID {
+			return errors.New("网页额度所属账号 ID 与目标账号不同，请确认当前登录的账号")
+		}
+		if account.WebSessionCookie == "" && account.Email != "" && strings.TrimSpace(snapshot.Email) == "" && (usageID == "" || targetID == "") {
+			return errors.New("无法核对临时网页凭据所属账号，请粘贴含邮箱的完整会话 JSON 或登录 Cookie")
+		}
 		return h.Pool.PatchWithQuota(id, *binding, version, snapshot)
 	}
 	return h.Pool.UpdateQuotaIfVersion(id, version, snapshot)

@@ -105,6 +105,35 @@ func TestFillFirstAndSessionCacheHints(t *testing.T) {
 	}
 }
 
+func TestQuotaFailoverBeyondDefaultRetryBudget(test *testing.T) {
+	fake := newFakeUpstream(test)
+	gateway := startGateway(test, fake)
+	var accounts []map[string]any
+	tokens := []string{"tok-quota-a", "tok-quota-b", "tok-quota-c", "tok-ok"}
+	for index, token := range tokens {
+		entry := account(token, token)
+		entry["createdAt"] = time.Date(2020, 1, index+1, 0, 0, 0, 0, time.UTC)
+		accounts = append(accounts, entry)
+	}
+	gateway.importAccounts(test, accounts...)
+	mark := fake.mark()
+	status, body, header := gateway.post(test, "/v1/responses", map[string]any{
+		"model": "gpt-5.1", "input": "continue", "stream": true,
+	}, map[string]string{"Session-Id": "quota-session"})
+	if status != http.StatusOK || header.Get("Retry-After") != "" || !bytes.Contains(body, []byte("response.completed")) || bytes.Contains(body, []byte("usage_limit_exceeded")) {
+		test.Fatalf("status=%d body=%s", status, body)
+	}
+	requests := fake.since(mark)
+	if len(requests) != len(tokens) {
+		test.Fatalf("got %d attempts, want %d", len(requests), len(tokens))
+	}
+	for index, request := range requests {
+		if request.Auth != "Bearer "+tokens[index] || request.Raw != requests[0].Raw || request.Headers["session-id"] != "quota-session" {
+			test.Fatalf("wrong account, payload or session on attempt %d", index+1)
+		}
+	}
+}
+
 func TestScopedSubKeys(t *testing.T) {
 	fake := newFakeUpstream(t)
 	g := startGateway(t, fake)

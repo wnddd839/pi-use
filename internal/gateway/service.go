@@ -121,26 +121,78 @@ type proxyMode struct {
 	render   func(response map[string]any) any
 }
 
-func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, request upstream.Request, writer *streamWriter, consume func(io.ReadCloser) (StreamOutcome, error)) (StreamOutcome, error) {
-	request.Proxy = account.Proxy
-	token, err := s.Pool.EnsureFreshToken(ctx, account.ID, 3*time.Minute, s.Refresh)
-	for refreshed := false; ; refreshed = true {
+type responseAttempt struct {
+	response *http.Response
+	token    string
+	err      error
+}
+
+func (s *Service) openResponse(ctx context.Context, accountID string, request upstream.Request, writer *streamWriter) responseAttempt {
+	open := func() responseAttempt {
+		var token string
+		var err error
+		if request.AccessToken == "" {
+			token, err = s.Pool.EnsureFreshToken(ctx, accountID, 3*time.Minute, s.Refresh)
+		} else {
+			token, err = s.Pool.ForceRefreshToken(ctx, accountID, request.AccessToken, s.Refresh)
+		}
 		if err != nil {
-			return StreamOutcome{}, &upstream.Error{Kind: upstream.KindAuth, StatusCode: http.StatusUnauthorized, Transport: err}
+			return responseAttempt{err: &upstream.Error{Kind: upstream.KindAuth, StatusCode: http.StatusUnauthorized, Transport: err}}
+		}
+		if err := ctx.Err(); err != nil {
+			return responseAttempt{err: err}
 		}
 		request.AccessToken = token
-		response, callErr := s.Upstream.Responses(ctx, request)
+		response, err := s.Upstream.Responses(ctx, request)
+		return responseAttempt{response: response, token: token, err: err}
+	}
+	if writer.heartbeat == nil {
+		return open()
+	}
+	ready := make(chan responseAttempt)
+	go func() {
+		opened := open()
+		select {
+		case ready <- opened:
+		case <-ctx.Done():
+			if opened.response != nil {
+				_ = opened.response.Body.Close()
+			}
+		}
+	}()
+	for {
+		select {
+		case opened := <-ready:
+			return opened
+		case <-writer.heartbeat:
+			if err := writeKeepAlive(writer); err != nil {
+				return responseAttempt{err: err}
+			}
+		case <-ctx.Done():
+			return responseAttempt{err: ctx.Err()}
+		}
+	}
+}
+
+func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, request upstream.Request, writer *streamWriter, consume func(io.ReadCloser) (StreamOutcome, error)) (StreamOutcome, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	request.Proxy = account.Proxy
+	for {
+		opened := s.openResponse(ctx, account.ID, request, writer)
+		callErr := opened.err
 		var result StreamOutcome
 		if callErr == nil {
-			result, callErr = consume(response.Body)
+			result, callErr = consume(opened.response.Body)
 			if result.Failure != nil {
 				callErr = result.Failure
 			}
 		}
-		if refreshed || writer.status != 0 || !upstream.IsKind(callErr, upstream.KindAuth) || ctx.Err() != nil {
+		canRefresh := request.AccessToken == "" && opened.token != "" && upstream.IsKind(callErr, upstream.KindAuth)
+		if !canRefresh || writer.committed || writer.writeErr != nil || ctx.Err() != nil {
 			return result, callErr
 		}
-		token, err = s.Pool.ForceRefreshToken(ctx, account.ID, token, s.Refresh)
+		request.AccessToken = opened.token
 	}
 }
 
@@ -151,6 +203,11 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 	sw := &statusWriter{ResponseWriter: w}
 	defer func() { s.finishTrace(trace, sw.status) }()
 	writer := &streamWriter{statusWriter: sw}
+	if stream && s.KeepAliveInterval > 0 {
+		ticker := time.NewTicker(s.KeepAliveInterval)
+		defer ticker.Stop()
+		writer.heartbeat = ticker.C
+	}
 	consume := func(body io.ReadCloser) (StreamOutcome, error) {
 		if stream {
 			return mode.stream(ctx, writer, body)
@@ -166,12 +223,14 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 	request := upstream.Request{Payload: payload, SessionID: input.SessionID, ClientRequestID: input.ClientRequestID}
 	pin := input.pin()
 	var lastErr error = pool.ErrNoAvailableAccounts
-	for range s.RetryBudget {
+	var quotaFailure *upstream.Error
+	tried := make(map[string]bool)
+	for remaining := s.RetryBudget; remaining > 0; {
 		if ctx.Err() != nil {
 			trace.setOutcomeFromError(ctx.Err())
 			return
 		}
-		account, err := s.Pool.AcquireWith(pin, input.Selection)
+		account, err := s.Pool.AcquireUntried(pin, input.Selection, tried)
 		if err != nil {
 			break
 		}
@@ -196,22 +255,34 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 		if failure.Kind == upstream.KindClient {
 			s.Pool.RecordFailure(account.ID, "client", failure.StatusCode, latency, failure.Diagnostic())
 			trace.setOutcomeFromError(failure)
-			if sw.status == 0 {
-				writeVerbatimUpstreamError(sw, failure)
-			}
+			writer.writeFailure(failure, 0)
 			return
 		}
 		s.cooldownAndRecord(account.ID, failure, latency)
 		s.Pool.UnpinSession(pin, account.ID)
-		if sw.status != 0 {
+		if writer.committed {
 			trace.setStreamOutcome(result, failure)
 			return
 		}
 		trace.failover(account, failure)
+		tried[account.ID] = true
+		switch failure.Kind {
+		case upstream.KindQuota:
+			quotaFailure = failure
+		case upstream.KindTransient:
+			remaining--
+		}
 		lastErr = failure
 	}
+	if quotaFailure != nil && !upstream.IsKind(lastErr, upstream.KindTransient) {
+		lastErr = quotaFailure
+	}
 	trace.setOutcomeFromError(lastErr)
-	s.writePoolExhaustedError(sw, lastErr, input.Selection.Accounts)
+	var retryAfter int
+	if until, ok := s.Pool.EarliestEnabledCooldownEnd(input.Selection.Accounts...); ok {
+		retryAfter = retryAfterSeconds(time.Until(until))
+	}
+	writer.writeFailure(poolExhaustedError(lastErr), retryAfter)
 }
 
 // ProxyResponses proxies POST /responses. Non-stream downstream requests are
@@ -236,42 +307,38 @@ func (s *Service) ProxyResponses(ctx context.Context, w http.ResponseWriter, inp
 	})
 }
 
-// writePoolExhaustedError renders the failure of every retry-budget attempt.
-// A real upstream error response (for example the usage-limit 429) is forwarded
-// verbatim with its status and a Retry-After header. When no account was ever
-// selectable, the client instead learns when the earliest cooldown ends.
-func (s *Service) writePoolExhaustedError(w http.ResponseWriter, err error, allowed []string) {
-	if until, ok := s.Pool.EarliestEnabledCooldownEnd(allowed...); ok {
-		writeRetryAfterHeader(w, time.Until(until))
-	}
+func poolExhaustedError(err error) *upstream.Error {
 	if upstreamErr, ok := errors.AsType[*upstream.Error](err); ok {
-		if upstreamErr.StatusCode >= 400 && upstreamErr.Transport == nil {
-			writeVerbatimUpstreamError(w, upstreamErr)
-			return
+		if upstreamErr.Kind == upstream.KindQuota {
+			limited := *upstreamErr
+			limited.StatusCode = http.StatusTooManyRequests
+			return &limited
+		}
+		if upstreamErr.Kind == upstream.KindTransient && upstreamErr.StatusCode >= 500 && upstreamErr.Transport == nil {
+			return upstreamErr
 		}
 		if upstreamErr.StatusCode == http.StatusBadGateway {
-			writeOpenAIError(w, http.StatusBadGateway, "server_error", "upstream stream ended before a terminal response event")
-			return
+			return &upstream.Error{
+				StatusCode: http.StatusBadGateway,
+				Body:       []byte(`{"error":{"message":"upstream stream ended before a terminal response event","type":"server_error"}}`),
+			}
 		}
 	}
-	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{
-		"message": "no upstream account is currently available",
-		"type":    "server_error",
-		"code":    "no_available_account",
-	}})
+	return &upstream.Error{
+		StatusCode: http.StatusServiceUnavailable,
+		Body:       []byte(`{"error":{"message":"no upstream account is currently available","type":"server_error","code":"no_available_account"}}`),
+	}
 }
 
-func writeRetryAfterHeader(w http.ResponseWriter, delay time.Duration) {
-	if delay < 0 {
-		delay = 0
+func retryAfterSeconds(delay time.Duration) int {
+	if delay <= 0 {
+		return 0
 	}
 	seconds := int(delay / time.Second)
 	if delay%time.Second != 0 {
 		seconds++
 	}
-	if seconds > 0 {
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
-	}
+	return seconds
 }
 
 // ProxyChatCompletions proxies POST /chat/completions through the official
@@ -332,6 +399,20 @@ func writeOpenAIError(w http.ResponseWriter, status int, errorType, message stri
 		"message": message,
 		"type":    errorType,
 	}})
+}
+
+func (writer *streamWriter) writeFailure(upstreamErr *upstream.Error, retryAfter int) {
+	if writer.committed {
+		return
+	}
+	if writer.status != 0 {
+		_ = writeSSEError(writer, upstreamErr.SSEPayload(retryAfter))
+		return
+	}
+	if retryAfter > 0 {
+		writer.Header().Set("Retry-After", fmt.Sprint(retryAfter))
+	}
+	writeVerbatimUpstreamError(writer.statusWriter, upstreamErr)
 }
 
 func writeVerbatimUpstreamError(w http.ResponseWriter, upstreamErr *upstream.Error) {

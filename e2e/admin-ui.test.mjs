@@ -21,7 +21,7 @@ function browser(globals = {}) {
     if (!nodes.has(id)) {
       const classes = new Set(['hidden']);
       nodes.set(id, {
-        value: '', textContent: '', disabled: false, focus() {},
+        value: '', textContent: '', disabled: false, style: {}, focus() {},
         classList: {
           add: name => classes.add(name),
           remove: name => classes.delete(name),
@@ -130,9 +130,62 @@ test('pasting a login cookie checks quota with one click', async () => {
   ui.node('bindWebInput').value = cookie;
   await ui.run('submitBindWebToken(false)');
   assert.deepEqual(payloads, [
-    { webSessionToken: cookie, fetchQuota: true },
-    { webSessionToken: cookie, fetchQuota: false }
+    { webSessionToken: cookie, fetchQuota: true, verifyWebCookie: true },
+    { webSessionToken: cookie, fetchQuota: false, verifyWebCookie: false }
   ]);
+});
+
+test('binding feedback identifies gaps locally and never displays the pasted secret', async () => {
+  let calls = 0;
+  const ui = browser({ api: () => { calls++; }, formatApiError: String });
+  ui.include('function setOAuthModalError(', 'function initBookmarklet(');
+  ui.run('state.webBindAccountId = "test-account"');
+  const input = ui.node('bindWebInput');
+  const name = '__Secure-next-auth.session-token';
+  for (const [value, expected] of [
+    [`${name}.0=private\n${name}.2=private`, /缺少分片 .1/],
+    [`${name}.0=private\n${name}.0=private`, /重复/],
+    [`${name}.0=private`, /只收到/],
+    [`${name}=`, /为空/],
+    ['another-cookie=private', /未匹配/]
+  ]) {
+    input.value = value;
+    ui.run('updateWebBindHint()');
+    assert.match(ui.node('webBindHint').textContent, expected);
+    assert.doesNotMatch(ui.node('webBindHint').textContent, /private/);
+    await ui.run('submitBindWebToken()');
+  }
+  input.value = `${name}.1=private\n${name}.0=private`;
+  ui.run('updateWebBindHint()');
+  assert.match(ui.node('webBindHint').textContent, /2 个连续分片/);
+  assert.equal(calls, 0);
+});
+
+test('web session import checks account and protects an existing renewable binding', async () => {
+  const requests = [];
+  const ui = browser({
+    api: async (_, options) => {
+      requests.push(JSON.parse(options.body));
+      return { account: { hasWebSessionCookie: false } };
+    },
+    confirm: () => false, formatApiError: String, refreshAll() {}
+  });
+  ui.include('function setOAuthModalError(', 'function initBookmarklet(');
+  ui.run('state.webBindAccountId = "a"; state.accounts = [{id:"a",email:"a@example.com",hasWebSessionCookie:true}]');
+  const input = ui.node('bindWebInput');
+  input.value = '{}';
+  await ui.run('submitBindWebToken()');
+  assert.match(ui.node('oauthModalError').textContent, /会话为空/);
+  input.value = JSON.stringify({ accessToken: 'example', user: { email: 'b@example.com' }, sessionToken: 'example' });
+  await ui.run('submitBindWebToken()');
+  assert.match(ui.node('oauthModalError').textContent, /邮箱不同/);
+  input.value = JSON.stringify({ accessToken: 'example', user: { email: 'a@example.com' } });
+  await ui.run('submitBindWebToken()');
+  assert.equal(requests.length, 0);
+  ui.run('state.accounts[0].hasWebSessionCookie = false');
+  await ui.run('submitBindWebToken()');
+  assert.equal(requests.length, 1);
+  assert.match(ui.node('webBindAccountTag').textContent, /到期需更新/);
 });
 
 test('a rejected binding stays editable and can be retried without another login', async () => {

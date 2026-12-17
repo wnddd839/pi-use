@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"pi-codex/internal/gateway"
+	"pi-codex/internal/oauth"
 	"pi-codex/internal/pool"
 	"pi-codex/internal/quota"
 	"pi-codex/internal/upstream"
@@ -105,6 +106,108 @@ func TestPatchAccountWithFetchQuotaReturnsSplitWindowsAndExpiry(t *testing.T) {
 	}
 	if out.Account.Quota.SecondaryWindow.LimitWindowSeconds != 604800 || out.Account.Quota.SecondaryWindow.UsedPercent != 41 {
 		t.Fatalf("unexpected 7d window: %+v", out.Account.Quota.SecondaryWindow)
+	}
+}
+
+func TestVerifiedCookieBindingRequiresRenewalAndMatchingAccount(t *testing.T) {
+	h := newAdminHarness(t)
+	id := addPhase2Account(t, h, "owner@example.com")
+	old := "existing"
+	if err := h.pool.Patch(id, pool.PatchFields{WebSessionCookie: &old}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/session" {
+			cookie, err := r.Cookie("__Secure-next-auth.session-token")
+			if err != nil || cookie.Value == "expired" {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"accessToken": cookie.Value, "sessionToken": "rotated"})
+			return
+		}
+		email := "owner@example.com"
+		if r.Header.Get("Authorization") == "Bearer other" {
+			email = "other@example.com"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"email": email, "rate_limit": map[string]bool{"allowed": true, "limit_reached": false}})
+	}))
+	defer server.Close()
+	h.handler.Quota = quota.NewClient(server.URL + "/usage")
+	h.handler.Quota.SessionURL = server.URL + "/session"
+	for _, cookie := range []string{"expired", "other", "owner"} {
+		session, _ := json.Marshal(map[string]string{"accessToken": "valid", "sessionToken": cookie})
+		body, _ := json.Marshal(map[string]any{"webSessionToken": string(session), "fetchQuota": true, "verifyWebCookie": true})
+		res := adminRequest(h.handler, http.MethodPatch, "/admin/api/accounts/"+id, string(body), true)
+		var result struct {
+			Saved *bool `json:"webBindingSaved"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &result); err != nil || result.Saved == nil || *result.Saved != (cookie == "owner") {
+			t.Fatalf("unexpected verification result for %s: %s", cookie, res.Body.String())
+		}
+		account, _ := h.pool.Get(id)
+		if cookie == "owner" {
+			if account.WebSessionCookie != "rotated" || account.WebSessionToken != "owner" || account.Quota == nil {
+				t.Fatal("verified renewal was not saved")
+			}
+		} else if account.WebSessionCookie != old || account.Quota != nil {
+			t.Fatal("failed renewal or mismatched account replaced the previous binding")
+		}
+	}
+}
+
+func TestTemporarySessionBindingWithoutUsageEmail(test *testing.T) {
+	harness := newAdminHarness(test)
+	accountID, err := harness.pool.UpsertOAuth(oauth.Completion{ClientID: "test", Token: oauth.TokenSet{
+		Email: "owner@example.com", ChatGPTAccountID: "owner", AccessToken: "original", RefreshToken: "refresh", ExpiresAt: time.Now().Add(time.Hour),
+	}})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if err := harness.pool.Patch(accountID, pool.PatchFields{WebSessionCookie: new("previous")}); err != nil {
+		test.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		usage := map[string]any{"rate_limit": map[string]bool{"allowed": true, "limit_reached": false}}
+		switch request.Header.Get("Authorization") {
+		case "Bearer matching-id":
+			usage["account_id"] = "owner"
+		case "Bearer other-id":
+			usage["account_id"] = "other"
+		}
+		_ = json.NewEncoder(writer).Encode(usage)
+	}))
+	test.Cleanup(server.Close)
+	harness.handler.Quota = quota.NewClient(server.URL)
+	for _, sample := range []struct {
+		token, email string
+		save         bool
+	}{
+		{"matching-id", "other@example.com", false},
+		{"missing-id", "", false},
+		{"other-id", "", false},
+		{"other-id", "owner@example.com", false},
+		{"matching-id", "", true},
+		{"missing-id", "OWNER@example.com", true},
+	} {
+		session, _ := json.Marshal(map[string]any{"accessToken": sample.token, "user": map[string]string{"email": sample.email}})
+		body, _ := json.Marshal(map[string]any{"webSessionToken": string(session), "fetchQuota": true})
+		response := adminRequest(harness.handler, http.MethodPatch, "/admin/api/accounts/"+accountID, string(body), true)
+		var result struct {
+			WebBindingSaved bool
+			QuotaError      string
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK {
+			test.Fatalf("unexpected binding response: %s", response.Body.String())
+		}
+		account, _ := harness.pool.Get(accountID)
+		if sample.save {
+			if !result.WebBindingSaved || account.WebSessionToken != sample.token || account.Quota == nil {
+				test.Errorf("matching session was rejected: %s", sample.token)
+			}
+		} else if result.WebBindingSaved || result.QuotaError == "" || account.WebSessionCookie != "previous" || account.Quota != nil {
+			test.Errorf("unverified temporary session replaced existing binding: %s", sample.token)
+		}
 	}
 }
 
