@@ -163,12 +163,15 @@ func eventType(event upstream.SSEEvent) string {
 
 func isStreamPrelude(event upstream.SSEEvent) bool {
 	switch eventType(event) {
-	case "response.created", "response.queued", "response.in_progress", "ping", "rate_limits.updated":
+	case "response.created", "response.queued", "response.in_progress", "ping", "keepalive", "rate_limits.updated":
 		return true
-	case "response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.refusal.delta", "response.output_refusal.delta":
+	case "response.output_text.delta", "response.reasoning.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.refusal.delta", "response.output_refusal.delta":
 		var data struct{ Delta *string }
 		return json.Unmarshal([]byte(event.Data), &data) == nil && data.Delta != nil && *data.Delta == ""
-	case "response.output_item.added":
+	case "response.reasoning_summary_text.done":
+		var data struct{ Text string }
+		return json.Unmarshal([]byte(event.Data), &data) == nil && data.Text == ""
+	case "response.output_item.added", "response.output_item.done":
 		var data struct {
 			Item struct {
 				Type             string
@@ -180,8 +183,8 @@ func isStreamPrelude(event upstream.SSEEvent) bool {
 			return false
 		}
 		item := data.Item
-		return (item.Type == "message" || item.Type == "reasoning") && len(item.Content) == 0 && len(item.Summary) == 0 && item.EncryptedContent == ""
-	case "response.content_part.added", "response.reasoning_summary_part.added":
+		return (item.Type == "message" || item.Type == "reasoning") && emptyStreamParts(item.Content) && emptyStreamParts(item.Summary) && item.EncryptedContent == ""
+	case "response.content_part.added", "response.content_part.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done":
 		var data struct {
 			Part struct{ Type, Text, Refusal string }
 		}
@@ -194,6 +197,24 @@ func isStreamPrelude(event upstream.SSEEvent) bool {
 		}
 	}
 	return false
+}
+
+func emptyStreamParts(parts []json.RawMessage) bool {
+	for _, raw := range parts {
+		var part struct{ Type, Text, Refusal string }
+		if json.Unmarshal(raw, &part) != nil {
+			return false
+		}
+		switch part.Type {
+		case "output_text", "summary_text", "reasoning_text", "refusal":
+			if part.Text != "" || part.Refusal != "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func terminalResponseEvent(event upstream.SSEEvent) bool {
@@ -221,6 +242,43 @@ func failureFromTerminal(event upstream.SSEEvent) *upstream.Error {
 	default:
 		return nil
 	}
+}
+
+func collectRateLimits(previous *upstream.RateLimitUpdate, event upstream.SSEEvent) *upstream.RateLimitUpdate {
+	if eventType(event) != "rate_limits.updated" {
+		return previous
+	}
+	now := time.Now()
+	update := upstream.ParseRateLimitEvent([]byte(event.Data), now)
+	if update == nil {
+		return previous
+	}
+	if previous == nil {
+		return update
+	}
+	merge := func(old, next *upstream.RateLimitWindow) *upstream.RateLimitWindow {
+		if old == nil || !old.ResetAt.IsZero() && !old.ResetAt.After(now) {
+			return next
+		}
+		if next == nil {
+			return old
+		}
+		if next.LimitWindowSeconds == 0 {
+			next.LimitWindowSeconds = old.LimitWindowSeconds
+		} else if old.LimitWindowSeconds != 0 && next.LimitWindowSeconds != old.LimitWindowSeconds {
+			return next
+		}
+		if !next.HasUsedPercent {
+			next.UsedPercent, next.HasUsedPercent = old.UsedPercent, old.HasUsedPercent
+		}
+		if next.ResetAt.IsZero() {
+			next.ResetAt, next.ResetAfterSeconds = old.ResetAt, old.ResetAfterSeconds
+		}
+		return next
+	}
+	update.Primary = merge(previous.Primary, update.Primary)
+	update.Secondary = merge(previous.Secondary, update.Secondary)
+	return update
 }
 
 type idleTimer struct {
@@ -261,6 +319,7 @@ type StreamOutcome struct {
 	Response     map[string]any
 	TerminalType string
 	Failure      *upstream.Error
+	RateLimit    *upstream.RateLimitUpdate
 }
 
 // StreamResponsesPassThrough preserves the legacy error-only signature.
@@ -281,6 +340,7 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 	defer idle.Stop()
 	textSent := false
 	var prelude []byte
+	var liveRateLimit *upstream.RateLimitUpdate
 	for {
 		select {
 		case result := <-events:
@@ -288,12 +348,15 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 				if errors.Is(result.err, io.EOF) {
 					result.err = errors.New("gateway: upstream stream ended before a terminal response event")
 				}
-				return streamInterrupted(ctx, w, result.err)
+				outcome, err := streamInterrupted(ctx, w, result.err)
+				outcome.RateLimit = liveRateLimit
+				return outcome, err
 			}
 			idle.Reset(upstreamIdle)
+			liveRateLimit = collectRateLimits(liveRateLimit, result.event)
 			if pendingStream(w) {
 				if failure := failureFromTerminal(result.event); failure != nil {
-					return StreamOutcome{Failure: failure}, nil
+					return StreamOutcome{Failure: failure, RateLimit: liveRateLimit}, nil
 				}
 				if isStreamPrelude(result.event) {
 					frame := result.event.Format()
@@ -305,29 +368,31 @@ func StreamResponsesPassThroughOutcome(ctx context.Context, w http.ResponseWrite
 			}
 			if len(prelude) > 0 {
 				if err := writeWithDeadline(w, prelude); err != nil {
-					return StreamOutcome{}, err
+					return StreamOutcome{RateLimit: liveRateLimit}, err
 				}
 				prelude = nil
 			}
 			if err := writeWithDeadline(w, result.event.Format()); err != nil {
-				return StreamOutcome{}, err
+				return StreamOutcome{RateLimit: liveRateLimit}, err
 			}
 			if !textSent && hasTextDelta(result.event) {
 				traceFrom(ctx).markFirstToken()
 				textSent = true
 			}
 			if terminalResponseEvent(result.event) {
-				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event), Failure: failureFromTerminal(result.event)}, nil
+				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event), Failure: failureFromTerminal(result.event), RateLimit: liveRateLimit}, nil
 			}
 		case <-ticks:
 			if err := writeKeepAlive(w); err != nil {
-				return StreamOutcome{}, err
+				return StreamOutcome{RateLimit: liveRateLimit}, err
 			}
 		case <-idle.ch:
 			stop()
-			return streamInterrupted(ctx, w, errors.New("gateway: upstream SSE idle timeout"))
+			outcome, err := streamInterrupted(ctx, w, errors.New("gateway: upstream SSE idle timeout"))
+			outcome.RateLimit = liveRateLimit
+			return outcome, err
 		case <-ctx.Done():
-			return StreamOutcome{}, ctx.Err()
+			return StreamOutcome{RateLimit: liveRateLimit}, ctx.Err()
 		}
 	}
 }
@@ -349,6 +414,7 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 	defer stopHeartbeat()
 	idle := newIdleTimer(upstreamIdle)
 	defer idle.Stop()
+	var liveRateLimit *upstream.RateLimitUpdate
 	for {
 		select {
 		case result := <-events:
@@ -356,26 +422,31 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 				if errors.Is(result.err, io.EOF) {
 					result.err = errors.New("gateway: upstream stream ended before a terminal response event")
 				}
-				return streamInterrupted(ctx, w, result.err)
+				outcome, err := streamInterrupted(ctx, w, result.err)
+				outcome.RateLimit = liveRateLimit
+				return outcome, err
 			}
 			idle.Reset(upstreamIdle)
+			liveRateLimit = collectRateLimits(liveRateLimit, result.event)
 			if failure := failureFromTerminal(result.event); failure != nil {
 				if pendingStream(w) {
-					return StreamOutcome{Failure: failure}, nil
+					return StreamOutcome{Failure: failure, RateLimit: liveRateLimit}, nil
 				}
 				if err := writeSSEError(w, failure.Body); err != nil {
-					return StreamOutcome{}, err
+					return StreamOutcome{RateLimit: liveRateLimit}, err
 				}
-				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event), Failure: failure}, nil
+				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event), Failure: failure, RateLimit: liveRateLimit}, nil
 			}
 			textSent := translator.textSeen
 			chunks, err := translator.Handle(result.event)
 			if err != nil {
-				return streamInterrupted(ctx, w, err)
+				outcome, ierr := streamInterrupted(ctx, w, err)
+				outcome.RateLimit = liveRateLimit
+				return outcome, ierr
 			}
 			for _, chunk := range chunks {
 				if err := writeSSEJSON(w, chunk); err != nil {
-					return StreamOutcome{}, err
+					return StreamOutcome{RateLimit: liveRateLimit}, err
 				}
 			}
 			if !textSent && translator.textSeen {
@@ -383,19 +454,21 @@ func StreamChatCompletionOutcome(ctx context.Context, w http.ResponseWriter, bod
 			}
 			if terminalResponseEvent(result.event) {
 				if err := writeWithDeadline(w, []byte("data: [DONE]\n\n")); err != nil {
-					return StreamOutcome{}, err
+					return StreamOutcome{RateLimit: liveRateLimit}, err
 				}
-				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event)}, nil
+				return StreamOutcome{Response: responseFromTerminal(result.event), TerminalType: eventType(result.event), RateLimit: liveRateLimit}, nil
 			}
 		case <-ticks:
 			if err := writeKeepAlive(w); err != nil {
-				return StreamOutcome{}, err
+				return StreamOutcome{RateLimit: liveRateLimit}, err
 			}
 		case <-idle.ch:
 			stop()
-			return streamInterrupted(ctx, w, errors.New("gateway: upstream SSE idle timeout"))
+			outcome, err := streamInterrupted(ctx, w, errors.New("gateway: upstream SSE idle timeout"))
+			outcome.RateLimit = liveRateLimit
+			return outcome, err
 		case <-ctx.Done():
-			return StreamOutcome{}, ctx.Err()
+			return StreamOutcome{RateLimit: liveRateLimit}, ctx.Err()
 		}
 	}
 }
@@ -405,6 +478,7 @@ type AggregateResult struct {
 	Response     map[string]any
 	TerminalType string
 	Failure      *upstream.Error
+	RateLimit    *upstream.RateLimitUpdate
 }
 
 // AggregateResponsesStream reads until a terminal response or in-band error event.
@@ -419,16 +493,18 @@ func AggregateResponsesStreamWithIdle(ctx context.Context, body io.ReadCloser, u
 	defer stop()
 	idle := newIdleTimer(upstreamIdle)
 	defer idle.Stop()
+	var liveRateLimit *upstream.RateLimitUpdate
 	for {
 		select {
 		case result := <-events:
 			if result.err != nil {
 				if errors.Is(result.err, io.EOF) {
-					return AggregateResult{}, fmt.Errorf("gateway: stream ended before a terminal response event")
+					return AggregateResult{RateLimit: liveRateLimit}, fmt.Errorf("gateway: stream ended before a terminal response event")
 				}
-				return AggregateResult{}, result.err
+				return AggregateResult{RateLimit: liveRateLimit}, result.err
 			}
 			idle.Reset(upstreamIdle)
+			liveRateLimit = collectRateLimits(liveRateLimit, result.event)
 			if !terminalResponseEvent(result.event) {
 				continue
 			}
@@ -436,14 +512,14 @@ func AggregateResponsesStreamWithIdle(ctx context.Context, body io.ReadCloser, u
 			failure := failureFromTerminal(result.event)
 			response := responseFromTerminal(result.event)
 			if response == nil && failure == nil {
-				return AggregateResult{}, fmt.Errorf("gateway: terminal SSE event has no response object")
+				return AggregateResult{RateLimit: liveRateLimit}, fmt.Errorf("gateway: terminal SSE event has no response object")
 			}
-			return AggregateResult{Response: response, TerminalType: terminalType, Failure: failure}, nil
+			return AggregateResult{Response: response, TerminalType: terminalType, Failure: failure, RateLimit: liveRateLimit}, nil
 		case <-idle.ch:
 			stop()
-			return AggregateResult{}, errors.New("gateway: upstream SSE idle timeout")
+			return AggregateResult{RateLimit: liveRateLimit}, errors.New("gateway: upstream SSE idle timeout")
 		case <-ctx.Done():
-			return AggregateResult{}, ctx.Err()
+			return AggregateResult{RateLimit: liveRateLimit}, ctx.Err()
 		}
 	}
 }

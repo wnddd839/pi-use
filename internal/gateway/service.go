@@ -13,8 +13,15 @@ import (
 
 	"pi-codex/internal/oauth"
 	"pi-codex/internal/pool"
+	"pi-codex/internal/quota"
 	"pi-codex/internal/upstream"
 	"pi-codex/internal/usage"
+)
+
+const (
+	defaultMaxCooldownWait = 15 * time.Second
+	quotaCalibrationMinGap = 30 * time.Second
+	quotaCalibrationTime   = 20 * time.Second
 )
 
 // Service coordinates pool selection, refresh serialization, failover, model
@@ -23,10 +30,12 @@ type Service struct {
 	Pool                *pool.Pool
 	Upstream            *upstream.Client
 	Refresh             pool.RefreshFunc
+	RefreshQuota        func(ctx context.Context, accountID string) error
 	RetryBudget         int
 	KeepAliveInterval   time.Duration
 	ModelsCacheTTL      time.Duration
 	UpstreamIdleTimeout time.Duration
+	MaxCooldownWait     time.Duration
 	Journal             *usage.Journal
 
 	modelsMu       sync.Mutex
@@ -34,6 +43,13 @@ type Service struct {
 	modelsCache    []byte
 	modelsInFlight *modelsFlight
 	now            func() time.Time
+
+	quotaSyncMu     sync.Mutex
+	quotaSyncAt     map[string]time.Time
+	quotaSyncClosed bool
+	quotaSyncWG     sync.WaitGroup
+	quotaSyncCancel context.CancelFunc
+	quotaSyncCtx    context.Context
 }
 
 type modelsFlight struct {
@@ -50,6 +66,7 @@ func NewService(accountPool *pool.Pool, upstreamClient *upstream.Client, refresh
 	if modelsTTL <= 0 {
 		modelsTTL = time.Minute
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Service{
 		Pool:                accountPool,
 		Upstream:            upstreamClient,
@@ -58,7 +75,143 @@ func NewService(accountPool *pool.Pool, upstreamClient *upstream.Client, refresh
 		KeepAliveInterval:   15 * time.Second,
 		ModelsCacheTTL:      modelsTTL,
 		UpstreamIdleTimeout: 5 * time.Minute,
+		MaxCooldownWait:     defaultMaxCooldownWait,
 		now:                 time.Now,
+		quotaSyncAt:         make(map[string]time.Time),
+		quotaSyncCtx:        bgCtx,
+		quotaSyncCancel:     bgCancel,
+	}
+}
+
+// Close cancels and waits for any background 429 web-quota calibrations.
+func (s *Service) Close() {
+	s.quotaSyncMu.Lock()
+	s.quotaSyncClosed = true
+	cancel := s.quotaSyncCancel
+	s.quotaSyncMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.quotaSyncWG.Wait()
+}
+
+func (s *Service) applyRateLimitUpdate(accountID string, update *upstream.RateLimitUpdate) {
+	if update == nil || (update.Primary == nil && update.Secondary == nil) {
+		return
+	}
+	convert := func(src *upstream.RateLimitWindow) *quota.RateWindow {
+		if src == nil {
+			return nil
+		}
+		return &quota.RateWindow{
+			UsedPercent:        src.UsedPercent,
+			UsedPercentMissing: !src.HasUsedPercent,
+			LimitWindowSeconds: src.LimitWindowSeconds,
+			ResetAfterSeconds:  src.ResetAfterSeconds,
+			ResetAt:            src.ResetAt,
+		}
+	}
+	s.Pool.MergeLiveRateLimits(accountID, convert(update.Primary), convert(update.Secondary), s.now())
+}
+
+func (s *Service) triggerQuotaCalibration(accountID string) {
+	if s.RefreshQuota == nil {
+		return
+	}
+	account, ok := s.Pool.Get(accountID)
+	if !ok || (account.WebSessionCookie == "" && account.WebSessionToken == "") {
+		return
+	}
+	now := s.now()
+	s.quotaSyncMu.Lock()
+	if s.quotaSyncClosed {
+		s.quotaSyncMu.Unlock()
+		return
+	}
+	if s.quotaSyncAt == nil {
+		s.quotaSyncAt = make(map[string]time.Time)
+	}
+	if last, exists := s.quotaSyncAt[accountID]; exists && now.Sub(last) < quotaCalibrationMinGap {
+		s.quotaSyncMu.Unlock()
+		return
+	}
+	s.quotaSyncAt[accountID] = now
+	parent := s.quotaSyncCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	refreshFn := s.RefreshQuota
+	s.quotaSyncWG.Go(func() {
+		ctx, cancel := context.WithTimeout(parent, quotaCalibrationTime)
+		defer cancel()
+		if err := refreshFn(ctx, accountID); err != nil && parent.Err() == nil {
+			log.Printf("pi-codex: background quota calibration for %s failed: %v", accountID, err)
+		}
+	})
+	s.quotaSyncMu.Unlock()
+}
+
+func progressiveBackoff(steps []time.Duration, failures int) time.Duration {
+	if len(steps) == 0 {
+		return time.Minute
+	}
+	idx := max(failures-1, 0)
+	if idx >= len(steps) {
+		idx = len(steps) - 1
+	}
+	return steps[idx]
+}
+
+func (s *Service) cooldownAndRecord(accountID string, upstreamErr *upstream.Error, latency time.Duration) {
+	category := string(upstreamErr.Kind)
+	diagnostic := upstreamErr.Diagnostic()
+	now := s.now()
+	if upstreamErr.Kind == upstream.KindQuota && len(upstreamErr.Header) > 0 {
+		s.applyRateLimitUpdate(accountID, upstream.ParseRateLimitHeaders(upstreamErr.Header, now))
+	}
+	s.Pool.RecordFailure(accountID, category, upstreamErr.StatusCode, latency, diagnostic)
+	failures := s.Pool.ConsecutiveFailures(accountID)
+
+	var until time.Time
+	estimated := false
+	switch {
+	case upstreamErr.Kind == upstream.KindAuth && upstreamErr.Transport != nil && oauth.IsTerminalRefreshError(upstreamErr.Transport):
+		// The refresh token is dead; retrying it every 5 minutes is pointless.
+		diagnostic = "refresh token invalid; sign in again"
+		until = now.Add(24 * time.Hour)
+	case upstreamErr.HasServerCooldownHint():
+		until = upstreamErr.CooldownUntil(now)
+	case upstreamErr.Kind == upstream.KindQuota:
+		estimated = true
+		if account, ok := s.Pool.Get(accountID); ok && account.Quota != nil && account.Quota.IsExhausted() {
+			if reset, hasReset := account.Quota.BlockingReset(now); hasReset {
+				until = reset
+				diagnostic += " [cached-quota]"
+			}
+		}
+		if until.IsZero() {
+			var delay time.Duration
+			if upstreamErr.UsageLimit {
+				delay = progressiveBackoff([]time.Duration{10 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour}, failures)
+			} else {
+				delay = progressiveBackoff([]time.Duration{time.Minute, 3 * time.Minute, 10 * time.Minute, 30 * time.Minute}, failures)
+			}
+			until = now.Add(delay)
+			diagnostic += " [backoff]"
+		}
+	case upstreamErr.Kind == upstream.KindTransient:
+		delay := progressiveBackoff([]time.Duration{time.Minute, 3 * time.Minute, 10 * time.Minute, 30 * time.Minute}, failures)
+		until = now.Add(delay)
+	case upstreamErr.Kind == upstream.KindAccount && upstreamErr.Transport != nil:
+		delay := progressiveBackoff([]time.Duration{5 * time.Minute, 15 * time.Minute, 30 * time.Minute}, failures)
+		until = now.Add(delay)
+	default:
+		until = upstreamErr.CooldownUntil(now)
+	}
+	_ = s.Pool.SetUpstreamCooldown(accountID, category, until, diagnostic, estimated)
+	log.Printf("pi-codex: account %s %s failure (%s), cooling until %s", accountID, category, diagnostic, until.Format(time.RFC3339))
+	if upstreamErr.Kind == upstream.KindQuota {
+		s.triggerQuotaCalibration(accountID)
 	}
 }
 
@@ -68,20 +221,6 @@ func classifyUnexpected(err error) *upstream.Error {
 		return upstreamErr
 	}
 	return upstream.TransportError(err)
-}
-
-func (s *Service) cooldownAndRecord(accountID string, upstreamErr *upstream.Error, latency time.Duration) {
-	category := string(upstreamErr.Kind)
-	diagnostic := upstreamErr.Diagnostic()
-	until := upstreamErr.CooldownUntil(s.now())
-	if upstreamErr.Kind == upstream.KindAuth && upstreamErr.Transport != nil && oauth.IsTerminalRefreshError(upstreamErr.Transport) {
-		// The refresh token is dead; retrying it every 5 minutes is pointless.
-		diagnostic = "refresh token invalid; sign in again"
-		until = s.now().Add(24 * time.Hour)
-	}
-	s.Pool.RecordFailure(accountID, category, upstreamErr.StatusCode, latency, diagnostic)
-	_ = s.Pool.SetCooldown(accountID, "upstream", until, diagnostic)
-	log.Printf("pi-codex: account %s %s failure (%s), cooling until %s", accountID, category, diagnostic, until.Format(time.RFC3339))
 }
 
 func validAffinityIDs(sessionID, clientRequestID string) bool {
@@ -183,7 +322,11 @@ func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, 
 		callErr := opened.err
 		var result StreamOutcome
 		if callErr == nil {
+			s.applyRateLimitUpdate(account.ID, upstream.ParseRateLimitHeaders(opened.response.Header, s.now()))
 			result, callErr = consume(opened.response.Body)
+			if result.RateLimit != nil {
+				s.applyRateLimitUpdate(account.ID, result.RateLimit)
+			}
 			if result.Failure != nil {
 				callErr = result.Failure
 			}
@@ -193,6 +336,23 @@ func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, 
 			return result, callErr
 		}
 		request.AccessToken = opened.token
+	}
+}
+
+func waitCooldown(ctx context.Context, writer *streamWriter, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-timer.C:
+			return nil
+		case <-writer.heartbeat:
+			if err := writeKeepAlive(writer); err != nil {
+				return err
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
@@ -216,63 +376,85 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 		if err != nil && !callerCancellation(ctx, err) {
 			failure := upstream.TransportError(err)
 			failure.StatusCode = http.StatusBadGateway
-			return StreamOutcome{}, failure
+			return StreamOutcome{RateLimit: result.RateLimit}, failure
 		}
 		return StreamOutcome(result), err
 	}
-	request := upstream.Request{Payload: payload, SessionID: input.SessionID, ClientRequestID: input.ClientRequestID}
+	request := upstream.Request{
+		Payload: payload, SessionID: input.SessionID, ClientRequestID: input.ClientRequestID,
+		ErrorBodyTimeout: s.UpstreamIdleTimeout,
+	}
 	pin := input.pin()
 	var lastErr error = pool.ErrNoAvailableAccounts
 	var quotaFailure *upstream.Error
 	tried := make(map[string]bool)
-	for remaining := s.RetryBudget; remaining > 0; {
-		if ctx.Err() != nil {
-			trace.setOutcomeFromError(ctx.Err())
-			return
-		}
-		account, err := s.Pool.AcquireUntried(pin, input.Selection, tried)
-		if err != nil {
-			break
-		}
-		trace.attempt(account)
-		started := time.Now()
-		result, err := s.tryAccount(ctx, account, request, writer, consume)
-		latency := time.Since(started)
-		if err == nil {
-			recordUsage(s.Pool, account.ID, result.Response)
-			s.Pool.RecordSuccess(account.ID, latency)
-			trace.setStreamOutcome(result, nil)
-			if !stream {
-				writeJSON(sw, http.StatusOK, mode.render(result.Response))
+	waited := false
+	remaining := s.RetryBudget
+	for remaining > 0 {
+		for remaining > 0 {
+			if ctx.Err() != nil {
+				trace.setOutcomeFromError(ctx.Err())
+				return
 			}
-			return
+			account, release, err := s.Pool.AcquireInFlight(pin, input.Selection, tried)
+			if err != nil {
+				break
+			}
+			trace.attempt(account)
+			started := time.Now()
+			result, err := s.tryAccount(ctx, account, request, writer, consume)
+			release()
+			latency := time.Since(started)
+			if err == nil {
+				recordUsage(s.Pool, account.ID, result.Response)
+				s.Pool.RecordSuccess(account.ID, latency)
+				trace.setStreamOutcome(result, nil)
+				if !stream {
+					writeJSON(sw, http.StatusOK, mode.render(result.Response))
+				}
+				return
+			}
+			if writer.writeErr != nil || callerCancellation(ctx, err) {
+				trace.setOutcomeFromError(err)
+				return
+			}
+			failure := classifyUnexpected(err)
+			if failure.Kind == upstream.KindClient {
+				s.Pool.RecordFailure(account.ID, "client", failure.StatusCode, latency, failure.Diagnostic())
+				trace.setOutcomeFromError(failure)
+				writer.writeFailure(failure, 0)
+				return
+			}
+			s.cooldownAndRecord(account.ID, failure, latency)
+			s.Pool.UnpinSession(pin, account.ID)
+			if writer.committed {
+				trace.setStreamOutcome(result, failure)
+				return
+			}
+			trace.failover(account, failure)
+			tried[account.ID] = true
+			switch failure.Kind {
+			case upstream.KindQuota:
+				quotaFailure = failure
+			case upstream.KindTransient:
+				remaining--
+			}
+			lastErr = failure
 		}
-		if writer.writeErr != nil || callerCancellation(ctx, err) {
-			trace.setOutcomeFromError(err)
-			return
+		if remaining > 0 && !waited && s.MaxCooldownWait > 0 && !writer.committed && writer.writeErr == nil && ctx.Err() == nil {
+			if until, ok := s.Pool.EarliestEnabledCooldownEnd(input.Selection.Accounts...); ok {
+				if delay := until.Sub(s.now()); delay > 0 && delay <= s.MaxCooldownWait {
+					if err := waitCooldown(ctx, writer, delay+10*time.Millisecond); err != nil {
+						trace.setOutcomeFromError(err)
+						return
+					}
+					waited = true
+					clear(tried)
+					continue
+				}
+			}
 		}
-		failure := classifyUnexpected(err)
-		if failure.Kind == upstream.KindClient {
-			s.Pool.RecordFailure(account.ID, "client", failure.StatusCode, latency, failure.Diagnostic())
-			trace.setOutcomeFromError(failure)
-			writer.writeFailure(failure, 0)
-			return
-		}
-		s.cooldownAndRecord(account.ID, failure, latency)
-		s.Pool.UnpinSession(pin, account.ID)
-		if writer.committed {
-			trace.setStreamOutcome(result, failure)
-			return
-		}
-		trace.failover(account, failure)
-		tried[account.ID] = true
-		switch failure.Kind {
-		case upstream.KindQuota:
-			quotaFailure = failure
-		case upstream.KindTransient:
-			remaining--
-		}
-		lastErr = failure
+		break
 	}
 	if quotaFailure != nil && !upstream.IsKind(lastErr, upstream.KindTransient) {
 		lastErr = quotaFailure
@@ -474,6 +656,7 @@ func (s *Service) TestAccount(ctx context.Context, accountID string) error {
 		return err
 	}
 	s.Pool.RecordSuccess(account.ID, time.Since(started))
+	_ = s.Pool.ClearNonQuotaCooldown(account.ID)
 	return nil
 }
 

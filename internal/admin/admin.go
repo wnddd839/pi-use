@@ -410,9 +410,24 @@ func (h *Handler) accountAction(w http.ResponseWriter, r *http.Request, remainde
 		h.refreshOneQuota(w, r, id)
 	case "test":
 		h.testAccount(w, r, id)
+	case "clear-cooldown":
+		h.clearCooldown(w, id)
 	default:
 		writeError(w, http.StatusNotFound, "account action not found")
 	}
+}
+
+func (h *Handler) clearCooldown(w http.ResponseWriter, id string) {
+	if err := h.Pool.ClearCooldown(id); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "account not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "清除冷却失败")
+		}
+		return
+	}
+	account, _ := h.Pool.Get(id)
+	writeJSON(w, http.StatusOK, map[string]any{"account": pool.Public(account, egress.Mask(account.Proxy))})
 }
 
 func (h *Handler) setAccountEnabled(w http.ResponseWriter, id string, enabled bool) {
@@ -561,7 +576,7 @@ func (h *Handler) patchAccount(w http.ResponseWriter, r *http.Request, id string
 	}
 	var quotaErr error
 	if validateBinding {
-		quotaErr = h.refreshQuota(r.Context(), id, &patch, sessionEmail)
+		quotaErr = h.refreshQuota(r.Context(), id, &patch, sessionEmail, true)
 	} else if err := h.Pool.Patch(id, patch); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeError(w, http.StatusNotFound, "account not found")
@@ -604,12 +619,18 @@ func (h *Handler) webTokenForAccount(account pool.AccountSnapshot) (quota.WebTok
 }
 
 func (h *Handler) refreshQuotaForAccount(ctx context.Context, id string) error {
-	return h.refreshQuota(ctx, id, nil, "")
+	return h.refreshQuota(ctx, id, nil, "", true)
+}
+
+// CalibrateAccountQuota refreshes an account's web quota in response to an
+// upstream 429 so guessed cooldown fallbacks converge to the real window reset.
+func (h *Handler) CalibrateAccountQuota(ctx context.Context, id string) error {
+	return h.refreshQuota(ctx, id, nil, "", false)
 }
 
 // A pending binding is private until usage succeeds. For an existing binding,
 // persist rotated cookies immediately so a usage outage cannot lose a renewal.
-func (h *Handler) refreshQuota(ctx context.Context, id string, binding *pool.PatchFields, sessionEmail string) error {
+func (h *Handler) refreshQuota(ctx context.Context, id string, binding *pool.PatchFields, sessionEmail string, manual bool) error {
 	done := make(chan struct{})
 	for {
 		if err := ctx.Err(); err != nil {
@@ -717,7 +738,7 @@ func (h *Handler) refreshQuota(ctx context.Context, id string, binding *pool.Pat
 		}
 		return h.Pool.PatchWithQuota(id, *binding, version, snapshot)
 	}
-	return h.Pool.UpdateQuotaIfVersion(id, version, snapshot)
+	return h.Pool.CalibrateQuotaIfVersion(id, version, snapshot, manual)
 }
 
 func (h *Handler) refreshOneQuota(w http.ResponseWriter, r *http.Request, id string) {

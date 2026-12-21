@@ -132,6 +132,7 @@ func run() error {
 			return callbackActive.Load()
 		},
 	}
+	gatewayService.RefreshQuota = adminHandler.CalibrateAccountQuota
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -200,6 +201,7 @@ func run() error {
 		shutdownErr <- httpServer.Shutdown(shutdownCtx)
 	}()
 	shutdownWG.Wait()
+	gatewayService.Close()
 	upstreamClient.CloseIdleConnections()
 	if err := journal.Close(); err != nil {
 		log.Printf("pi-codex: request journal flush failed: %v", err)

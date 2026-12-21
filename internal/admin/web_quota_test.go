@@ -458,3 +458,95 @@ func TestSingleAccountExportTokensAndBackup(t *testing.T) {
 		t.Fatalf("missing backup export status=%d want=404", missingExp.Code)
 	}
 }
+
+func TestClearCooldownEndpointAndManualQuotaCalibration(t *testing.T) {
+	h := newAdminHarness(t)
+	id := addPhase2Account(t, h, "calibrate@example.com")
+	if err := h.pool.Patch(id, pool.PatchFields{WebSessionToken: new("web-tok")}); err != nil {
+		t.Fatal(err)
+	}
+
+	reset7d := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
+	var exhausted atomic.Bool
+	exhausted.Store(true)
+	usageServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if exhausted.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"plan_type": "plus",
+				"email":     "calibrate@example.com",
+				"rate_limit": map[string]any{
+					"allowed":       false,
+					"limit_reached": true,
+					"primary_window": map[string]any{
+						"used_percent": 25, "limit_window_seconds": 18000, "reset_at": time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339),
+					},
+					"secondary_window": map[string]any{
+						"used_percent": 100, "limit_window_seconds": 604800, "reset_at": reset7d.Format(time.RFC3339),
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"plan_type": "plus",
+			"email":     "calibrate@example.com",
+			"rate_limit": map[string]any{
+				"allowed":       true,
+				"limit_reached": false,
+				"primary_window": map[string]any{
+					"used_percent": 10, "limit_window_seconds": 18000, "reset_at": time.Now().Add(4 * time.Hour).UTC().Format(time.RFC3339),
+				},
+			},
+		})
+	}))
+	defer usageServer.Close()
+	h.handler.Quota = quota.NewClient(usageServer.URL)
+
+	// 1. Estimated 429 cooldown calibrates to exact 7d reset on manual quota refresh.
+	if err := h.pool.SetUpstreamCooldown(id, "quota", time.Now().Add(10*time.Minute), "HTTP 429 [backoff]", true); err != nil {
+		t.Fatal(err)
+	}
+	res := adminRequest(h.handler, http.MethodPost, "/admin/api/accounts/"+id+"/quota", "{}", true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("quota refresh status=%d body=%s", res.Code, res.Body.String())
+	}
+	acc, _ := h.pool.Get(id)
+	if acc.CooldownSource != "quota" || !acc.CooldownUntil.Equal(reset7d) || !acc.UpstreamCooldownUntil.IsZero() {
+		t.Fatalf("expected calibrated 7d quota cooldown, got source=%q until=%v upstream=%v", acc.CooldownSource, acc.CooldownUntil, acc.UpstreamCooldownUntil)
+	}
+
+	// 2. Manual quota refresh showing healthy clears an estimated 429 cooldown.
+	if err := h.pool.ClearCooldown(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.pool.SetUpstreamCooldown(id, "quota", time.Now().Add(10*time.Minute), "HTTP 429 [backoff]", true); err != nil {
+		t.Fatal(err)
+	}
+	exhausted.Store(false)
+	res = adminRequest(h.handler, http.MethodPost, "/admin/api/accounts/"+id+"/quota", "{}", true)
+	if res.Code != http.StatusOK {
+		t.Fatalf("healthy quota refresh status=%d body=%s", res.Code, res.Body.String())
+	}
+	acc, _ = h.pool.Get(id)
+	if !acc.CooldownUntil.IsZero() {
+		t.Fatalf("manual healthy refresh did not clear estimated quota cooldown: %v", acc.CooldownUntil)
+	}
+
+	// 3. POST /clear-cooldown clears both upstream and quota cooldowns; unknown ID returns 404.
+	if err := h.pool.SetUpstreamCooldown(id, "transient", time.Now().Add(30*time.Minute), "503", false); err != nil {
+		t.Fatal(err)
+	}
+	clearRes := adminRequest(h.handler, http.MethodPost, "/admin/api/accounts/"+id+"/clear-cooldown", "{}", true)
+	if clearRes.Code != http.StatusOK {
+		t.Fatalf("clear-cooldown status=%d body=%s", clearRes.Code, clearRes.Body.String())
+	}
+	acc, _ = h.pool.Get(id)
+	if !acc.CooldownUntil.IsZero() || !acc.UpstreamCooldownUntil.IsZero() {
+		t.Fatalf("clear-cooldown did not clear cooldown: %+v", acc)
+	}
+	missing := adminRequest(h.handler, http.MethodPost, "/admin/api/accounts/does-not-exist/clear-cooldown", "{}", true)
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("missing clear-cooldown status=%d want=404", missing.Code)
+	}
+}

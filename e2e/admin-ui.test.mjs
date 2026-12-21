@@ -319,3 +319,26 @@ test('webTokenStatus reports auto-renewal when a login cookie is bound', async (
   const missing = ui.run('webTokenStatus({ hasWebSessionToken: false, hasWebSessionCookie: false })');
   assert.equal(missing.state, 'missing');
 });
+
+test('clearcooldown action posts to clear-cooldown endpoint and buttons exist in both views', async () => {
+  const requests = [];
+  const toasts = [];
+  let refreshed = 0;
+  const ui = browser({
+    api: async (path, options) => {
+      requests.push([path, options.method, options.body]);
+      return { account: { id: 'acc-1' } };
+    },
+    clearError() {},
+    showError(err) { throw err; },
+    toast: msg => toasts.push(msg),
+    refreshAll: async () => { refreshed++; }
+  });
+  ui.include('function handleAccountBtn(', 'function setDrawerError(');
+  ui.run('state.accounts = [{ id: "acc-1", enabled: true }]');
+  await ui.run('accountAction("clearcooldown", "acc-1", null)');
+  assert.deepEqual(requests, [['/admin/api/accounts/acc-1/clear-cooldown', 'POST', '{}']]);
+  assert.deepEqual(toasts, ['冷却已解除']);
+  assert.equal(refreshed, 1);
+  assert.equal((html.match(/data-action="clearcooldown"/g) || []).length, 2);
+});

@@ -266,3 +266,159 @@ func TestUpstreamResetAtAcceptsNumericString(t *testing.T) {
 		t.Fatalf("reset_at = %d, want %d", parsed.Unix(), reset)
 	}
 }
+
+func TestClassifyHTTPHeaderAndMessageCooldownHints(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Retry-After-Ms header
+	msErr := ClassifyHTTP(http.StatusTooManyRequests, []byte(`{"error":{"message":"burst"}}`), http.Header{
+		"Retry-After-Ms": []string{"2500"},
+	})
+	if !msErr.HasServerCooldownHint() || msErr.RetryAfter != 2500*time.Millisecond || msErr.HintSource != "retry-after-ms" {
+		t.Fatalf("Retry-After-Ms parsed as retryAfter=%v source=%q", msErr.RetryAfter, msErr.HintSource)
+	}
+
+	// OpenAI x-ratelimit-reset-* duration headers take the longest active window
+	rlErr := ClassifyHTTP(http.StatusTooManyRequests, []byte(`{"error":{"code":"rate_limit_exceeded"}}`), http.Header{
+		"X-Ratelimit-Reset-Requests": []string{"1m30s"},
+		"X-Ratelimit-Reset-Tokens":   []string{"45s"},
+	})
+	if !rlErr.HasServerCooldownHint() || rlErr.RetryAfter != 90*time.Second || rlErr.HintSource != "x-ratelimit" {
+		t.Fatalf("x-ratelimit parsed as retryAfter=%v source=%q", rlErr.RetryAfter, rlErr.HintSource)
+	}
+
+	// x-codex-* headers: exhausted 7d window beats shorter healthy 5h window
+	reset7d := now.Add(72 * time.Hour)
+	codexErr := ClassifyHTTP(http.StatusTooManyRequests, []byte(`{"error":{"code":"usage_limit_reached"}}`), http.Header{
+		"X-Codex-Primary-Used-Percent":        []string{"25"},
+		"X-Codex-Primary-Reset-After-Seconds": []string{"300"},
+		"X-Codex-Secondary-Used-Percent":      []string{"100"},
+		"X-Codex-Secondary-Reset-At":          []string{strconv.FormatInt(reset7d.Unix(), 10)},
+	})
+	if !codexErr.HasServerCooldownHint() || codexErr.HintSource != "x-codex" || !codexErr.ResetAt.Equal(reset7d) {
+		t.Fatalf("x-codex headers parsed as reset=%v source=%q, want %v", codexErr.ResetAt, codexErr.HintSource, reset7d)
+	}
+
+	// JSON multi-window body: exhausted secondary window overrides healthy primary window
+	reset2h := now.Add(2 * time.Hour)
+	body := []byte(`{"error":{"code":"usage_limit_reached","rate_limit":{"primary_window":{"used_percent":30,"reset_at":` +
+		strconv.FormatInt(reset2h.Unix(), 10) + `},"secondary_window":{"used_percent":100,"reset_at":` +
+		strconv.FormatInt(reset7d.Unix(), 10) + `}}}}`)
+	jsonErr := ClassifyHTTP(http.StatusTooManyRequests, body, nil)
+	if !jsonErr.HasServerCooldownHint() || !jsonErr.ResetAt.Equal(reset7d) || !jsonErr.UsageLimit {
+		t.Fatalf("JSON exhausted window parsed as reset=%v usageLimit=%v, want %v/true", jsonErr.ResetAt, jsonErr.UsageLimit, reset7d)
+	}
+
+	// Natural-language message fallback
+	msgErr := ClassifyHTTP(http.StatusTooManyRequests, []byte(`{"error":{"message":"Rate limit reached. Please try again in 3m 20s."}}`), nil)
+	if !msgErr.HasServerCooldownHint() || msgErr.RetryAfter != 200*time.Second || msgErr.HintSource != "message" {
+		t.Fatalf("message fallback parsed as retryAfter=%v source=%q", msgErr.RetryAfter, msgErr.HintSource)
+	}
+
+	// Per-account sharing unavailability and proxy transport errors isolate as KindAccount
+	if got := ClassifyHTTP(http.StatusForbidden, []byte(`{"error":{"code":"subscription_sharing_user_unavailable"}}`), nil).Kind; got != KindAccount {
+		t.Fatalf("subscription_sharing_user_unavailable kind = %s, want account", got)
+	}
+	proxyErr := TransportErrorFor(errors.New("egress: connect proxy 127.0.0.1:1080: connection refused"), true)
+	if proxyErr.Kind != KindAccount || !strings.Contains(proxyErr.Diagnostic(), "proxy") {
+		t.Fatalf("proxy transport error classified as kind=%s diag=%q", proxyErr.Kind, proxyErr.Diagnostic())
+	}
+	directErr := TransportErrorFor(errors.New("connection reset by peer"), false)
+	if directErr.Kind != KindTransient {
+		t.Fatalf("direct transport error classified as %s, want transient", directErr.Kind)
+	}
+
+	// 200 OK returning JSON error instead of SSE is classified instead of parsed as SSE
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"error":{"code":"usage_limit_reached","retry_after":30}}`))
+	}))
+	defer server.Close()
+	client := NewClient(server.URL)
+	resp, err := client.Responses(t.Context(), Request{AccessToken: "tok", Payload: []byte(`{"model":"gpt-5","input":"hi"}`)})
+	if resp != nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected JSON error response to fail instead of returning SSE response")
+	}
+	uErr, ok := errors.AsType[*Error](err)
+	if !ok || uErr.Kind != KindQuota || uErr.RetryAfter != 30*time.Second {
+		t.Fatalf("200 JSON error classified as %v", err)
+	}
+}
+
+func TestHealthyWindowsDoNotExtendRetryAfter(test *testing.T) {
+	now := time.Now()
+	for _, sample := range []struct {
+		name   string
+		body   string
+		header http.Header
+	}{
+		{"codex", `{}`, http.Header{"X-Codex-Primary-Used-Percent": {"25"}, "X-Codex-Primary-Reset-After-Seconds": {"14400"}}},
+		{"tokens", `{}`, http.Header{"X-Ratelimit-Remaining-Tokens": {"500"}, "X-Ratelimit-Reset-Tokens": {"4h"}}},
+		{"JSON relative", `{"error":{"primary":{"used_percent":25,"reset_after_seconds":14400}}}`, http.Header{}},
+		{"JSON absolute", `{"error":{"secondary":{"used_percent":"0","reset_at":` + strconv.FormatInt(now.Add(4*time.Hour).Unix(), 10) + `}}}`, http.Header{}},
+	} {
+		sample.header.Set("Retry-After", "2")
+		failure := ClassifyHTTP(http.StatusTooManyRequests, []byte(sample.body), sample.header)
+		if delay := failure.CooldownUntil(now).Sub(now); delay != 2*time.Second {
+			test.Errorf("%s: cooldown=%v, want 2s", sample.name, delay)
+		}
+	}
+	full := ClassifyHTTP(http.StatusTooManyRequests, []byte(`{"primary":{"used_percent":100,"resets_in_seconds":600}}`), http.Header{"Retry-After": {"2"}})
+	if delay := full.CooldownUntil(now).Sub(now); delay != 10*time.Minute {
+		test.Fatalf("full window cooldown=%v, want 10m", delay)
+	}
+}
+
+func TestInvalidLivePercentIsIgnored(test *testing.T) {
+	now := time.Now()
+	for _, value := range []string{`"NaN"`, `"+Inf"`, `"-Inf"`, `"1e400"`, `"bad"`, `-1`, `100.1`, `false`, `null`, `{}`} {
+		if update := ParseRateLimitEvent([]byte(`{"primary":{"used_percent":`+value+`}}`), now); update != nil {
+			test.Errorf("SSE accepted invalid used_percent %s", value)
+		}
+		header := http.Header{"X-Codex-Primary-Used-Percent": {strings.Trim(value, `"`)}}
+		if update := ParseRateLimitHeaders(header, now); update != nil {
+			test.Errorf("header accepted invalid used_percent %s", value)
+		}
+	}
+	update := ParseRateLimitEvent([]byte(`{"primary":{"used_percent":"0"},"secondary":{"used_percent":"invalid"}}`), now)
+	if update == nil || update.Primary == nil || !update.Primary.HasUsedPercent || update.Primary.UsedPercent != 0 || update.Secondary != nil {
+		test.Fatalf("valid zero and invalid window not distinguished: %+v", update)
+	}
+}
+
+func TestParseRateLimitHeadersAndEvent(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	reset5h := now.Add(4 * time.Hour)
+	reset7d := now.Add(120 * time.Hour)
+
+	fromHeaders := ParseRateLimitHeaders(http.Header{
+		"X-Codex-Primary-Used-Percent":     []string{"65"},
+		"X-Codex-Primary-Window-Minutes":   []string{"300"},
+		"X-Codex-Primary-Reset-At":         []string{strconv.FormatInt(reset5h.Unix(), 10)},
+		"X-Codex-Secondary-Used-Percent":   []string{"100"},
+		"X-Codex-Secondary-Window-Minutes": []string{"10080"},
+		"X-Codex-Secondary-Reset-At":       []string{strconv.FormatInt(reset7d.Unix(), 10)},
+	}, now)
+	if fromHeaders == nil || fromHeaders.Primary == nil || fromHeaders.Secondary == nil {
+		t.Fatalf("ParseRateLimitHeaders returned incomplete update: %+v", fromHeaders)
+	}
+	if fromHeaders.Primary.UsedPercent != 65 || fromHeaders.Primary.LimitWindowSeconds != 18000 || !fromHeaders.Primary.ResetAt.Equal(reset5h) {
+		t.Fatalf("unexpected primary header window: %+v", fromHeaders.Primary)
+	}
+	if fromHeaders.Secondary.UsedPercent != 100 || fromHeaders.Secondary.LimitWindowSeconds != 604800 || !fromHeaders.Secondary.ResetAt.Equal(reset7d) {
+		t.Fatalf("unexpected secondary header window: %+v", fromHeaders.Secondary)
+	}
+
+	eventPayload := []byte(`{"type":"rate_limits.updated","rate_limits":{"primary":{"used_percent":40,"window_minutes":300,"resets_at":` +
+		strconv.FormatInt(reset5h.Unix(), 10) + `},"secondary":{"used_percent":100,"window_minutes":10080,"resets_at":` +
+		strconv.FormatInt(reset7d.Unix(), 10) + `}}}`)
+	fromEvent := ParseRateLimitEvent(eventPayload, now)
+	if fromEvent == nil || fromEvent.Primary == nil || fromEvent.Secondary == nil {
+		t.Fatalf("ParseRateLimitEvent returned incomplete update: %+v", fromEvent)
+	}
+	if fromEvent.Primary.UsedPercent != 40 || fromEvent.Primary.LimitWindowSeconds != 18000 || fromEvent.Secondary.UsedPercent != 100 || !fromEvent.Secondary.ResetAt.Equal(reset7d) {
+		t.Fatalf("unexpected event windows: primary=%+v secondary=%+v", fromEvent.Primary, fromEvent.Secondary)
+	}
+}

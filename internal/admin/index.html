@@ -3337,6 +3337,7 @@ function renderAccounts() {
           '<td class="mono" style="font-size:11px;white-space:nowrap">OK ' + (s.successes || 0) + ' / FAIL ' + (s.failures || 0) + '<div class="muted">' + fmtNum((s.inputTokens || 0) + (s.outputTokens || 0)) + ' tok</div></td>' +
           '<td class="mono" style="font-size:11px;white-space:nowrap">' + esc(proxyShort(a.proxy)) + (a.sharedProxy ? ' <span class="badge warn" style="padding:0 5px;font-size:10px">共享</span>' : '') + '</td>' +
           '<td style="text-align:right;white-space:nowrap"><div class="row-wrap" style="justify-content:flex-end;flex-wrap:nowrap;gap:5px">' +
+            (cooling ? '<button type="button" class="btn xs" data-action="clearcooldown" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">解除冷却</button>' : '') +
             '<button type="button" class="btn xs' + (!a.enabled ? ' primary' : '') + '" data-action="toggle" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">' + (a.enabled ? '禁用' : '启用') + '</button>' +
             '<button type="button" class="btn xs" data-action="test" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">测试</button>' +
             '<button type="button" class="btn xs" data-action="quota" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">额度</button>' +
@@ -3378,8 +3379,9 @@ function renderAccounts() {
     ) : '';
 
     const cooldownBlock = cooling
-      ? '<div class="row-wrap" style="gap:6px"><span class="badge warn">冷却 · ' + esc(a.cooldownSource || 'upstream') + ' · 至 ' + fmtTime(a.cooldownUntil) + '</span>' +
-        (a.cooldownReason ? '<span class="muted" style="font-size:11px">' + esc(a.cooldownReason) + '</span>' : '') + '</div>'
+      ? '<div class="row-between" style="gap:8px;flex-wrap:wrap"><div class="row-wrap" style="gap:6px"><span class="badge warn">冷却 · ' + esc(a.cooldownSource || 'upstream') + ' · 至 ' + fmtTime(a.cooldownUntil) + '</span>' +
+        (a.cooldownReason ? '<span class="muted" style="font-size:11px">' + esc(a.cooldownReason) + '</span>' : '') + '</div>' +
+        '<button type="button" class="btn xs" data-action="clearcooldown" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">解除冷却</button></div>'
       : '';
     const errBlock = s.lastError ? '<div class="error-inline">' + esc(s.lastError) + '</div>' : '';
 
@@ -3876,6 +3878,7 @@ async function accountAction(action, id, btn) {
     toggle: account && account.enabled ? '禁用中…' : '启用中…',
     quota: '查额度中…',
     test: '测试中…',
+    clearcooldown: '解除中…',
     checkip: '查 IP 中…',
     delete: '删除中…'
   }[action] || '处理中…';
@@ -3891,6 +3894,9 @@ async function accountAction(action, id, btn) {
     } else if (action === 'test') {
       await api('/admin/api/accounts/' + encodeURIComponent(id) + '/test', { method: 'POST', body: '{}' });
       toast('上游连通性测试通过');
+    } else if (action === 'clearcooldown') {
+      await api('/admin/api/accounts/' + encodeURIComponent(id) + '/clear-cooldown', { method: 'POST', body: '{}' });
+      toast('冷却已解除');
     } else if (action === 'checkip') {
       const result = await api('/admin/api/proxies/probe', { method: 'POST', body: JSON.stringify({ accountId: id }) });
       const probe = result.result || {};

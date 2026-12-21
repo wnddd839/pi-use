@@ -91,10 +91,12 @@ type Account struct {
 	UpdatedAt            time.Time `json:"updatedAt"`
 	LastUsedAt           time.Time `json:"lastUsedAt,omitempty"`
 
-	UpstreamCooldownUntil  time.Time `json:"upstreamCooldownUntil,omitempty"`
-	UpstreamCooldownReason string    `json:"upstreamCooldownReason,omitempty"`
-	QuotaCooldownUntil     time.Time `json:"quotaCooldownUntil,omitempty"`
-	QuotaCooldownReason    string    `json:"quotaCooldownReason,omitempty"`
+	UpstreamCooldownUntil     time.Time `json:"upstreamCooldownUntil,omitempty"`
+	UpstreamCooldownReason    string    `json:"upstreamCooldownReason,omitempty"`
+	UpstreamCooldownCategory  string    `json:"upstreamCooldownCategory,omitempty"`
+	UpstreamCooldownEstimated bool      `json:"upstreamCooldownEstimated,omitzero"`
+	QuotaCooldownUntil        time.Time `json:"quotaCooldownUntil,omitempty"`
+	QuotaCooldownReason       string    `json:"quotaCooldownReason,omitempty"`
 
 	// Legacy derived fields are retained for older state files and admin/API
 	// compatibility. Selection logic uses the independent slots above.
@@ -109,6 +111,10 @@ type Account struct {
 	// in JSON, exports, or fast-path AccountSnapshot credential fields. It is
 	// exposed only after the rotated grant has been atomically persisted.
 	pendingRotation *pendingCredentialGrant
+
+	// Runtime scheduling telemetry (never persisted to disk).
+	inFlight            int
+	consecutiveFailures int
 }
 
 // AccountSnapshot is a deep copy safe to use without holding pool locks.
@@ -239,10 +245,10 @@ func OpenWithClock(path string, sessionTTL time.Duration, now func() time.Time) 
 }
 
 func migrateLegacyCooldown(account *Account) {
-	if account == nil || account.CooldownUntil.IsZero() {
+	if account == nil {
 		return
 	}
-	if account.UpstreamCooldownUntil.IsZero() && account.QuotaCooldownUntil.IsZero() {
+	if !account.CooldownUntil.IsZero() && account.UpstreamCooldownUntil.IsZero() && account.QuotaCooldownUntil.IsZero() {
 		if account.CooldownSource == "quota" {
 			account.QuotaCooldownUntil = account.CooldownUntil
 			account.QuotaCooldownReason = account.CooldownReason
@@ -251,6 +257,21 @@ func migrateLegacyCooldown(account *Account) {
 			account.UpstreamCooldownReason = account.CooldownReason
 		}
 	}
+	if account.UpstreamCooldownUntil.IsZero() || account.UpstreamCooldownCategory != "" {
+		return
+	}
+	reason := strings.ToLower(account.UpstreamCooldownReason)
+	if strings.Contains(reason, "http 429") || strings.Contains(reason, "(quota") || strings.HasPrefix(reason, "upstream quota error") {
+		account.UpstreamCooldownCategory = "quota"
+		account.UpstreamCooldownEstimated = strings.HasSuffix(reason, "[backoff]") || strings.HasSuffix(reason, "[cached-quota]") || strings.HasSuffix(reason, "(quota, verified available)")
+	}
+}
+
+func (account *Account) clearUpstreamCooldown() {
+	account.UpstreamCooldownUntil = time.Time{}
+	account.UpstreamCooldownReason = ""
+	account.UpstreamCooldownCategory = ""
+	account.UpstreamCooldownEstimated = false
 }
 
 func randomUUID() (string, error) {
@@ -537,8 +558,8 @@ func (p *Pool) upsertOAuthLocked(completion oauth.Completion, targetID, prospect
 	staged.TokenExpiresAt = completion.Token.ExpiresAt
 	// A successful sign-in is proof of fresh credentials: upstream/auth
 	// cooldowns from the previous token set must not keep the account parked.
-	staged.UpstreamCooldownUntil = time.Time{}
-	staged.UpstreamCooldownReason = ""
+	staged.clearUpstreamCooldown()
+	staged.consecutiveFailures = 0
 	staged.CredentialGeneration = p.nextCredentialGenerationLocked()
 	if completion.Proxy != "" && !egress.IsMaskedProxy(completion.Proxy) {
 		staged.Proxy = completion.Proxy
@@ -828,13 +849,13 @@ func selectable(account *Account, now time.Time) bool {
 }
 
 func quotaEmpty(account *Account, now time.Time) bool {
-	if account.Quota == nil || account.Quota.ComputeRemainingPercent() > 0 {
+	if account.Quota == nil || !account.Quota.IsExhausted() {
 		return false
 	}
-	// Snapshots refresh only manually, so a snapshot whose windows have
-	// reset since it was fetched is stale and must not deprioritize the
-	// account.
-	if reset, ok := account.Quota.EarliestActiveReset(account.Quota.FetchedAt); ok && !reset.After(now) {
+	// Snapshots refresh only manually or on 429 calibration, so a snapshot
+	// whose blocking window has reset since it was fetched is stale and must
+	// not deprioritize the account.
+	if reset, ok := account.Quota.BlockingReset(account.Quota.FetchedAt); ok && !reset.After(now) {
 		return false
 	}
 	return true
@@ -911,6 +932,17 @@ func (p *Pool) AcquireWith(sessionKey string, sel Selection) (AccountSnapshot, e
 }
 
 func (p *Pool) AcquireUntried(sessionKey string, sel Selection, tried map[string]bool) (AccountSnapshot, error) {
+	snapshot, _, err := p.acquire(sessionKey, sel, tried, false)
+	return snapshot, err
+}
+
+// AcquireInFlight selects an eligible untried account, tracks an active
+// in-flight request against it, and returns an idempotent release callback.
+func (p *Pool) AcquireInFlight(sessionKey string, sel Selection, tried map[string]bool) (AccountSnapshot, func(), error) {
+	return p.acquire(sessionKey, sel, tried, true)
+}
+
+func (p *Pool) acquire(sessionKey string, sel Selection, tried map[string]bool, trackInFlight bool) (AccountSnapshot, func(), error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
@@ -922,7 +954,7 @@ func (p *Pool) AcquireUntried(sessionKey string, sel Selection, tried map[string
 		if pin, ok := p.sessions[sessionKey]; ok {
 			if !pin.ExpiresAt.After(now) || tried[pin.AccountID] {
 				delete(p.sessions, sessionKey)
-			} else if account := p.accounts[pin.AccountID]; selectable(account, now) && sel.allows(account.ID) {
+			} else if account := p.accounts[pin.AccountID]; selectable(account, now) && !quotaEmpty(account, now) && sel.allows(account.ID) {
 				chosen = account
 			} else {
 				delete(p.sessions, sessionKey)
@@ -932,13 +964,20 @@ func (p *Pool) AcquireUntried(sessionKey string, sel Selection, tried map[string
 	if chosen == nil {
 		candidates := p.candidatesLocked(sel, now, tried)
 		if len(candidates) == 0 {
-			return AccountSnapshot{}, ErrNoAvailableAccounts
+			return AccountSnapshot{}, nil, ErrNoAvailableAccounts
 		}
 		fillFirst := sel.Strategy == StrategyFillFirst
 		sort.SliceStable(candidates, func(i, j int) bool {
 			iEmpty, jEmpty := quotaEmpty(candidates[i], now), quotaEmpty(candidates[j], now)
 			if iEmpty != jEmpty {
 				return !iEmpty
+			}
+			iFails, jFails := candidates[i].consecutiveFailures, candidates[j].consecutiveFailures
+			if (iFails == 0) != (jFails == 0) {
+				return iFails == 0
+			}
+			if iFails != jFails {
+				return iFails < jFails
 			}
 			if fillFirst {
 				if sel.Accounts != nil {
@@ -948,6 +987,9 @@ func (p *Pool) AcquireUntried(sessionKey string, sel Selection, tried map[string
 					return candidates[i].CreatedAt.Before(candidates[j].CreatedAt)
 				}
 				return candidates[i].ID < candidates[j].ID
+			}
+			if candidates[i].inFlight != candidates[j].inFlight {
+				return candidates[i].inFlight < candidates[j].inFlight
 			}
 			iLast, jLast := candidates[i].LastUsedAt, candidates[j].LastUsedAt
 			if !iLast.Equal(jLast) {
@@ -966,13 +1008,35 @@ func (p *Pool) AcquireUntried(sessionKey string, sel Selection, tried map[string
 	chosen.Stats.Requests++
 	chosen.LastUsedAt = now
 	chosen.Stats.LastUsedAt = now
+	var release func()
+	if trackInFlight {
+		chosen.inFlight++
+		chosenID := chosen.ID
+		release = sync.OnceFunc(func() {
+			p.mu.Lock()
+			if account, ok := p.accounts[chosenID]; ok && account.inFlight > 0 {
+				account.inFlight--
+			}
+			p.mu.Unlock()
+		})
+	} else {
+		release = func() {}
+	}
 	if sessionKey != "" {
 		if _, exists := p.sessions[sessionKey]; !exists && len(p.sessions) >= maxSessionPins {
 			p.evictOneSessionLocked()
 		}
 		p.sessions[sessionKey] = SessionPin{AccountID: chosen.ID, ExpiresAt: now.Add(p.sessionTTL)}
 	}
-	return copyAccount(chosen), nil
+	return copyAccount(chosen), release, nil
+}
+
+func (p *Pool) unpinAccountLocked(accountID string) {
+	for key, pin := range p.sessions {
+		if pin.AccountID == accountID {
+			delete(p.sessions, key)
+		}
+	}
 }
 
 // UnpinSession removes affinity, optionally only for the failing account.
@@ -1027,6 +1091,18 @@ func (p *Pool) RecordSuccess(id string, latency time.Duration) {
 	account.Stats.Successes++
 	account.Stats.LastError = ""
 	account.Stats.LastLatencyMS = latency.Milliseconds()
+	account.consecutiveFailures = 0
+}
+
+// ConsecutiveFailures returns how many consecutive non-client failures this
+// account has suffered since its last successful upstream call.
+func (p *Pool) ConsecutiveFailures(id string) int {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if account, ok := p.accounts[id]; ok {
+		return account.consecutiveFailures
+	}
+	return 0
 }
 
 var (
@@ -1094,12 +1170,17 @@ func (p *Pool) RecordFailure(id, category string, status int, latency time.Durat
 	switch category {
 	case "auth":
 		account.Stats.AuthFailures++
+		account.consecutiveFailures++
 	case "quota":
 		account.Stats.QuotaFailures++
+		account.consecutiveFailures++
 	case "transient":
 		account.Stats.TransientFailures++
+		account.consecutiveFailures++
 	case "client":
 		account.Stats.ClientFailures++
+	default:
+		account.consecutiveFailures++
 	}
 }
 
@@ -1141,9 +1222,78 @@ func (p *Pool) SetCooldown(id, source string, until time.Time, reason string) er
 		}
 		account.UpstreamCooldownUntil = until
 		account.UpstreamCooldownReason = reason
+		account.UpstreamCooldownCategory = source
+		account.UpstreamCooldownEstimated = false
 	}
+	p.unpinAccountLocked(id)
 	syncLegacyCooldown(account)
 	account.UpdatedAt = now
+	return p.saveLocked()
+}
+
+// SetUpstreamCooldown records an upstream failure cooldown with its failure
+// category and whether the duration is a local fallback guess (which later
+// web-quota calibration may refine).
+func (p *Pool) SetUpstreamCooldown(id, category string, until time.Time, reason string, estimated bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account, ok := p.accounts[id]
+	if !ok {
+		return os.ErrNotExist
+	}
+	now := p.now()
+	if !until.After(now) {
+		return nil
+	}
+	reason = sanitizeAccountDiagnostic(account, reason, 240)
+	if account.UpstreamCooldownUntil.After(until) && (!account.UpstreamCooldownEstimated || estimated) {
+		return nil
+	}
+	account.UpstreamCooldownUntil = until
+	account.UpstreamCooldownReason = reason
+	account.UpstreamCooldownCategory = category
+	account.UpstreamCooldownEstimated = estimated
+	p.unpinAccountLocked(id)
+	syncLegacyCooldown(account)
+	account.UpdatedAt = now
+	return p.saveLocked()
+}
+
+// ClearCooldown manually clears both upstream and quota cooldowns and resets
+// the account's consecutive failure streak.
+func (p *Pool) ClearCooldown(id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account, ok := p.accounts[id]
+	if !ok {
+		return os.ErrNotExist
+	}
+	account.clearUpstreamCooldown()
+	account.QuotaCooldownUntil = time.Time{}
+	account.QuotaCooldownReason = ""
+	account.consecutiveFailures = 0
+	syncLegacyCooldown(account)
+	account.UpdatedAt = p.now()
+	return p.saveLocked()
+}
+
+// ClearNonQuotaCooldown clears an upstream auth/account/transient cooldown
+// after a live connectivity check succeeds, without disturbing active quota
+// cooldowns.
+func (p *Pool) ClearNonQuotaCooldown(id string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account, ok := p.accounts[id]
+	if !ok {
+		return os.ErrNotExist
+	}
+	account.consecutiveFailures = 0
+	if account.UpstreamCooldownUntil.IsZero() || account.UpstreamCooldownCategory == "quota" {
+		return nil
+	}
+	account.clearUpstreamCooldown()
+	syncLegacyCooldown(account)
+	account.UpdatedAt = p.now()
 	return p.saveLocked()
 }
 
@@ -1151,15 +1301,14 @@ func (p *Pool) updateQuotaLocked(account *Account, snapshot quota.Snapshot) {
 	snapshot.RemainingPercent = snapshot.ComputeRemainingPercent()
 	account.Quota = cloneQuota(&snapshot)
 	now := p.now()
-	if !snapshot.Allowed || snapshot.LimitReached {
-		until, ok := snapshot.EarliestActiveReset(now)
+	if snapshot.IsExhausted() {
+		until, ok := snapshot.BlockingReset(now)
 		if !ok {
 			until = now.Add(10 * time.Minute)
 		}
-		if !account.QuotaCooldownUntil.After(until) {
-			account.QuotaCooldownUntil = until
-			account.QuotaCooldownReason = "ChatGPT web quota exhausted"
-		}
+		account.QuotaCooldownUntil = until
+		account.QuotaCooldownReason = "ChatGPT web quota exhausted"
+		p.unpinAccountLocked(account.ID)
 	} else {
 		account.QuotaCooldownUntil = time.Time{}
 		account.QuotaCooldownReason = ""
@@ -1196,6 +1345,116 @@ func (p *Pool) UpdateQuotaIfVersion(id string, expectedVersion uint64, snapshot 
 	staged := *account
 	p.updateQuotaLocked(&staged, snapshot)
 	return p.saveAccountLocked(&staged)
+}
+
+// CalibrateQuotaIfVersion stores a freshly fetched web-quota snapshot and
+// refines an estimated 429 fallback cooldown using authoritative window data:
+//   - When the snapshot confirms exhaustion, any guessed quota fallback is
+//     replaced by the exact blocking window reset in QuotaCooldownUntil.
+//   - When the snapshot shows remaining quota and the active cooldown was only
+//     an estimated 429 guess, manual refresh clears it and automatic 429
+//     calibration caps it to a short 30-second guard.
+//
+// Non-quota upstream failures (auth, account, transient) are never cleared.
+func (p *Pool) CalibrateQuotaIfVersion(id string, expectedVersion uint64, snapshot quota.Snapshot, manual bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account, ok := p.accounts[id]
+	if !ok {
+		return os.ErrNotExist
+	}
+	if account.WebTokenVersion != expectedVersion {
+		return ErrWebTokenChanged
+	}
+	staged := *account
+	p.updateQuotaLocked(&staged, snapshot)
+	now := p.now()
+	if staged.UpstreamCooldownCategory == "quota" && staged.UpstreamCooldownEstimated {
+		if snapshot.IsExhausted() {
+			staged.clearUpstreamCooldown()
+		} else if manual {
+			staged.clearUpstreamCooldown()
+			staged.consecutiveFailures = 0
+		} else if capUntil := now.Add(30 * time.Second); staged.UpstreamCooldownUntil.After(capUntil) {
+			staged.UpstreamCooldownUntil = capUntil
+			staged.UpstreamCooldownReason = "upstream HTTP 429 (quota, verified available)"
+		}
+		syncLegacyCooldown(&staged)
+	}
+	return p.saveAccountLocked(&staged)
+}
+
+func mergeLiveWindow(previous, update *quota.RateWindow, now time.Time) *quota.RateWindow {
+	if previous != nil && !previous.ResetAt.IsZero() && !previous.ResetAt.After(now) {
+		previous = nil
+	}
+	if update == nil {
+		return previous
+	}
+	merged := *update
+	if previous != nil && (merged.LimitWindowSeconds == 0 || previous.LimitWindowSeconds == 0 || merged.LimitWindowSeconds == previous.LimitWindowSeconds) {
+		if merged.LimitWindowSeconds == 0 {
+			merged.LimitWindowSeconds = previous.LimitWindowSeconds
+		}
+		if merged.UsedPercentMissing {
+			merged.UsedPercent = previous.UsedPercent
+		}
+		if merged.ResetAt.IsZero() {
+			merged.ResetAt, merged.ResetAfterSeconds = previous.ResetAt, previous.ResetAfterSeconds
+		}
+	}
+	merged.UsedPercentMissing = false
+	return &merged
+}
+
+func validLiveWindow(window *quota.RateWindow, now time.Time) bool {
+	return window != nil && window.UsedPercent >= 0 && window.UsedPercent <= 100 &&
+		(window.ResetAt.IsZero() || window.ResetAt.After(now))
+}
+
+// MergeLiveRateLimits folds live primary/secondary window telemetry observed
+// on upstream HTTP headers or SSE rate_limits.updated events into the
+// account's quota snapshot and updates quota cooldown immediately if a window
+// reaches 100%.
+func (p *Pool) MergeLiveRateLimits(id string, primary, secondary *quota.RateWindow, now time.Time) {
+	if !validLiveWindow(primary, now) {
+		primary = nil
+	}
+	if !validLiveWindow(secondary, now) {
+		secondary = nil
+	}
+	if primary == nil && secondary == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account, ok := p.accounts[id]
+	if !ok {
+		return
+	}
+	var snap quota.Snapshot
+	if account.Quota != nil {
+		snap = *cloneQuota(account.Quota)
+	} else {
+		snap.Allowed = true
+	}
+	snap.PrimaryWindow = mergeLiveWindow(snap.PrimaryWindow, primary, now)
+	snap.SecondaryWindow = mergeLiveWindow(snap.SecondaryWindow, secondary, now)
+	exhausted := (snap.PrimaryWindow != nil && snap.PrimaryWindow.UsedPercent >= 100) ||
+		(snap.SecondaryWindow != nil && snap.SecondaryWindow.UsedPercent >= 100)
+	snap.LimitReached = exhausted
+	snap.Allowed = !exhausted
+	snap.FetchedAt = now
+
+	wasExhausted := !account.QuotaCooldownUntil.IsZero() && account.QuotaCooldownUntil.After(now)
+	p.updateQuotaLocked(account, snap)
+	if exhausted && account.UpstreamCooldownCategory == "quota" && account.UpstreamCooldownEstimated {
+		account.clearUpstreamCooldown()
+		syncLegacyCooldown(account)
+	}
+	if exhausted || wasExhausted {
+		_ = p.saveLocked()
+	}
 }
 
 // ErrWebTokenChanged means the web credential was edited while a renewal

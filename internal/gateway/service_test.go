@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"pi-codex/internal/oauth"
 	"pi-codex/internal/pool"
+	"pi-codex/internal/quota"
 	"pi-codex/internal/upstream"
 )
 
@@ -766,5 +768,405 @@ func TestResponsesRejectsJSONNullAsNonObject(t *testing.T) {
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("null request reached upstream %d times", hits.Load())
+	}
+}
+
+func TestQuota429AutoCalibratesCooldownViaWebQuota(t *testing.T) {
+	service, accounts, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer primary" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":"usage_limit_reached","message":"quota exhausted"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, finalSSE(simpleResponse("resp_backup", "recovered")))
+	})
+	t.Cleanup(service.Close)
+
+	primary := addGatewayAccount(t, accounts, "primary@example.com", "primary")
+	backup := addGatewayAccount(t, accounts, "backup@example.com", "backup")
+	if err := accounts.Patch(primary, pool.PatchFields{WebSessionToken: new("web-token")}); err != nil {
+		t.Fatal(err)
+	}
+
+	realReset := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	var calibrated atomic.Int32
+	service.RefreshQuota = func(ctx context.Context, accountID string) error {
+		calibrated.Add(1)
+		return accounts.CalibrateQuotaIfVersion(accountID, 1, quota.Snapshot{
+			Allowed:         false,
+			LimitReached:    true,
+			FetchedAt:       time.Now(),
+			PrimaryWindow:   &quota.RateWindow{UsedPercent: 30, ResetAt: time.Now().Add(2 * time.Hour)},
+			SecondaryWindow: &quota.RateWindow{UsedPercent: 100, ResetAt: realReset},
+		}, false)
+	}
+
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(t.Context(), recorder, ProxyInput{
+		Body:      []byte(`{"model":"gpt-5","input":"hello"}`),
+		Selection: pool.Selection{Accounts: []string{primary, backup}, Strategy: pool.StrategyFillFirst},
+	})
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "recovered") {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	service.Close()
+
+	if calibrated.Load() != 1 {
+		t.Fatalf("background quota calibration count = %d, want 1", calibrated.Load())
+	}
+	acc, _ := accounts.Get(primary)
+	if acc.CooldownSource != "quota" || !acc.CooldownUntil.Equal(realReset) {
+		t.Fatalf("calibrated cooldown = source=%q until=%v, want quota/%v", acc.CooldownSource, acc.CooldownUntil, realReset)
+	}
+}
+
+func TestQuotaBackoffEscalatesWithoutServerHint(t *testing.T) {
+	var clockNano atomic.Int64
+	base := time.Now().UTC().Truncate(time.Second)
+	clockNano.Store(base.UnixNano())
+	clock := func() time.Time { return time.Unix(0, clockNano.Load()).UTC() }
+
+	var mode atomic.Int32 // 0=usage_limit 429, 1=ok, 2=generic 429
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load() {
+		case 1:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, finalSSE(simpleResponse("resp_ok", "ok")))
+		case 2:
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"slow down"}}`)
+		default:
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":"usage_limit_reached"}}`)
+		}
+	}))
+	defer server.Close()
+
+	accounts, err := pool.OpenWithClock(t.TempDir()+"/state.json", time.Hour, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = accounts.Close() }()
+	id := addGatewayAccount(t, accounts, "backoff@example.com", "tok")
+
+	service := NewService(accounts, upstream.NewClient(server.URL), nil, 2, time.Minute)
+	service.KeepAliveInterval = 0
+	service.MaxCooldownWait = 0
+	service.now = clock
+	defer service.Close()
+
+	runReq := func() int {
+		rec := httptest.NewRecorder()
+		service.ProxyResponses(t.Context(), rec, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hi"}`)})
+		return rec.Code
+	}
+
+	// 1st usage_limit_reached without hint -> 10m
+	if code := runReq(); code != http.StatusTooManyRequests {
+		t.Fatalf("1st status=%d", code)
+	}
+	acc, _ := accounts.Get(id)
+	if got := acc.UpstreamCooldownUntil.Sub(clock()); got != 10*time.Minute {
+		t.Fatalf("1st usage limit backoff = %v, want 10m", got)
+	}
+
+	// Advance past 10m; 2nd consecutive usage_limit_reached -> 30m
+	clockNano.Store(clock().Add(11 * time.Minute).UnixNano())
+	if code := runReq(); code != http.StatusTooManyRequests {
+		t.Fatalf("2nd status=%d", code)
+	}
+	acc, _ = accounts.Get(id)
+	if got := acc.UpstreamCooldownUntil.Sub(clock()); got != 30*time.Minute {
+		t.Fatalf("2nd usage limit backoff = %v, want 30m", got)
+	}
+
+	// Advance past 30m; 1 success resets consecutive streak
+	clockNano.Store(clock().Add(31 * time.Minute).UnixNano())
+	mode.Store(1)
+	if code := runReq(); code != http.StatusOK {
+		t.Fatalf("recovery status=%d", code)
+	}
+
+	// Generic 429 (not explicit usage limit) without hint starts at 1m
+	mode.Store(2)
+	if code := runReq(); code != http.StatusTooManyRequests {
+		t.Fatalf("generic 429 status=%d", code)
+	}
+	acc, _ = accounts.Get(id)
+	if got := acc.UpstreamCooldownUntil.Sub(clock()); got != time.Minute {
+		t.Fatalf("generic 429 backoff = %v, want 1m", got)
+	}
+}
+
+func TestShortPoolCooldownWaitsAndSucceeds(t *testing.T) {
+	var hits atomic.Int32
+	service, accounts, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			w.Header().Set("Retry-After-Ms", "90")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"brief burst"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, finalSSE(simpleResponse("resp_waited", "after-wait")))
+	})
+	defer service.Close()
+	service.KeepAliveInterval = 20 * time.Millisecond
+	service.MaxCooldownWait = 2 * time.Second
+	addGatewayAccount(t, accounts, "solo@example.com", "solo")
+
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(t.Context(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello","stream":true}`)})
+	body := recorder.Body.String()
+	if recorder.Code != http.StatusOK || hits.Load() != 2 || !strings.Contains(body, ": keep-alive") || !strings.Contains(body, "after-wait") {
+		t.Fatalf("short wait failed: status=%d hits=%d body=%s", recorder.Code, hits.Load(), body)
+	}
+
+	// Verify transient 503 with short Retry-After still respects RetryBudget=1.
+	var transientHits atomic.Int32
+	transientSvc, transientPool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		transientHits.Add(1)
+		w.Header().Set("Retry-After-Ms", "50")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	defer transientSvc.Close()
+	transientSvc.RetryBudget = 1
+	transientSvc.MaxCooldownWait = 2 * time.Second
+	addGatewayAccount(t, transientPool, "t@example.com", "t")
+	rec := httptest.NewRecorder()
+	transientSvc.ProxyResponses(t.Context(), rec, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello"}`)})
+	if rec.Code != http.StatusServiceUnavailable || transientHits.Load() != 1 {
+		t.Fatalf("short Retry-After bypassed RetryBudget: status=%d hits=%d", rec.Code, transientHits.Load())
+	}
+}
+
+func TestLiveRateLimitEventAndEmptyDonePrelude(t *testing.T) {
+	reset7d := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+
+	t.Run("rate_limits.updated updates pool cooldown", func(t *testing.T) {
+		service, accounts, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "event: rate_limits.updated\ndata: {\"type\":\"rate_limits.updated\",\"rate_limits\":{\"primary\":{\"used_percent\":40,\"window_minutes\":300,\"resets_at\":%d},\"secondary\":{\"used_percent\":100,\"window_minutes\":10080,\"resets_at\":%d}}}\n\n",
+				time.Now().Add(2*time.Hour).Unix(), reset7d.Unix())
+			_, _ = io.WriteString(w, finalSSE(simpleResponse("resp_live", "ok")))
+		})
+		defer service.Close()
+		id := addGatewayAccount(t, accounts, "live@example.com", "live")
+		recorder := httptest.NewRecorder()
+		service.ProxyResponses(t.Context(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hi","stream":true}`)})
+		if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "resp_live") {
+			t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+		}
+		acc, _ := accounts.Get(id)
+		if acc.CooldownSource != "quota" || !acc.CooldownUntil.Equal(reset7d) {
+			t.Fatalf("live rate_limits.updated cooldown = source=%q until=%v, want quota/%v", acc.CooldownSource, acc.CooldownUntil, reset7d)
+		}
+	})
+
+	t.Run("empty done and keepalive stay in prelude before failover", func(t *testing.T) {
+		const emptyPrelude = "event: keepalive\ndata: {}\n\n" +
+			"data: {\"type\":\"response.reasoning.delta\",\"delta\":\"\"}\n\n" +
+			"data: {\"type\":\"response.content_part.done\",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n" +
+			"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]}}\n\n"
+		service, accounts, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			if r.Header.Get("Authorization") == "Bearer primary" {
+				_, _ = io.WriteString(w, emptyPrelude+failedSSE("usage_limit_reached", "quota exhausted"))
+				return
+			}
+			_, _ = io.WriteString(w, finalSSE(simpleResponse("resp_ok", "recovered")))
+		})
+		defer service.Close()
+		primary := addGatewayAccount(t, accounts, "p@example.com", "primary")
+		backup := addGatewayAccount(t, accounts, "b@example.com", "backup")
+		recorder := httptest.NewRecorder()
+		service.ProxyResponses(t.Context(), recorder, ProxyInput{
+			Body:      []byte(`{"model":"gpt-5","input":"hi","stream":true}`),
+			Selection: pool.Selection{Accounts: []string{primary, backup}, Strategy: pool.StrategyFillFirst},
+		})
+		body := recorder.Body.String()
+		if recorder.Code != http.StatusOK || !strings.Contains(body, "recovered") || strings.Contains(body, "quota exhausted") {
+			t.Fatalf("empty prelude prevented failover: status=%d body=%s", recorder.Code, body)
+		}
+	})
+}
+
+func TestNonSSEFailoverBeforeOutput(test *testing.T) {
+	for _, sample := range []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+	}{
+		{"stalled JSON", http.StatusOK, "application/json", ""},
+		{"stalled HTML", http.StatusOK, "text/html", ""},
+		{"stalled HTTP error", http.StatusBadGateway, "application/json", ""},
+		{"stalled quota", http.StatusTooManyRequests, "application/json", ""},
+		{"nested quota", http.StatusOK, "application/json", `{"type":"response.failed","response":{"error":{"code":"usage_limit_reached"}}}`},
+	} {
+		test.Run(sample.name, func(test *testing.T) {
+			var hits atomic.Int32
+			service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+				hits.Add(1)
+				if request.Header.Get("Authorization") == "Bearer primary" {
+					writer.Header().Set("Content-Type", sample.contentType)
+					writer.Header().Set("Retry-After", "42")
+					writer.WriteHeader(sample.status)
+					if sample.body != "" {
+						_, _ = io.WriteString(writer, sample.body)
+						return
+					}
+					writer.(http.Flusher).Flush()
+					select {
+					case <-request.Context().Done():
+					case <-time.After(3 * time.Second):
+					}
+					return
+				}
+				writer.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_backup", "recovered")))
+			})
+			defer service.Close()
+			service.KeepAliveInterval = 20 * time.Millisecond
+			service.UpstreamIdleTimeout = 100 * time.Millisecond
+			quotaFailure := sample.status == http.StatusTooManyRequests || sample.body != ""
+			if quotaFailure {
+				service.RetryBudget = 1
+			}
+			primary := addGatewayAccount(test, accounts, "primary@example.com", "primary")
+			backup := addGatewayAccount(test, accounts, "backup@example.com", "backup")
+			ctx, cancel := context.WithTimeout(test.Context(), time.Second)
+			defer cancel()
+			recorder := httptest.NewRecorder()
+			service.ProxyResponses(ctx, recorder, ProxyInput{
+				Body:      []byte(`{"model":"gpt-5","input":"hi","stream":true}`),
+				Selection: pool.Selection{Accounts: []string{primary, backup}, Strategy: pool.StrategyFillFirst},
+			})
+			if hits.Load() != 2 || !strings.Contains(recorder.Body.String(), "recovered") {
+				test.Fatalf("failed to switch accounts: hits=%d status=%d ctx=%v", hits.Load(), recorder.Code, ctx.Err())
+			}
+			if quotaFailure {
+				account, _ := accounts.Get(primary)
+				delay := time.Until(account.UpstreamCooldownUntil)
+				if account.Stats.QuotaFailures != 1 || delay < 40*time.Second || delay > 42*time.Second {
+					test.Fatalf("quota failures=%d cooldown=%v, want 1 and Retry-After 42s", account.Stats.QuotaFailures, delay)
+				}
+			}
+		})
+	}
+}
+
+func TestInvalidLivePercentDoesNotBreakPoolWrites(test *testing.T) {
+	service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(writer, "event: rate_limits.updated\ndata: {\"primary\":{\"used_percent\":\"NaN\"}}\n\n"+finalSSE(simpleResponse("resp_ok", "ok")))
+	})
+	defer service.Close()
+	primary := addGatewayAccount(test, accounts, "primary@example.com", "primary")
+	backup := addGatewayAccount(test, accounts, "backup@example.com", "backup")
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(test.Context(), recorder, ProxyInput{
+		Body:      []byte(`{"model":"gpt-5","input":"hi"}`),
+		Selection: pool.Selection{Accounts: []string{primary}},
+	})
+	if !strings.Contains(recorder.Body.String(), "resp_ok") {
+		test.Fatalf("unexpected response: %s", recorder.Body.String())
+	}
+	if err := accounts.Patch(backup, pool.PatchFields{Label: new("updated")}); err != nil {
+		test.Fatalf("invalid telemetry blocked another account's write: %v", err)
+	}
+}
+
+func TestResetOnlyUpdateDoesNotReviveExpiredUsage(test *testing.T) {
+	service, accounts, _ := newGatewayHarness(test, func(http.ResponseWriter, *http.Request) {})
+	defer service.Close()
+	id := addGatewayAccount(test, accounts, "live@example.com", "live")
+	now := time.Now()
+	accounts.MergeLiveRateLimits(id, &quota.RateWindow{UsedPercent: 100, ResetAt: now.Add(time.Minute)}, nil, now)
+	service.now = func() time.Time { return now.Add(2 * time.Minute) }
+	service.applyRateLimitUpdate(id, &upstream.RateLimitUpdate{Primary: &upstream.RateLimitWindow{ResetAt: now.Add(4 * time.Hour)}})
+	account, _ := accounts.Get(id)
+	if account.Quota.IsExhausted() || account.CooldownUntil.After(service.now()) {
+		test.Fatalf("reset-only update revived 100%% usage until %v", account.CooldownUntil)
+	}
+}
+
+func TestPartialLiveEventsMergeAcrossResponseModes(test *testing.T) {
+	for _, mode := range []string{"responses", "chat", "aggregate"} {
+		test.Run(mode, func(test *testing.T) {
+			reset := time.Now().UTC().Add(4 * time.Hour).Truncate(time.Second)
+			service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+				writer.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(writer, "event: rate_limits.updated\ndata: {\"primary\":{\"used_percent\":100}}\n\n"+
+					"event: rate_limits.updated\ndata: {\"primary\":{\"reset_at\":%d}}\n\n"+
+					"event: rate_limits.updated\ndata: {\"secondary\":{\"used_percent\":20,\"resets_in_seconds\":345600}}\n\n", reset.Unix())
+				_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_ok", "ok")))
+			})
+			defer service.Close()
+			id := addGatewayAccount(test, accounts, "live@example.com", "live")
+			recorder := httptest.NewRecorder()
+			if mode == "chat" {
+				service.ProxyChatCompletions(test.Context(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"stream":true}`)})
+			} else {
+				service.ProxyResponses(test.Context(), recorder, ProxyInput{Body: fmt.Appendf(nil, `{"model":"gpt-5","input":"hi","stream":%t}`, mode != "aggregate")})
+			}
+			account, _ := accounts.Get(id)
+			if recorder.Code != http.StatusOK || account.Stats.Successes != 1 || !account.CooldownUntil.Equal(reset) || account.Quota == nil || account.Quota.SecondaryWindow == nil || account.Quota.SecondaryWindow.UsedPercent != 20 {
+				test.Fatalf("partial updates lost: status=%d cooldown=%v quota=%+v", recorder.Code, account.CooldownUntil, account.Quota)
+			}
+		})
+	}
+}
+
+func TestPerAccountProxyErrorDoesNotConsumeRetryBudget(t *testing.T) {
+	// A local TCP listener that immediately closes connections causes SOCKS5
+	// handshake to fail immediately with an "egress:" proxy error.
+	deadProxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = deadProxy.Close() })
+	go func() {
+		for {
+			conn, err := deadProxy.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	service, accounts, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, finalSSE(simpleResponse("resp_direct", "recovered")))
+	})
+	defer service.Close()
+	service.RetryBudget = 1
+
+	broken1 := addGatewayAccount(t, accounts, "broken1@example.com", "b1")
+	broken2 := addGatewayAccount(t, accounts, "broken2@example.com", "b2")
+	healthy := addGatewayAccount(t, accounts, "healthy@example.com", "ok")
+	proxyURL := "socks5://" + deadProxy.Addr().String()
+	for _, id := range []string{broken1, broken2} {
+		if err := accounts.Patch(id, pool.PatchFields{Proxy: new(proxyURL)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recorder := httptest.NewRecorder()
+	service.ProxyResponses(t.Context(), recorder, ProxyInput{
+		Body:      []byte(`{"model":"gpt-5","input":"hello"}`),
+		Selection: pool.Selection{Accounts: []string{broken1, broken2, healthy}, Strategy: pool.StrategyFillFirst},
+	})
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "recovered") {
+		t.Fatalf("dead per-account proxies exhausted RetryBudget: status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	for _, id := range []string{broken1, broken2} {
+		acc, _ := accounts.Get(id)
+		if !acc.UpstreamCooldownUntil.After(time.Now()) {
+			t.Fatalf("broken proxy account %s was not cooled", id)
+		}
 	}
 }

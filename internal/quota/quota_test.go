@@ -223,3 +223,80 @@ func TestParseWebTokenInputBearerCurlAndExpiry(t *testing.T) {
 		t.Fatalf("unexpected curl parse: %+v", fromCurl)
 	}
 }
+
+func TestBlockingResetNeverBorrowsHealthyWindow(test *testing.T) {
+	now := time.Now()
+	for _, reset := range []time.Time{{}, now.Add(-time.Minute)} {
+		snapshot := Snapshot{
+			LimitReached:    true,
+			PrimaryWindow:   &RateWindow{UsedPercent: 100, ResetAt: reset},
+			SecondaryWindow: &RateWindow{UsedPercent: 20, ResetAt: now.Add(96 * time.Hour)},
+		}
+		if got, ok := snapshot.BlockingReset(now); ok {
+			test.Errorf("full window reset=%v borrowed healthy reset %v", reset, got)
+		}
+	}
+}
+
+func TestBlockingResetUsesExhaustedWindowOverShorterHealthyWindow(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	reset10m := now.Add(10 * time.Minute)
+	reset2h := now.Add(2 * time.Hour)
+	reset96h := now.Add(96 * time.Hour)
+
+	// 5h window still has 80% left (resets in 2h), while 7d window is at 100%
+	// (resets in 96h). The blocking reset must be 96h, not 2h.
+	weeklyFull := Snapshot{
+		Allowed:         false,
+		LimitReached:    true,
+		PrimaryWindow:   &RateWindow{UsedPercent: 20, LimitWindowSeconds: 18000, ResetAt: reset2h},
+		SecondaryWindow: &RateWindow{UsedPercent: 100, LimitWindowSeconds: 604800, ResetAt: reset96h},
+	}
+	if !weeklyFull.IsExhausted() {
+		t.Fatal("weekly-full snapshot must report exhausted")
+	}
+	if got, ok := weeklyFull.BlockingReset(now); !ok || !got.Equal(reset96h) {
+		t.Fatalf("BlockingReset = %v/%v, want 7d reset %v", got, ok, reset96h)
+	}
+
+	// 5h window is exhausted (2h), while an unrelated additional rate limit has
+	// an unexhausted window resetting in 10m. Blocking reset must stay at 2h.
+	withAdditional := Snapshot{
+		Allowed:       false,
+		LimitReached:  true,
+		PrimaryWindow: &RateWindow{UsedPercent: 100, LimitWindowSeconds: 18000, ResetAt: reset2h},
+		AdditionalRateLimits: []AdditionalRateLimit{{
+			Name:          "spark",
+			Allowed:       true,
+			LimitReached:  false,
+			PrimaryWindow: &RateWindow{UsedPercent: 10, ResetAt: reset10m},
+		}},
+	}
+	if got, ok := withAdditional.BlockingReset(now); !ok || !got.Equal(reset2h) {
+		t.Fatalf("BlockingReset with healthy additional limit = %v/%v, want %v", got, ok, reset2h)
+	}
+
+	// Both 5h and 7d windows exhausted: must wait for the later reset (96h).
+	bothFull := Snapshot{
+		Allowed:         false,
+		LimitReached:    true,
+		PrimaryWindow:   &RateWindow{UsedPercent: 100, ResetAt: reset2h},
+		SecondaryWindow: &RateWindow{UsedPercent: 100, ResetAt: reset96h},
+	}
+	if got, ok := bothFull.BlockingReset(now); !ok || !got.Equal(reset96h) {
+		t.Fatalf("BlockingReset when both full = %v/%v, want latest %v", got, ok, reset96h)
+	}
+
+	// Even when Allowed is still true, UsedPercent >= 100 counts as exhausted.
+	fullByPercent := Snapshot{
+		Allowed:         true,
+		LimitReached:    false,
+		SecondaryWindow: &RateWindow{UsedPercent: 100, ResetAt: reset96h},
+	}
+	if !fullByPercent.IsExhausted() {
+		t.Fatal("100% secondary window must report exhausted")
+	}
+	if got, ok := fullByPercent.BlockingReset(now); !ok || !got.Equal(reset96h) {
+		t.Fatalf("BlockingReset by percent = %v/%v, want %v", got, ok, reset96h)
+	}
+}

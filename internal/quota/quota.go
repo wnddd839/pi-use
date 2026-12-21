@@ -219,6 +219,7 @@ func stringValue(m map[string]any, keys ...string) string {
 // RateWindow is one ChatGPT usage accounting window.
 type RateWindow struct {
 	UsedPercent        float64   `json:"used_percent"`
+	UsedPercentMissing bool      `json:"-"`
 	LimitWindowSeconds int64     `json:"limit_window_seconds"`
 	ResetAfterSeconds  int64     `json:"reset_after_seconds"`
 	ResetAt            time.Time `json:"reset_at"`
@@ -436,6 +437,18 @@ func (s Snapshot) MarshalJSON() ([]byte, error) {
 	return json.Marshal(alias(s))
 }
 
+// IsExhausted reports whether any quota gate or main accounting window is
+// exhausted.
+func (s Snapshot) IsExhausted() bool {
+	if !s.Allowed || s.LimitReached {
+		return true
+	}
+	if s.PrimaryWindow != nil && s.PrimaryWindow.UsedPercent >= 100 {
+		return true
+	}
+	return s.SecondaryWindow != nil && s.SecondaryWindow.UsedPercent >= 100
+}
+
 // ComputeRemainingPercent implements the specified 0..100 remaining rule.
 func (s Snapshot) ComputeRemainingPercent() float64 {
 	if !s.Allowed || s.LimitReached {
@@ -456,6 +469,63 @@ func (s Snapshot) ComputeRemainingPercent() float64 {
 		return 100
 	}
 	return remaining
+}
+
+// BlockingReset returns the reset instant that must pass before an exhausted
+// snapshot can recover. Exhausted windows (used_percent >= 100) take
+// precedence using the latest future reset so a full 7d window is never
+// shortened by an unexhausted 5h window or an unrelated additional limit.
+func (s Snapshot) BlockingReset(now time.Time) (time.Time, bool) {
+	var blocking time.Time
+	hasFullWindow := false
+	considerLatest := func(window *RateWindow) {
+		if window == nil || window.UsedPercent < 100 {
+			return
+		}
+		hasFullWindow = true
+		if window.ResetAt.After(now) && window.ResetAt.After(blocking) {
+			blocking = window.ResetAt
+		}
+	}
+	considerLatest(s.PrimaryWindow)
+	considerLatest(s.SecondaryWindow)
+	if hasFullWindow {
+		return blocking, !blocking.IsZero()
+	}
+	for _, extra := range s.AdditionalRateLimits {
+		considerLatest(extra.PrimaryWindow)
+		considerLatest(extra.SecondaryWindow)
+	}
+	if hasFullWindow {
+		return blocking, !blocking.IsZero()
+	}
+	if s.Allowed && !s.LimitReached {
+		return time.Time{}, false
+	}
+	var earliest time.Time
+	considerEarliest := func(window *RateWindow) {
+		if window == nil || window.ResetAt.IsZero() || !window.ResetAt.After(now) {
+			return
+		}
+		if earliest.IsZero() || window.ResetAt.Before(earliest) {
+			earliest = window.ResetAt
+		}
+	}
+	considerEarliest(s.PrimaryWindow)
+	considerEarliest(s.SecondaryWindow)
+	if !earliest.IsZero() {
+		return earliest, true
+	}
+	for _, extra := range s.AdditionalRateLimits {
+		if !extra.Allowed || extra.LimitReached {
+			considerEarliest(extra.PrimaryWindow)
+			considerEarliest(extra.SecondaryWindow)
+		}
+	}
+	if !earliest.IsZero() {
+		return earliest, true
+	}
+	return s.EarliestActiveReset(now)
 }
 
 // EarliestActiveReset returns the earliest future reset in the primary or

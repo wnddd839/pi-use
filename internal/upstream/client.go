@@ -18,6 +18,7 @@ import (
 const UserAgent = "pi-codex/0.1.0"
 
 const modelsRequestTimeout = 15 * time.Second
+const maxErrorBodyTimeout = 15 * time.Second
 
 // ValidateAffinityID bounds session affinity identifiers before they are used
 // in map keys or outbound HTTP headers. Printable ASCII keeps CR/LF/header
@@ -53,11 +54,12 @@ func NewClient(baseURL string) *Client {
 
 // Request is one upstream call using one account credential and egress.
 type Request struct {
-	AccessToken     string
-	Proxy           string
-	SessionID       string
-	ClientRequestID string
-	Payload         []byte
+	AccessToken      string
+	Proxy            string
+	SessionID        string
+	ClientRequestID  string
+	Payload          []byte
+	ErrorBodyTimeout time.Duration
 }
 
 func (c *Client) transportFor(proxyURL string) (*http.Transport, error) {
@@ -131,17 +133,44 @@ func (c *Client) Responses(ctx context.Context, input Request) (*http.Response, 
 	}
 	response, err := (&http.Client{Transport: transport, CheckRedirect: egress.RejectRedirect}).Do(request)
 	if err != nil {
-		return nil, TransportError(err)
+		return nil, TransportErrorFor(err, input.Proxy != "")
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, 4<<20))
-		_ = response.Body.Close()
-		if readErr != nil {
-			return nil, TransportError(readErr)
+	failed := response.StatusCode < 200 || response.StatusCode >= 300
+	contentType := strings.ToLower(response.Header.Get("Content-Type"))
+	html := strings.Contains(contentType, "text/html")
+	if !failed && !html && !strings.Contains(contentType, "application/json") {
+		return response, nil
+	}
+	body, readErr := readErrorBody(response.Body, input.ErrorBodyTimeout)
+	if readErr != nil {
+		if ctx.Err() != nil {
+			return nil, TransportError(ctx.Err())
 		}
+		if response.StatusCode == http.StatusTooManyRequests {
+			return nil, ClassifyHTTP(response.StatusCode, nil, response.Header)
+		}
+		return nil, TransportErrorFor(readErr, input.Proxy != "")
+	}
+	if failed {
 		return nil, ClassifyHTTP(response.StatusCode, body, response.Header)
 	}
-	return response, nil
+	if html || IsHTMLResponse(response.Header, body) {
+		return nil, ClassifyHTTP(http.StatusForbidden, body, response.Header)
+	}
+	return nil, inBandError("error", body, response.Header)
+}
+
+func readErrorBody(body io.ReadCloser, timeout time.Duration) ([]byte, error) {
+	if timeout <= 0 || timeout > maxErrorBodyTimeout {
+		timeout = maxErrorBodyTimeout
+	}
+	timer := time.AfterFunc(timeout, func() { _ = body.Close() })
+	data, err := io.ReadAll(io.LimitReader(body, 4<<20))
+	if !timer.Stop() {
+		return nil, context.DeadlineExceeded
+	}
+	_ = body.Close()
+	return data, err
 }
 
 // Models performs GET /models and returns the verbatim response body.

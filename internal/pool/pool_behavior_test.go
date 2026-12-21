@@ -2,6 +2,7 @@ package pool
 
 import (
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -249,5 +250,307 @@ func TestFailureMessagesRedactStoredCredentials(t *testing.T) {
 	}
 	if !strings.Contains(account.Stats.LastError, "[redacted]") || !strings.Contains(account.Stats.LastError, "user:***@example.com") {
 		t.Fatalf("failure message was not redacted as expected: %q", account.Stats.LastError)
+	}
+}
+
+func TestHealthAwareSelectionAndInFlightBalancing(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	clock := now
+	p, err := OpenWithClock(filepath.Join(t.TempDir(), "state.json"), time.Hour, func() time.Time { return clock })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	firstID := addTestAccount(t, p, "first@example.com", clock.Add(time.Hour))
+	clock = clock.Add(time.Second)
+	secondID := addTestAccount(t, p, "second@example.com", clock.Add(time.Hour))
+
+	// Degrading firstID must demote it below healthy secondID even under fill_first.
+	p.RecordFailure(firstID, "transient", 503, 10*time.Millisecond, "503")
+	if got := p.ConsecutiveFailures(firstID); got != 1 {
+		t.Fatalf("ConsecutiveFailures = %d, want 1", got)
+	}
+	picked, release, err := p.AcquireInFlight("", Selection{Strategy: StrategyFillFirst}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if picked.ID != secondID {
+		t.Fatalf("degraded account picked ahead of healthy account: got %q, want %q", picked.ID, secondID)
+	}
+
+	// Recording a success clears the degraded streak and restores fill_first order.
+	p.RecordSuccess(firstID, 5*time.Millisecond)
+	if got := p.ConsecutiveFailures(firstID); got != 0 {
+		t.Fatalf("ConsecutiveFailures after success = %d, want 0", got)
+	}
+	picked, release, err = p.AcquireInFlight("", Selection{Strategy: StrategyFillFirst}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if picked.ID != firstID {
+		t.Fatalf("recovered account did not resume fill_first order: got %q, want %q", picked.ID, firstID)
+	}
+
+	// Under round_robin, holding an in-flight lease on one account routes
+	// concurrent requests to the idle account first.
+	firstLease, releaseFirst, err := p.AcquireInFlight("", Selection{Strategy: StrategyRoundRobin}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondLease, releaseSecond, err := p.AcquireInFlight("", Selection{Strategy: StrategyRoundRobin}, nil)
+	if err != nil {
+		releaseFirst()
+		t.Fatal(err)
+	}
+	if firstLease.ID == secondLease.ID {
+		releaseFirst()
+		releaseSecond()
+		t.Fatalf("in-flight load was not balanced: both picked %q", firstLease.ID)
+	}
+	// Release secondLease while keeping firstLease busy: next acquire must pick secondLease's account.
+	releaseSecond()
+	thirdLease, releaseThird, err := p.AcquireInFlight("", Selection{Strategy: StrategyRoundRobin}, nil)
+	if err != nil {
+		releaseFirst()
+		t.Fatal(err)
+	}
+	releaseFirst()
+	releaseThird()
+	if thirdLease.ID != secondLease.ID {
+		t.Fatalf("idle account not preferred over busy account: got %q, want %q", thirdLease.ID, secondLease.ID)
+	}
+
+	// Session pinned to firstID must automatically unpin when firstID's quota
+	// snapshot becomes exhausted (quotaEmpty), moving straight to secondID.
+	pinned, releasePinned, err := p.AcquireInFlight("sticky-session", Selection{Strategy: StrategyFillFirst}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releasePinned()
+	if pinned.ID != firstID {
+		t.Fatalf("expected pin on firstID, got %q", pinned.ID)
+	}
+	if err := p.UpdateQuota(firstID, quota.Snapshot{
+		Allowed:         false,
+		LimitReached:    true,
+		FetchedAt:       clock,
+		PrimaryWindow:   &quota.RateWindow{UsedPercent: 20, ResetAt: clock.Add(2 * time.Hour)},
+		SecondaryWindow: &quota.RateWindow{UsedPercent: 100, ResetAt: clock.Add(72 * time.Hour)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	moved, releaseMoved, err := p.AcquireInFlight("sticky-session", Selection{Strategy: StrategyFillFirst}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseMoved()
+	if moved.ID != secondID {
+		t.Fatalf("exhausted pinned account was not unpinned: got %q, want %q", moved.ID, secondID)
+	}
+}
+
+func TestCalibrateQuotaRefinesEstimatedCooldownAndClearCooldown(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	p, err := OpenWithClock(filepath.Join(t.TempDir(), "state.json"), time.Hour, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	id1 := addTestAccount(t, p, "cal1@example.com", now.Add(time.Hour))
+	id2 := addTestAccount(t, p, "cal2@example.com", now.Add(time.Hour))
+
+	// Estimated 10m 429 fallback is replaced by exact 4h exhausted window reset.
+	if err := p.SetUpstreamCooldown(id1, "quota", now.Add(10*time.Minute), "HTTP 429 [backoff]", true); err != nil {
+		t.Fatal(err)
+	}
+	exactReset := now.Add(4 * time.Hour)
+	if err := p.CalibrateQuotaIfVersion(id1, 0, quota.Snapshot{
+		Allowed:       false,
+		LimitReached:  true,
+		FetchedAt:     now,
+		PrimaryWindow: &quota.RateWindow{UsedPercent: 100, ResetAt: exactReset},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	acc1, _ := p.Get(id1)
+	if acc1.CooldownSource != "quota" || !acc1.CooldownUntil.Equal(exactReset) || !acc1.UpstreamCooldownUntil.IsZero() {
+		t.Fatalf("calibrated exhausted cooldown = source=%q until=%v upstream=%v, want quota/%v/zero", acc1.CooldownSource, acc1.CooldownUntil, acc1.UpstreamCooldownUntil, exactReset)
+	}
+
+	// Estimated 10m 429 fallback when web quota reports healthy:
+	// auto calibration caps to 30s; manual refresh clears completely.
+	if err := p.SetUpstreamCooldown(id2, "quota", now.Add(10*time.Minute), "HTTP 429 [backoff]", true); err != nil {
+		t.Fatal(err)
+	}
+	healthy := quota.Snapshot{
+		Allowed:       true,
+		LimitReached:  false,
+		FetchedAt:     now,
+		PrimaryWindow: &quota.RateWindow{UsedPercent: 15, ResetAt: now.Add(4 * time.Hour)},
+	}
+	if err := p.CalibrateQuotaIfVersion(id2, 0, healthy, false); err != nil {
+		t.Fatal(err)
+	}
+	acc2, _ := p.Get(id2)
+	if !acc2.UpstreamCooldownUntil.Equal(now.Add(30 * time.Second)) {
+		t.Fatalf("auto calibration healthy cap = %v, want %v", acc2.UpstreamCooldownUntil, now.Add(30*time.Second))
+	}
+	if err := p.CalibrateQuotaIfVersion(id2, 0, healthy, true); err != nil {
+		t.Fatal(err)
+	}
+	acc2, _ = p.Get(id2)
+	if !acc2.CooldownUntil.IsZero() {
+		t.Fatalf("manual healthy calibration did not clear estimated quota cooldown: %v", acc2.CooldownUntil)
+	}
+
+	// ClearNonQuotaCooldown clears transient/auth/account cooldowns, never quota.
+	if err := p.SetUpstreamCooldown(id2, "transient", now.Add(5*time.Minute), "HTTP 503", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.CalibrateQuotaIfVersion(id2, 0, healthy, true); err != nil {
+		t.Fatal(err)
+	}
+	acc2, _ = p.Get(id2)
+	if acc2.UpstreamCooldownUntil.IsZero() {
+		t.Fatal("manual quota calibration must not clear transient cooldown")
+	}
+	if err := p.ClearNonQuotaCooldown(id2); err != nil {
+		t.Fatal(err)
+	}
+	acc2, _ = p.Get(id2)
+	if !acc2.UpstreamCooldownUntil.IsZero() {
+		t.Fatalf("ClearNonQuotaCooldown did not clear transient cooldown: %v", acc2.UpstreamCooldownUntil)
+	}
+
+	// Quota cooldown survives ClearNonQuotaCooldown, but ClearCooldown clears everything.
+	if err := p.SetUpstreamCooldown(id1, "quota", now.Add(15*time.Minute), "HTTP 429", false); err != nil {
+		t.Fatal(err)
+	}
+	p.RecordFailure(id1, "quota", 429, 0, "429")
+	if err := p.ClearNonQuotaCooldown(id1); err != nil {
+		t.Fatal(err)
+	}
+	acc1, _ = p.Get(id1)
+	if acc1.UpstreamCooldownUntil.IsZero() {
+		t.Fatal("ClearNonQuotaCooldown must preserve quota cooldown")
+	}
+	if err := p.ClearCooldown(id1); err != nil {
+		t.Fatal(err)
+	}
+	acc1, _ = p.Get(id1)
+	if !acc1.CooldownUntil.IsZero() || !acc1.UpstreamCooldownUntil.IsZero() || !acc1.QuotaCooldownUntil.IsZero() || p.ConsecutiveFailures(id1) != 0 {
+		t.Fatalf("ClearCooldown did not clear all slots: %+v failures=%d", acc1, p.ConsecutiveFailures(id1))
+	}
+}
+
+func TestUpstreamCooldownSurvivesRestartAndProbe(test *testing.T) {
+	for _, sample := range []struct {
+		category  string
+		estimated bool
+	}{
+		{"quota", false}, {"quota", true}, {"transient", false},
+	} {
+		accounts := openTestPool(test)
+		id := addTestAccount(test, accounts, "probe@example.com", time.Now().Add(time.Hour))
+		if err := accounts.SetUpstreamCooldown(id, sample.category, time.Now().Add(time.Hour), "upstream failure", sample.estimated); err != nil {
+			test.Fatal(err)
+		}
+		if err := accounts.Close(); err != nil {
+			test.Fatal(err)
+		}
+		reopened, err := Open(accounts.Path())
+		if err != nil {
+			test.Fatal(err)
+		}
+		test.Cleanup(func() { _ = reopened.Close() })
+		if err := reopened.ClearNonQuotaCooldown(id); err != nil {
+			test.Fatal(err)
+		}
+		_, err = reopened.Acquire("")
+		if sample.category == "quota" && !errors.Is(err, ErrNoAvailableAccounts) || sample.category == "transient" && err != nil {
+			test.Errorf("after probe: category=%s estimated=%v acquire=%v", sample.category, sample.estimated, err)
+		}
+		if err := reopened.CalibrateQuotaIfVersion(id, 0, quota.Snapshot{Allowed: true}, true); err != nil {
+			test.Fatal(err)
+		}
+		account, _ := reopened.Get(id)
+		if blocked := !account.CooldownUntil.IsZero(); blocked != (sample.category == "quota" && !sample.estimated) {
+			test.Errorf("after calibration: category=%s estimated=%v blocked=%v", sample.category, sample.estimated, blocked)
+		}
+	}
+}
+
+func TestLegacyQuotaCooldownSurvivesProbe(test *testing.T) {
+	accounts := openTestPool(test)
+	id := addTestAccount(test, accounts, "legacy@example.com", time.Now().Add(time.Hour))
+	accounts.accounts[id].UpstreamCooldownUntil = time.Now().Add(time.Hour)
+	accounts.accounts[id].UpstreamCooldownReason = "upstream HTTP 429 (quota, retry-after)"
+	if err := accounts.Close(); err != nil {
+		test.Fatal(err)
+	}
+	reopened, err := Open(accounts.Path())
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	if err := reopened.ClearNonQuotaCooldown(id); err != nil {
+		test.Fatal(err)
+	}
+	if _, err := reopened.Acquire(""); !errors.Is(err, ErrNoAvailableAccounts) {
+		test.Fatalf("legacy quota cooldown lost: %v", err)
+	}
+}
+
+func TestPartialLiveUpdateDiscardsExpiredWindow(test *testing.T) {
+	now := time.Now().UTC()
+	accounts, err := OpenWithClock(filepath.Join(test.TempDir(), "pool.json"), time.Hour, func() time.Time { return now })
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer func() { _ = accounts.Close() }()
+	id := addTestAccount(test, accounts, "single@example.com", now.Add(time.Hour))
+	accounts.MergeLiveRateLimits(id, &quota.RateWindow{UsedPercent: 100, ResetAt: now.Add(time.Minute)}, nil, now)
+	now = now.Add(2 * time.Minute)
+	if _, err := accounts.Acquire(""); err != nil {
+		test.Fatal(err)
+	}
+	accounts.MergeLiveRateLimits(id, nil, &quota.RateWindow{UsedPercent: 20, ResetAt: now.Add(96 * time.Hour)}, now)
+	account, _ := accounts.Get(id)
+	if _, err := accounts.Acquire(""); err != nil || account.Quota.RemainingPercent != 80 {
+		test.Fatalf("expired window revived: acquire=%v cooldown=%v remaining=%v", err, account.CooldownUntil, account.Quota.RemainingPercent)
+	}
+	accounts.MergeLiveRateLimits(id, nil, &quota.RateWindow{UsedPercent: 100}, now)
+	account, _ = accounts.Get(id)
+	if !account.CooldownUntil.Equal(now.Add(96 * time.Hour)) {
+		test.Fatalf("used-only update dropped active reset: %v", account.CooldownUntil)
+	}
+}
+
+func TestMergeLiveRateLimitsTriggersCooldownAtFullWindow(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	p, err := OpenWithClock(filepath.Join(t.TempDir(), "state.json"), time.Hour, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	id := addTestAccount(t, p, "live@example.com", now.Add(time.Hour))
+	if err := p.SetUpstreamCooldown(id, "quota", now.Add(10*time.Minute), "HTTP 429 [backoff]", true); err != nil {
+		t.Fatal(err)
+	}
+	reset5h := now.Add(3 * time.Hour)
+	reset7d := now.Add(96 * time.Hour)
+	p.MergeLiveRateLimits(id,
+		&quota.RateWindow{UsedPercent: 30, LimitWindowSeconds: 18000, ResetAt: reset5h},
+		&quota.RateWindow{UsedPercent: 100, LimitWindowSeconds: 604800, ResetAt: reset7d},
+		now,
+	)
+	acc, _ := p.Get(id)
+	if acc.CooldownSource != "quota" || !acc.CooldownUntil.Equal(reset7d) || !acc.UpstreamCooldownUntil.IsZero() {
+		t.Fatalf("live rate limit merge produced source=%q until=%v upstream=%v, want quota/%v/zero", acc.CooldownSource, acc.CooldownUntil, acc.UpstreamCooldownUntil, reset7d)
 	}
 }
