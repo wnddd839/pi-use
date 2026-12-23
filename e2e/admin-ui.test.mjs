@@ -320,6 +320,70 @@ test('webTokenStatus reports auto-renewal when a login cookie is bound', async (
   assert.equal(missing.state, 'missing');
 });
 
+function rotationPage() {
+  const ui = browser();
+  ui.include('function esc(', 'function safeUrl(');
+  ui.include('function accountIsCooling(', 'function sidebarHTML(');
+  ui.include('function fmtNum(', 'function renderOverview(');
+  ui.include('function filteredAccounts(', 'function toggleMoreMenu(');
+  ui.run(`state.accounts = [
+    { id: "idle", enabled: true, quota: { primary_window: {used_percent: 100, reset_at: "2001-01-01T00:00:00Z"} } },
+    { id: "limited", enabled: true, label: "Primary", stats: {lastError: "<script>"},
+      rotation: {rounds: 2, switches: 3, completed: 10, inputTokens: 200, outputTokens: 100,
+        days: Array.from({length: 7}, (_, index) => ({date: "2026-12-1" + index, rounds: index >= 5 ? 1 : 0, switches: 3, completed: 10}))},
+      quota: {primary_window: {used_percent: 30}, secondary_window: {used_percent: 80}} },
+    { id: "disabled", enabled: false, quota: {primary_window: {used_percent: 90}} }
+  ]`);
+  return ui;
+}
+
+test('rotation summary separates limits and switches and excludes disabled or stale quota', () => {
+  const ui = rotationPage();
+  ui.run('state.filter.sort = "rounds-desc"; renderAccounts()');
+  assert.equal(ui.node('poolRounds').textContent, '2 份');
+  assert.equal(ui.node('poolLimitedAccounts').textContent, '涉及 1 个账号');
+  assert.equal(ui.node('poolSwitches').textContent, '故障切号 3 次');
+  assert.equal(ui.node('poolAvg5h').textContent, '70%');
+  assert.equal(ui.node('poolAvg7d').textContent, '20%');
+  assert.equal(ui.run('filteredAccounts()[0].id'), 'limited');
+  assert.equal(ui.run('state.accounts[0].id'), 'idle');
+  assert.equal(ui.run('state.filter.sort = "5h-asc"; filteredAccounts().at(-1).id'), 'idle');
+  assert.equal(ui.run('extractQuotaWindows({ primary_window: {} }).win5h'), null);
+  for (const view of ['cards', 'table']) {
+    ui.run(`state.filter.view = "${view}"; renderAccounts()`);
+    assert.match(ui.node('accounts').innerHTML, /近 7 天 · 5h 额度 2 份/);
+  }
+});
+
+test('rotation details update on refresh, escape diagnostics and close on removal', () => {
+  const ui = rotationPage();
+  ui.run('openRotation("limited")');
+  assert.equal(ui.node('rotationDrawer').classList.contains('open'), true);
+  assert.equal(ui.node('rotationSub').textContent, 'Primary');
+  const detail = ui.node('rotationBody').innerHTML;
+  assert.equal((detail.match(/class="rotation-day[ "]/g) || []).length, 7);
+  assert.match(detail, /5 小时额度消耗<\/span><strong>2 份/);
+  assert.match(detail, /今天用完<\/span><strong>1 份/);
+  assert.doesNotMatch(detail, /命中次数|429 轮数/);
+  assert.match(detail, /200 \/ 100 tokens/);
+  assert.match(detail, /&lt;script&gt;/);
+  assert.doesNotMatch(detail, /<script>/);
+  ui.run('state.accounts[1].rotation.completed = 42; renderAccounts()');
+  assert.match(ui.node('rotationBody').innerHTML, /42 次/);
+  ui.run('state.accounts = []; renderAccounts()');
+  assert.equal(ui.node('rotationDrawer').classList.contains('open'), false);
+  assert.equal(ui.node('rotationBody').innerHTML, '');
+});
+
+test('expired cooldown waits for automatic verification before showing ready', () => {
+  const ui = browser({});
+  ui.include('function accountIsCooling(', 'function webTokenStatus(');
+  ui.run('state.accounts = [{ enabled: true, cooldownSource: "quota", cooldownUntil: "2020-01-01T00:00:00Z" }]');
+  assert.equal(ui.run('accountIsCooling(state.accounts[0])'), true);
+  assert.equal(ui.run('cooldownLabel(state.accounts[0])'), '等待自动验证');
+  assert.equal(ui.run('accountIsCooling({ enabled: true, cooldownUntil: "0001-01-01T00:00:00Z" })'), false);
+});
+
 test('clearcooldown action posts to clear-cooldown endpoint and buttons exist in both views', async () => {
   const requests = [];
   const toasts = [];

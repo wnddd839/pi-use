@@ -1158,6 +1158,17 @@ code, pre, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-
   color: var(--fg-3);
 }
 .acct-foot strong { color: var(--fg); font-weight: 500; }
+.rotation-link { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.rotation-summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.rotation-summary strong { display: block; font: 500 22px var(--font-mono); margin-top: 5px; }
+.rotation-summary span, .rotation-note { color: var(--fg-3); font-size: 11px; line-height: 1.6; }
+.rotation-days { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; align-items: end; }
+.rotation-day { display: grid; gap: 5px; text-align: center; font: 11px var(--font-mono); color: var(--fg-3); }
+.rotation-day strong { color: var(--fg); font-weight: 500; }
+.rotation-day i { display: block; border-radius: 2px; background: var(--warn); min-height: 2px; }
+.rotation-day.empty i { background: var(--border-strong); }
+.rotation-day:last-child { color: var(--fg); }
+#rotationBody > * { flex-shrink: 0; }
 
 /* Tables */
 .table-wrap {
@@ -1867,9 +1878,9 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
 
           <p class="scope-note">口径：先通过官方 SIWC 完成登录入池，再复用浏览器已登录态顺手复制 chatgpt.com/api/auth/session JSON（或官网设置页抓包 cURL）即可查询 5 小时与 7 天独立额度，全程不走 Codex 授权。</p>
 
-          <div class="metric-strip cols-3">
+          <div class="metric-strip">
             <div class="metric-cell">
-              <div class="metric-label"><span>5 小时 / 7 天平均剩余</span><span class="mono" id="poolMeasuredMeta">0 个已测</span></div>
+              <div class="metric-label"><span>启用账号平均剩余</span><span class="mono" id="poolMeasuredMeta"></span></div>
               <div class="pool-avg-pair">
                 <div>
                   <div class="ov-win-head"><span class="muted" style="font-size:11px">5 小时</span><strong id="poolAvg5h">—</strong></div>
@@ -1885,6 +1896,11 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
               <div class="metric-label"><span>健康分布</span><span class="mono" id="poolHealthNums">就绪 0 · 冷却 0</span></div>
               <div id="poolHealthBar" class="health-bar"></div>
               <div class="metric-foot" id="poolHealthHint">尚未添加账号</div>
+            </div>
+            <div class="metric-cell">
+              <div class="metric-label">近 7 天 · 5 小时额度消耗（估算）</div>
+              <div class="metric-val-row"><span class="metric-val md" id="poolRounds">0 份</span><span class="metric-sub" id="poolLimitedAccounts"></span></div>
+              <div class="metric-foot" id="poolSwitches"></div>
             </div>
             <div class="metric-cell">
               <div class="metric-label"><span>网页额度 Token 与出口</span></div>
@@ -1913,6 +1929,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
               <div class="toolbar-group">
                 <select id="accountSort" class="select" style="width:auto" aria-label="排序方式" onchange="state.filter.sort=this.value;renderAccounts()">
                   <option value="default">默认排序</option>
+                  <option value="rounds-desc">近 7 天 5 小时额度消耗：高 → 低</option>
                   <option value="5h-desc">5 小时剩余：高 → 低</option>
                   <option value="7d-desc">7 天剩余：高 → 低</option>
                   <option value="5h-asc">5 小时剩余：低 → 高</option>
@@ -2366,6 +2383,23 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
 </div>
 
 <!-- ==================== 右侧滑出抽屉：编辑账户 & 额度凭据 ==================== -->
+<div id="rotationDrawer" class="overlay drawer-right" onclick="if(event.target===this)closeRotation()">
+  <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="rotationTitle">
+    <div class="dialog-head">
+      <div style="min-width:0;overflow-wrap:anywhere">
+        <h3 id="rotationTitle">账号统计</h3>
+        <p class="dialog-sub" id="rotationSub"></p>
+      </div>
+      <button type="button" id="rotationClose" class="btn icon-only" aria-label="关闭统计" onclick="closeRotation()">✕</button>
+    </div>
+    <div class="dialog-body" id="rotationBody"></div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" onclick="refreshAll(true)">刷新统计</button>
+      <button type="button" class="btn primary" onclick="closeRotation()">关闭</button>
+    </div>
+  </div>
+</div>
+
 <div id="drawer" class="overlay drawer-right" onclick="if(event.target===this)closeDrawer()">
   <div class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
     <div class="dialog-head">
@@ -2534,6 +2568,7 @@ const state = {
   webBindAccountId: '',
   webBindSubmitting: false,
   openMenuId: null,
+  rotationId: null,
   themePickerOpen: false,
   snippetTab: 'codex',
   filter: { q: '', status: 'all', sort: 'default', view: 'cards' },
@@ -2639,7 +2674,11 @@ function setAuthError(message) {
   $('authError').textContent = message;
   $('authError').classList.toggle('hidden', !message);
 }
-function showAuth() { $('auth').classList.remove('hidden'); $('app').classList.add('hidden'); }
+function showAuth() {
+  if (state.rotationId) closeRotation();
+  $('auth').classList.remove('hidden');
+  $('app').classList.add('hidden');
+}
 function showApp() {
   setAuthError('');
   clearError();
@@ -2731,7 +2770,10 @@ function selectTab(tab, pushHash = true) {
 function openMobileMenu() { $('mobileBackdrop').classList.add('open'); }
 function closeMobileMenu() { $('mobileBackdrop').classList.remove('open'); }
 
-function accountIsCooling(a) { return !!(a.cooldownUntil && new Date(a.cooldownUntil) > new Date()); }
+function accountIsCooling(a) { return !!a.cooldownSource || !!(a.cooldownUntil && new Date(a.cooldownUntil) > new Date()); }
+function cooldownLabel(a) {
+  return a.enabled && a.cooldownSource && new Date(a.cooldownUntil) <= new Date() ? '等待自动验证' : (a.cooldownSource || 'cooldown');
+}
 function webTokenStatus(a) {
   if (a && a.hasWebSessionCookie) {
     let text = '自动续期';
@@ -2902,8 +2944,8 @@ function quotaToneColor(pct) {
   return 'var(--ok)';
 }
 function normalizeQuotaWindow(w, fallbackLabel, fallbackShort, fetchedAt) {
-  if (!w) return null;
-  const used = Math.max(0, Math.min(100, Math.round(Number(w.used_percent ?? 0))));
+  if (!w || w.used_percent == null || !Number.isFinite(Number(w.used_percent))) return null;
+  const used = Math.max(0, Math.min(100, Math.round(Number(w.used_percent))));
   const remaining = Math.max(0, Math.min(100, 100 - used));
   const secs = Number(w.limit_window_seconds || 0);
   let label = fallbackLabel;
@@ -3124,12 +3166,15 @@ function filteredAccounts() {
     return true;
   });
   const sortMode = state.filter.sort;
+  if (sortMode === 'rounds-desc') {
+    list.sort((first, second) => (second.rotation?.rounds || 0) - (first.rotation?.rounds || 0));
+  }
   if (sortMode === '5h-desc' || sortMode === '5h-asc' || sortMode === '7d-desc' || sortMode === '7d-asc') {
     const is5h = sortMode.startsWith('5h');
     const isDesc = sortMode.endsWith('desc');
     const score = a => {
       const { win5h, win7d } = extractQuotaWindows(a.quota);
-      const win = is5h ? win5h : win7d;
+      const win = currentQuotaWindow(is5h ? win5h : win7d);
       if (!win) return isDesc ? -1 : 999;
       return win.remaining;
     };
@@ -3234,6 +3279,71 @@ function quotaCardHtml(a) {
   '</div>';
 }
 
+function currentQuotaWindow(win) {
+  if (!win || !Number.isFinite(win.remaining)) return null;
+  if (win.resetAt && !String(win.resetAt).startsWith('0001-') && !(new Date(win.resetAt).getTime() > Date.now())) return null;
+  return win;
+}
+function rotationLink(account) {
+  const rounds = account.rotation?.rounds || 0;
+  return '<button type="button" class="link-btn rotation-link' + (rounds ? ' warn' : '') +
+    '" data-id="' + esc(account.id) + '" onclick="openRotation(this.dataset.id)">近 7 天 · 5h 额度 ' + fmtNum(rounds) + ' 份 › 统计</button>';
+}
+function openRotation(id) {
+  state.rotationId = id;
+  renderRotation();
+  if (state.rotationId) $('rotationClose').focus();
+}
+function closeRotation() {
+  state.rotationId = null;
+  $('rotationDrawer').classList.remove('open');
+  $('rotationSub').textContent = '';
+  $('rotationBody').innerHTML = '';
+}
+function renderRotation() {
+  const account = state.accounts.find(item => item.id === state.rotationId);
+  if (!account) return closeRotation();
+  const rotation = account.rotation || {};
+  const stats = account.stats || {};
+  const days = rotation.days || [];
+  const peak = Math.max(1, ...days.map(day => day.rounds));
+  const bars = days.map((day, index) => {
+    const title = day.date + ' · 5 小时额度用完 ' + day.rounds + ' 份 · 切出 ' + day.switches + ' 次 · 生成 ' + day.completed + ' 次';
+    return '<div class="rotation-day' + (day.rounds ? '' : ' empty') + '" title="' + esc(title) + '">' +
+      '<strong>' + fmtNum(day.rounds) + '</strong><i style="height:' + Math.round(44 * day.rounds / peak) + 'px"></i>' +
+      '<span>' + (index === days.length - 1 ? '今天' : esc(day.date.slice(5).replace('-', '/'))) + '</span></div>';
+  }).join('');
+  const { win5h, win7d } = extractQuotaWindows(account.quota);
+  const status = !account.enabled ? '已禁用' : accountIsCooling(account) ? '冷却中 · ' + cooldownLabel(account) : '就绪';
+  const rows = [
+    ['当前状态', status],
+    ['最近用完时间（近 7 天）', fmtTime(rotation.lastLimitAt)],
+    ['下次自动验证', account.enabled && accountIsCooling(account) ? fmtTime(account.cooldownUntil) : '—'],
+    ['近 7 天生成成功', fmtNum(rotation.completed) + ' 次'],
+    ['近 7 天输入 / 输出', fmtNum(rotation.inputTokens) + ' / ' + fmtNum(rotation.outputTokens) + ' tokens'],
+    ['最近调用', fmtTime(account.lastUsedAt)],
+    ['最近耗时', stats.lastLatencyMs ? fmtNum(stats.lastLatencyMs) + ' ms' : '—'],
+    ['额度更新', fmtTime(account.quota?.fetched_at)],
+    ['出口', proxyShort(account.proxy)]
+  ];
+  if (account.cooldownReason) rows.push(['冷却原因', account.cooldownReason]);
+  if (stats.lastError) rows.push(['最近错误', stats.lastError]);
+  $('rotationSub').textContent = [accountName(account), account.email, account.quota?.plan_type].filter((value, index, items) => value && items.indexOf(value) === index).join(' · ');
+  $('rotationBody').innerHTML =
+    '<div class="row-between"><strong>近 7 天</strong><span class="rotation-note">' +
+    (days.length ? esc(days[0].date) + ' 至 ' + esc(days[days.length - 1].date) : '暂无记录') + '</span></div>' +
+    '<div class="rotation-summary">' +
+      '<div><span>5 小时额度消耗</span><strong>' + fmtNum(rotation.rounds) + ' 份</strong></div>' +
+      '<div><span>今天用完</span><strong>' + fmtNum(days.at(-1)?.rounds || 0) + ' 份</strong></div>' +
+      '<div><span>实际切出次数</span><strong>' + fmtNum(rotation.switches) + '</strong></div>' +
+    '</div><div class="rotation-days" aria-label="每日用完的 5 小时额度（份）">' + bars + '</div>' +
+    '<div class="rotation-note">生成请求遇到 429 或等价限额错误，估算为用完 1 份 5 小时额度。同一冷却期只算 1 份，不计自动验证和未用完的额度。升级后按网关当地日期记录。</div>' +
+    '<div class="surface-2 quota-panel">' + renderQuotaWindowBlock('5 小时限额', currentQuotaWindow(win5h)) +
+      renderQuotaWindowBlock('7 天限额', currentQuotaWindow(win7d)) + '</div>' +
+    '<div class="kv-list">' + rows.map(([key, value]) => '<div class="kv-row"><span class="kv-k">' + esc(key) + '</span><span class="kv-v">' + esc(value) + '</span></div>').join('') + '</div>';
+  $('rotationDrawer').classList.add('open');
+}
+
 function renderPoolSummary() {
   const all = state.accounts;
   const enabled = all.filter(a => a.enabled);
@@ -3241,7 +3351,7 @@ function renderPoolSummary() {
   const cooling = enabled.filter(accountIsCooling);
   const disabled = all.filter(a => !a.enabled);
   const issues = all.filter(accountNeedsAttention);
-  const measured = all.filter(a => a.quota != null);
+  const measured = enabled.filter(a => a.quota != null);
   const withWebCredentials = all.filter(a => a.hasWebSessionCookie || a.hasWebSessionToken);
   const directCount = all.filter(a => !a.proxy).length;
 
@@ -3251,15 +3361,19 @@ function renderPoolSummary() {
   $('cntDisabled').textContent = disabled.length;
 
   $('poolHeaderSub').innerHTML = '共 <strong class="mono">' + all.length + '</strong> 个账号 · 启用 <strong class="mono">' + enabled.length + '</strong> · 就绪 <strong class="mono">' + ready.length + '</strong> · 已绑定网页额度凭据 <strong class="mono">' + withWebCredentials.length + '</strong>';
-  $('poolMeasuredMeta').textContent = measured.length + ' 个已测';
+  const total = key => all.reduce((sum, account) => sum + (account.rotation?.[key] || 0), 0);
+  $('poolRounds').textContent = fmtNum(total('rounds')) + ' 份';
+  $('poolLimitedAccounts').textContent = '涉及 ' + all.filter(account => account.rotation?.rounds > 0).length + ' 个账号';
+  $('poolSwitches').textContent = '故障切号 ' + fmtNum(total('switches')) + ' 次';
 
   const vals5h = [];
   const vals7d = [];
   for (const a of measured) {
     const { win5h, win7d } = extractQuotaWindows(a.quota);
-    if (win5h) vals5h.push(win5h.remaining);
-    if (win7d) vals7d.push(win7d.remaining);
+    if (currentQuotaWindow(win5h)) vals5h.push(win5h.remaining);
+    if (currentQuotaWindow(win7d)) vals7d.push(win7d.remaining);
   }
+  $('poolMeasuredMeta').textContent = '样本 ' + vals5h.length + ' / ' + vals7d.length;
   if (vals5h.length) {
     const avg5 = Math.round(vals5h.reduce((s, v) => s + v, 0) / vals5h.length);
     $('poolAvg5h').textContent = avg5 + '%';
@@ -3303,6 +3417,7 @@ function tableWinCell(win, emptyHtml) {
 
 function renderAccounts() {
   renderPoolSummary();
+  if (state.rotationId) renderRotation();
   const container = $('accounts');
   const visible = filteredAccounts();
 
@@ -3333,8 +3448,8 @@ function renderAccounts() {
           '<td style="white-space:nowrap">' + stBadge + '<div class="mono muted" style="font-size:10px;margin-top:3px">SIWC 过期 ' + fmtTime(a.tokenExpiresAt) + '</div></td>' +
           '<td>' + tableWinCell(win5h, empty5h) + '</td>' +
           '<td>' + tableWinCell(win7d, '<span class="muted">—</span>') + '</td>' +
-          '<td style="white-space:nowrap">' + (cooling ? '<span class="badge warn">' + esc(a.cooldownSource || 'cooldown') + '</span><div class="mono muted" style="font-size:10px;margin-top:2px">' + fmtTime(a.cooldownUntil) + '</div>' : '<span class="muted">—</span>') + '</td>' +
-          '<td class="mono" style="font-size:11px;white-space:nowrap">OK ' + (s.successes || 0) + ' / FAIL ' + (s.failures || 0) + '<div class="muted">' + fmtNum((s.inputTokens || 0) + (s.outputTokens || 0)) + ' tok</div></td>' +
+          '<td style="white-space:nowrap">' + (cooling ? '<span class="badge warn">' + esc(cooldownLabel(a)) + '</span><div class="mono muted" style="font-size:10px;margin-top:2px">' + fmtTime(a.cooldownUntil) + '</div>' : '<span class="muted">—</span>') + '</td>' +
+          '<td class="mono" style="font-size:11px;white-space:nowrap">OK ' + (s.successes || 0) + ' / FAIL ' + (s.failures || 0) + '<div class="muted">' + fmtNum((s.inputTokens || 0) + (s.outputTokens || 0)) + ' tok</div>' + rotationLink(a) + '</td>' +
           '<td class="mono" style="font-size:11px;white-space:nowrap">' + esc(proxyShort(a.proxy)) + (a.sharedProxy ? ' <span class="badge warn" style="padding:0 5px;font-size:10px">共享</span>' : '') + '</td>' +
           '<td style="text-align:right;white-space:nowrap"><div class="row-wrap" style="justify-content:flex-end;flex-wrap:nowrap;gap:5px">' +
             (cooling ? '<button type="button" class="btn xs" data-action="clearcooldown" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">解除冷却</button>' : '') +
@@ -3379,7 +3494,7 @@ function renderAccounts() {
     ) : '';
 
     const cooldownBlock = cooling
-      ? '<div class="row-between" style="gap:8px;flex-wrap:wrap"><div class="row-wrap" style="gap:6px"><span class="badge warn">冷却 · ' + esc(a.cooldownSource || 'upstream') + ' · 至 ' + fmtTime(a.cooldownUntil) + '</span>' +
+      ? '<div class="row-between" style="gap:8px;flex-wrap:wrap"><div class="row-wrap" style="gap:6px"><span class="badge warn">冷却 · ' + esc(cooldownLabel(a)) + ' · 验证时间 ' + fmtTime(a.cooldownUntil) + '</span>' +
         (a.cooldownReason ? '<span class="muted" style="font-size:11px">' + esc(a.cooldownReason) + '</span>' : '') + '</div>' +
         '<button type="button" class="btn xs" data-action="clearcooldown" data-id="' + esc(a.id) + '" onclick="handleAccountBtn(event,this)">解除冷却</button></div>'
       : '';
@@ -3405,6 +3520,7 @@ function renderAccounts() {
       '<div class="acct-foot">' +
         '<span>请求 <strong>' + (s.requests || 0) + '</strong> · OK <strong>' + (s.successes || 0) + '</strong> / FAIL <strong style="' + (s.failures ? 'color:var(--err)' : '') + '">' + (s.failures || 0) + '</strong></span>' +
         '<span>输入 <strong>' + fmtNum(s.inputTokens || 0) + '</strong> / 输出 <strong>' + fmtNum(s.outputTokens || 0) + '</strong></span>' +
+        rotationLink(a) +
       '</div>' +
     '</div>';
   }).join('') + '</div>';
@@ -4578,6 +4694,7 @@ window.addEventListener('keydown', e => {
     closeAddModal();
     closeDrawer();
     closeDiagDrawer();
+    closeRotation();
     closeUsageDrawer();
     closeMobileMenu();
   }

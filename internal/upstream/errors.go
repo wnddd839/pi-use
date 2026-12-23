@@ -288,22 +288,6 @@ func IsHTMLResponse(header http.Header, body []byte) bool {
 	return len(trimmed) > 0 && trimmed[0] == '<'
 }
 
-func parseRetryAfter(value string) time.Duration {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0
-	}
-	if delay := positiveDelay(value); delay > 0 {
-		return delay
-	}
-	if at, err := http.ParseTime(value); err == nil {
-		if delay := time.Until(at); delay > 0 {
-			return delay
-		}
-	}
-	return 0
-}
-
 func parseRetryAfterMs(value string) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -506,8 +490,12 @@ func headerCooldownHints(header http.Header, now time.Time, allowFallback bool) 
 	var delay time.Duration
 	source := ""
 
-	if ra := parseRetryAfter(header.Get("Retry-After")); ra > 0 {
-		delay = ra
+	retryAfter := strings.TrimSpace(header.Get("Retry-After"))
+	if at, err := http.ParseTime(retryAfter); err == nil && at.After(now) {
+		reset = at
+		source = "retry-after"
+	} else if seconds := positiveDelay(retryAfter); seconds > 0 {
+		delay = seconds
 		source = "retry-after"
 	}
 	if ms := parseRetryAfterMs(header.Get("Retry-After-Ms")); ms > delay {
@@ -618,28 +606,16 @@ func cooldownHints(payload any, now time.Time) (time.Time, time.Duration, string
 		switch typed := value.(type) {
 		case map[string]any:
 			exhausted, known := windowExhaustion(typed)
+			var windowReset time.Time
+			var windowDelay time.Duration
 			for key, child := range typed {
 				switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
 				case "resetat", "resetsat":
-					if at := parseResetValue(child); at.After(now) {
-						if exhausted {
-							if blockingReset.IsZero() || at.After(blockingReset) {
-								blockingReset = at
-							}
-						} else if !known && (reset.IsZero() || at.Before(reset)) {
-							reset = at
-						}
+					if at := parseResetValue(child); at.After(now) && (windowReset.IsZero() || at.Before(windowReset)) {
+						windowReset = at
 					}
 				case "resetsinseconds", "resetafterseconds":
-					if delay := positiveDelay(child); delay > 0 {
-						if exhausted {
-							if delay > blockingRelative {
-								blockingRelative = delay
-							}
-						} else if !known && (relative == 0 || delay < relative) {
-							relative = delay
-						}
-					}
+					windowDelay = max(windowDelay, positiveDelay(child))
 				case "retryafter":
 					retry = max(retry, positiveDelay(child))
 				case "retryafterms":
@@ -651,6 +627,17 @@ func cooldownHints(payload any, now time.Time) (time.Time, time.Duration, string
 				default:
 					scan(child)
 				}
+			}
+			if !windowReset.IsZero() {
+				if exhausted && windowReset.After(blockingReset) {
+					blockingReset = windowReset
+				} else if !known && (reset.IsZero() || windowReset.Before(reset)) {
+					reset = windowReset
+				}
+			} else if exhausted {
+				blockingRelative = max(blockingRelative, windowDelay)
+			} else if !known && windowDelay > 0 && (relative == 0 || windowDelay < relative) {
+				relative = windowDelay
 			}
 		case []any:
 			for _, child := range typed {

@@ -496,6 +496,62 @@ func TestQuotaFailoverSkipsTriedAccountsWithinScope(test *testing.T) {
 	if recorder.Code != http.StatusTooManyRequests || hits.Load() != 2 || second.Stats.QuotaFailures != 1 {
 		test.Fatalf("status=%d attempts=%d backup quota failures=%d", recorder.Code, hits.Load(), second.Stats.QuotaFailures)
 	}
+	first, _ := accounts.Get(primary)
+	firstStats := pool.Public(first, "").Rotation
+	secondStats := pool.Public(second, "").Rotation
+	if firstStats.Rounds != 1 || firstStats.Switches != 1 || secondStats.Rounds != 1 || secondStats.Switches != 0 {
+		test.Fatalf("expected only primary to switch out: %+v, %+v", firstStats, secondStats)
+	}
+}
+
+func TestRotationAttributesEveryAttemptAndPinsSuccess(test *testing.T) {
+	var hits atomic.Int32
+	service, accounts, _ := newGatewayHarness(test, func(writer http.ResponseWriter, request *http.Request) {
+		hits.Add(1)
+		switch request.Header.Get("Authorization") {
+		case "Bearer first":
+			writer.WriteHeader(http.StatusTooManyRequests)
+		case "Bearer second":
+			writer.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(writer, failedSSE("usage_limit_reached", "quota exhausted"))
+		case "Bearer third":
+			writer.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(writer, finalSSE(simpleResponse("third", "ok")))
+		default:
+			test.Error("escaped key scope")
+			writer.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	defer service.Close()
+	var ids []string
+	for _, name := range []string{"first", "second", "third", "outside"} {
+		ids = append(ids, addGatewayAccount(test, accounts, name+"@example.com", name))
+	}
+	service.RetryBudget = 1
+	for range 2 {
+		recorder := httptest.NewRecorder()
+		service.ProxyResponses(test.Context(), recorder, ProxyInput{
+			Body: []byte(`{"model":"gpt-5","input":"hello"}`), SessionID: "sticky",
+			Selection: pool.Selection{Accounts: ids[:3], Strategy: pool.StrategyFillFirst},
+		})
+		if recorder.Code != 200 || !strings.Contains(recorder.Body.String(), "third") {
+			test.Fatalf("rotation failed: %d %s", recorder.Code, recorder.Body.String())
+		}
+	}
+	if hits.Load() != 4 {
+		test.Fatalf("unexpected attempts: %d", hits.Load())
+	}
+	for index, id := range ids {
+		snapshot, _ := accounts.Get(id)
+		stats := pool.Public(snapshot, "").Rotation
+		want := []int64{1, 1, 0, 0}[index]
+		if stats.Rounds != want || stats.Switches != want {
+			test.Fatalf("account %d: %+v", index, stats)
+		}
+		if index == 2 && (stats.Completed != 2 || stats.InputTokens != 4 || stats.OutputTokens != 8) {
+			test.Fatalf("incorrect backup usage: %+v", stats)
+		}
+	}
 }
 
 func TestTransientFailuresStillRespectRetryBudget(test *testing.T) {
@@ -900,6 +956,66 @@ func TestQuotaBackoffEscalatesWithoutServerHint(t *testing.T) {
 	}
 }
 
+func TestExpiredQuotaRejoinsNewSessionsAfterFailover(test *testing.T) {
+	now := time.Now().UTC()
+	clock := func() time.Time { return now }
+	accounts, err := pool.OpenWithClock(test.TempDir()+"/state.json", time.Hour, clock)
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer func() { _ = accounts.Close() }()
+	primary := addGatewayAccount(test, accounts, "first@example.com", "primary")
+	backup := addGatewayAccount(test, accounts, "second@example.com", "backup")
+	var primaryHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.Header.Get("Authorization") {
+		case "Bearer primary":
+			if primaryHits.Add(1) == 1 {
+				writer.Header().Set("Retry-After", "2")
+				writer.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(writer, `{"error":{"code":"usage_limit_reached"}}`)
+				return
+			}
+			writer.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_primary", "recovered")))
+		case "Bearer backup":
+			writer.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(writer, finalSSE(simpleResponse("resp_backup", "backup")))
+		default:
+			test.Error("request outside key scope")
+			writer.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	service := NewService(accounts, upstream.NewClient(server.URL), nil, 1, time.Minute)
+	defer service.Close()
+	service.now = clock
+	service.KeepAliveInterval = 0
+	run := func(session, expected string) {
+		test.Helper()
+		recorder := httptest.NewRecorder()
+		service.ProxyResponses(test.Context(), recorder, ProxyInput{
+			Body:      []byte(`{"model":"gpt-5","input":"hi","stream":true}`),
+			KeyID:     "scoped",
+			SessionID: session,
+			Selection: pool.Selection{Accounts: []string{primary, backup}, Strategy: pool.StrategyFillFirst},
+		})
+		if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), expected) {
+			test.Fatalf("session %q expected %q, got %d %s", session, expected, recorder.Code, recorder.Body.String())
+		}
+	}
+	run("original", "resp_backup")
+	now = now.Add(time.Second)
+	run("during", "resp_backup")
+	now = now.Add(time.Second)
+	run("original", "resp_backup")
+	run("fresh", "resp_primary")
+	run("original", "resp_backup")
+	if primaryHits.Load() != 2 || accounts.ConsecutiveFailures(primary) != 0 {
+		test.Fatalf("primary attempts=%d failures=%d", primaryHits.Load(), accounts.ConsecutiveFailures(primary))
+	}
+}
+
 func TestShortPoolCooldownWaitsAndSucceeds(t *testing.T) {
 	var hits atomic.Int32
 	service, accounts, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -1086,7 +1202,7 @@ func TestResetOnlyUpdateDoesNotReviveExpiredUsage(test *testing.T) {
 	now := time.Now()
 	accounts.MergeLiveRateLimits(id, &quota.RateWindow{UsedPercent: 100, ResetAt: now.Add(time.Minute)}, nil, now)
 	service.now = func() time.Time { return now.Add(2 * time.Minute) }
-	service.applyRateLimitUpdate(id, &upstream.RateLimitUpdate{Primary: &upstream.RateLimitWindow{ResetAt: now.Add(4 * time.Hour)}})
+	service.applyRateLimitUpdate(id, "gpt-5", &upstream.RateLimitUpdate{Primary: &upstream.RateLimitWindow{ResetAt: now.Add(4 * time.Hour)}})
 	account, _ := accounts.Get(id)
 	if account.Quota.IsExhausted() || account.CooldownUntil.After(service.now()) {
 		test.Fatalf("reset-only update revived 100%% usage until %v", account.CooldownUntil)

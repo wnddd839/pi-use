@@ -31,6 +31,7 @@ const (
 	maxSessionPins          = 10_000
 	sessionPinSweepInterval = time.Minute
 	refreshServiceTimeout   = 30 * time.Second
+	probeFailurePenalty     = time.Minute
 )
 
 // Stats are operational counters. They are safe to expose because they never
@@ -95,6 +96,7 @@ type Account struct {
 	UpstreamCooldownReason    string    `json:"upstreamCooldownReason,omitempty"`
 	UpstreamCooldownCategory  string    `json:"upstreamCooldownCategory,omitempty"`
 	UpstreamCooldownEstimated bool      `json:"upstreamCooldownEstimated,omitzero"`
+	CooldownModel             string    `json:"cooldownModel,omitempty"`
 	QuotaCooldownUntil        time.Time `json:"quotaCooldownUntil,omitempty"`
 	QuotaCooldownReason       string    `json:"quotaCooldownReason,omitempty"`
 
@@ -104,8 +106,10 @@ type Account struct {
 	CooldownSource string    `json:"cooldownSource,omitempty"`
 	CooldownReason string    `json:"cooldownReason,omitempty"`
 
-	Quota *quota.Snapshot `json:"quota,omitempty"`
-	Stats Stats           `json:"stats"`
+	Quota            *quota.Snapshot `json:"quota,omitempty"`
+	Stats            Stats           `json:"stats"`
+	RotationDays     []RotationDay   `json:"rotationDays,omitempty"`
+	QuotaRoundActive bool            `json:"quotaRoundActive,omitempty"`
 
 	// pendingRotation is intentionally unexported and therefore never present
 	// in JSON, exports, or fast-path AccountSnapshot credential fields. It is
@@ -114,7 +118,9 @@ type Account struct {
 
 	// Runtime scheduling telemetry (never persisted to disk).
 	inFlight            int
+	lastPick            uint64
 	consecutiveFailures int
+	failurePenaltyUntil time.Time
 }
 
 // AccountSnapshot is a deep copy safe to use without holding pool locks.
@@ -137,20 +143,22 @@ type stateFile struct {
 
 // Pool is safe for concurrent use.
 type Pool struct {
-	mu          sync.RWMutex
-	path        string
-	hostID      string
-	credGen     uint64
-	accounts    map[string]*Account
-	sessionTTL  time.Duration
-	sessions    map[string]SessionPin
-	lastSweep   time.Time
-	refreshMu   sync.Mutex
-	refreshLock map[string]*sync.Mutex
-	now         func() time.Time
-	fileLock    *stateFileLock
-	closeOnce   sync.Once
-	closeErr    error
+	mu              sync.RWMutex
+	path            string
+	hostID          string
+	credGen         uint64
+	accounts        map[string]*Account
+	sessionTTL      time.Duration
+	sessions        map[string]SessionPin
+	lastSweep       time.Time
+	pickSequence    uint64
+	refreshMu       sync.Mutex
+	refreshLock     map[string]*sync.Mutex
+	now             func() time.Time
+	fileLock        *stateFileLock
+	closeOnce       sync.Once
+	closeErr        error
+	recoveryChanged chan struct{}
 }
 
 // Open loads or initializes the state file. Missing parent directories are
@@ -362,6 +370,7 @@ func cloneQuota(input *quota.Snapshot) *quota.Snapshot {
 func copyAccount(account *Account) AccountSnapshot {
 	copy := *account
 	copy.Quota = cloneQuota(account.Quota)
+	copy.RotationDays = slices.Clone(account.RotationDays)
 	return AccountSnapshot{Account: copy}
 }
 
@@ -376,6 +385,7 @@ func (p *Pool) saveLocked() error {
 }
 
 func (p *Pool) saveLockedWithOverrides(overrides map[string]*Account, additions []*Account) error {
+	defer p.signalRecoveryLocked()
 	accounts := make([]Account, 0, len(p.accounts)+len(additions))
 	for id, account := range p.accounts {
 		source := account
@@ -523,6 +533,8 @@ func (p *Pool) upsertOAuthLocked(completion oauth.Completion, targetID, prospect
 		return "", errors.New("pool: OAuth identity does not match the existing account; pass allowIdentityReplace to replace it")
 	}
 	if conflict && completion.AllowIdentityReplace {
+		staged.RotationDays = nil
+		staged.QuotaRoundActive = false
 		staged.WebSessionToken = ""
 		staged.WebSessionCookie = ""
 		staged.WebAccountID = ""
@@ -777,6 +789,8 @@ func syncLegacyCooldown(account *Account) {
 	account.CooldownSource = ""
 	account.CooldownReason = ""
 	if upstreamUntil.IsZero() && quotaUntil.IsZero() {
+		account.CooldownModel = ""
+		account.QuotaRoundActive = false
 		return
 	}
 	if upstreamUntil.After(quotaUntil) || upstreamUntil.Equal(quotaUntil) {
@@ -804,11 +818,11 @@ func (p *Pool) Summary() Summary {
 		if account.Quota != nil {
 			out.WithQuota++
 		}
-		cooling := effectiveCooldownUntil(account).After(now)
+		cooling := p.coolingLocked(account, now)
 		if cooling {
 			out.Cooling++
 		}
-		if account.Enabled && !cooling && account.AccessToken != "" {
+		if p.selectable(account, now) {
 			out.Healthy++
 		}
 	}
@@ -844,21 +858,20 @@ func (p *Pool) GlobalStats() Stats {
 // ErrNoAvailableAccounts means no enabled account is currently outside cooldown.
 var ErrNoAvailableAccounts = errors.New("pool: no enabled healthy accounts are available")
 
-func selectable(account *Account, now time.Time) bool {
-	return account != nil && account.Enabled && !effectiveCooldownUntil(account).After(now) && account.AccessToken != ""
+func (p *Pool) coolingLocked(account *Account, now time.Time) bool {
+	until := effectiveCooldownUntil(account)
+	return until.After(now) || (p.recoveryChanged != nil && !until.IsZero())
 }
 
-func quotaEmpty(account *Account, now time.Time) bool {
-	if account.Quota == nil || !account.Quota.IsExhausted() {
-		return false
+func (p *Pool) selectable(account *Account, now time.Time) bool {
+	return account != nil && account.Enabled && !p.coolingLocked(account, now) && account.AccessToken != ""
+}
+
+func (account *Account) selectionPenalty(now time.Time) int {
+	if account.inFlight > 0 || account.failurePenaltyUntil.After(now) {
+		return account.consecutiveFailures
 	}
-	// Snapshots refresh only manually or on 429 calibration, so a snapshot
-	// whose blocking window has reset since it was fetched is stale and must
-	// not deprioritize the account.
-	if reset, ok := account.Quota.BlockingReset(account.Quota.FetchedAt); ok && !reset.After(now) {
-		return false
-	}
-	return true
+	return 0
 }
 
 func (p *Pool) sweepSessionsLocked(now time.Time) {
@@ -912,14 +925,14 @@ func (p *Pool) candidatesLocked(sel Selection, now time.Time, tried map[string]b
 	candidates := make([]*Account, 0, len(p.accounts))
 	if sel.Accounts != nil {
 		for _, id := range sel.Accounts {
-			if account := p.accounts[id]; !tried[id] && selectable(account, now) && !slices.Contains(candidates, account) {
+			if account := p.accounts[id]; !tried[id] && p.selectable(account, now) && !slices.Contains(candidates, account) {
 				candidates = append(candidates, account)
 			}
 		}
 		return candidates
 	}
 	for id, account := range p.accounts {
-		if !tried[id] && selectable(account, now) {
+		if !tried[id] && p.selectable(account, now) {
 			candidates = append(candidates, account)
 		}
 	}
@@ -954,7 +967,7 @@ func (p *Pool) acquire(sessionKey string, sel Selection, tried map[string]bool, 
 		if pin, ok := p.sessions[sessionKey]; ok {
 			if !pin.ExpiresAt.After(now) || tried[pin.AccountID] {
 				delete(p.sessions, sessionKey)
-			} else if account := p.accounts[pin.AccountID]; selectable(account, now) && !quotaEmpty(account, now) && sel.allows(account.ID) {
+			} else if account := p.accounts[pin.AccountID]; p.selectable(account, now) && sel.allows(account.ID) {
 				chosen = account
 			} else {
 				delete(p.sessions, sessionKey)
@@ -968,14 +981,7 @@ func (p *Pool) acquire(sessionKey string, sel Selection, tried map[string]bool, 
 		}
 		fillFirst := sel.Strategy == StrategyFillFirst
 		sort.SliceStable(candidates, func(i, j int) bool {
-			iEmpty, jEmpty := quotaEmpty(candidates[i], now), quotaEmpty(candidates[j], now)
-			if iEmpty != jEmpty {
-				return !iEmpty
-			}
-			iFails, jFails := candidates[i].consecutiveFailures, candidates[j].consecutiveFailures
-			if (iFails == 0) != (jFails == 0) {
-				return iFails == 0
-			}
+			iFails, jFails := candidates[i].selectionPenalty(now), candidates[j].selectionPenalty(now)
 			if iFails != jFails {
 				return iFails < jFails
 			}
@@ -1001,10 +1007,15 @@ func (p *Pool) acquire(sessionKey string, sel Selection, tried map[string]bool, 
 				}
 				return iLast.Before(jLast)
 			}
+			if candidates[i].lastPick != candidates[j].lastPick {
+				return candidates[i].lastPick < candidates[j].lastPick
+			}
 			return candidates[i].ID < candidates[j].ID
 		})
 		chosen = candidates[0]
 	}
+	p.pickSequence++
+	chosen.lastPick = p.pickSequence
 	chosen.Stats.Requests++
 	chosen.LastUsedAt = now
 	chosen.Stats.LastUsedAt = now
@@ -1057,6 +1068,11 @@ func (p *Pool) UnpinSession(sessionKey string, accountID ...string) {
 // because there are no enabled accounts at all). A non-nil allow-list
 // limits the scan to those accounts.
 func (p *Pool) EarliestEnabledCooldownEnd(allowed ...string) (time.Time, bool) {
+	until, _, cooling := p.CooldownStatus(allowed...)
+	return until, cooling
+}
+
+func (p *Pool) CooldownStatus(allowed ...string) (time.Time, <-chan struct{}, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := p.now()
@@ -1067,17 +1083,14 @@ func (p *Pool) EarliestEnabledCooldownEnd(allowed ...string) (time.Time, bool) {
 			continue
 		}
 		until := effectiveCooldownUntil(account)
-		if !until.After(now) {
-			return time.Time{}, false
+		if !p.coolingLocked(account, now) {
+			return time.Time{}, p.recoveryChanged, false
 		}
 		if earliest.IsZero() || until.Before(earliest) {
 			earliest = until
 		}
 	}
-	if earliest.IsZero() {
-		return time.Time{}, false
-	}
-	return earliest, true
+	return earliest, p.recoveryChanged, !earliest.IsZero()
 }
 
 // RecordSuccess marks the most recent upstream interaction successful.
@@ -1088,6 +1101,10 @@ func (p *Pool) RecordSuccess(id string, latency time.Duration) {
 	if !ok {
 		return
 	}
+	account.recordSuccess(latency)
+}
+
+func (account *Account) recordSuccess(latency time.Duration) {
 	account.Stats.Successes++
 	account.Stats.LastError = ""
 	account.Stats.LastLatencyMS = latency.Milliseconds()
@@ -1167,32 +1184,38 @@ func (p *Pool) RecordFailure(id, category string, status int, latency time.Durat
 	account.Stats.LastStatus = status
 	account.Stats.LastLatencyMS = latency.Milliseconds()
 	account.Stats.LastError = sanitizeAccountDiagnostic(account, message, 300)
+	if category != "client" {
+		account.consecutiveFailures++
+		now := p.now()
+		if !effectiveCooldownUntil(account).After(now) {
+			account.failurePenaltyUntil = now.Add(probeFailurePenalty)
+		}
+	}
 	switch category {
 	case "auth":
 		account.Stats.AuthFailures++
-		account.consecutiveFailures++
 	case "quota":
 		account.Stats.QuotaFailures++
-		account.consecutiveFailures++
 	case "transient":
 		account.Stats.TransientFailures++
-		account.consecutiveFailures++
 	case "client":
 		account.Stats.ClientFailures++
-	default:
-		account.consecutiveFailures++
 	}
 }
 
-// AddTokenUsage adds token accounting extracted from final response objects.
-func (p *Pool) AddTokenUsage(id string, inputTokens, outputTokens int64) {
+func (p *Pool) RecordGenerationSuccess(id string, latency time.Duration, inputTokens, outputTokens int64) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	account, ok := p.accounts[id]
 	if ok {
+		account.recordSuccess(latency)
 		account.Stats.InputTokens += inputTokens
 		account.Stats.OutputTokens += outputTokens
+		day := account.rotationToday(p.now())
+		day.Completed++
+		day.InputTokens += inputTokens
+		day.OutputTokens += outputTokens
 	}
-	p.mu.Unlock()
 }
 
 // SetCooldown puts an account into cooldown until the specified instant. The
@@ -1225,6 +1248,7 @@ func (p *Pool) SetCooldown(id, source string, until time.Time, reason string) er
 		account.UpstreamCooldownCategory = source
 		account.UpstreamCooldownEstimated = false
 	}
+	account.failurePenaltyUntil = time.Time{}
 	p.unpinAccountLocked(id)
 	syncLegacyCooldown(account)
 	account.UpdatedAt = now
@@ -1235,6 +1259,10 @@ func (p *Pool) SetCooldown(id, source string, until time.Time, reason string) er
 // category and whether the duration is a local fallback guess (which later
 // web-quota calibration may refine).
 func (p *Pool) SetUpstreamCooldown(id, category string, until time.Time, reason string, estimated bool) error {
+	return p.SetGenerationCooldown(id, category, until, reason, estimated, "")
+}
+
+func (p *Pool) SetGenerationCooldown(id, category string, until time.Time, reason string, estimated bool, model string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	account, ok := p.accounts[id]
@@ -1242,17 +1270,29 @@ func (p *Pool) SetUpstreamCooldown(id, category string, until time.Time, reason 
 		return os.ErrNotExist
 	}
 	now := p.now()
-	if !until.After(now) {
+	newRound := category == "quota" && (!account.QuotaRoundActive || !p.coolingLocked(account, now))
+	if newRound {
+		day := account.rotationToday(now)
+		day.Rounds++
+		day.LastLimitAt = now
+		account.QuotaRoundActive = until.After(now) || p.coolingLocked(account, now)
+	}
+	if !until.After(now) || (account.UpstreamCooldownUntil.After(until) && (!account.UpstreamCooldownEstimated || estimated)) {
+		if newRound {
+			return p.saveLocked()
+		}
 		return nil
 	}
 	reason = sanitizeAccountDiagnostic(account, reason, 240)
-	if account.UpstreamCooldownUntil.After(until) && (!account.UpstreamCooldownEstimated || estimated) {
-		return nil
-	}
 	account.UpstreamCooldownUntil = until
 	account.UpstreamCooldownReason = reason
 	account.UpstreamCooldownCategory = category
 	account.UpstreamCooldownEstimated = estimated
+	account.alignQuotaFallback(now)
+	if len(model) <= 128 {
+		account.CooldownModel = model
+	}
+	account.failurePenaltyUntil = time.Time{}
 	p.unpinAccountLocked(id)
 	syncLegacyCooldown(account)
 	account.UpdatedAt = now
@@ -1298,18 +1338,26 @@ func (p *Pool) ClearNonQuotaCooldown(id string) error {
 }
 
 func (p *Pool) updateQuotaLocked(account *Account, snapshot quota.Snapshot) {
+	p.applyQuotaLocked(account, snapshot, p.now(), time.Time{})
+}
+
+func (p *Pool) applyQuotaLocked(account *Account, snapshot quota.Snapshot, now, fallbackUntil time.Time) {
 	snapshot.RemainingPercent = snapshot.ComputeRemainingPercent()
 	account.Quota = cloneQuota(&snapshot)
-	now := p.now()
 	if snapshot.IsExhausted() {
 		until, ok := snapshot.BlockingReset(now)
 		if !ok {
-			until = now.Add(10 * time.Minute)
+			until = fallbackUntil
+			if !until.After(now) {
+				until = now.Add(10 * time.Minute)
+			}
 		}
+		account.failurePenaltyUntil = time.Time{}
 		account.QuotaCooldownUntil = until
 		account.QuotaCooldownReason = "ChatGPT web quota exhausted"
+		account.alignQuotaFallback(now)
 		p.unpinAccountLocked(account.ID)
-	} else {
+	} else if p.recoveryChanged == nil || account.QuotaCooldownUntil.IsZero() {
 		account.QuotaCooldownUntil = time.Time{}
 		account.QuotaCooldownReason = ""
 	}
@@ -1372,9 +1420,11 @@ func (p *Pool) CalibrateQuotaIfVersion(id string, expectedVersion uint64, snapsh
 	if staged.UpstreamCooldownCategory == "quota" && staged.UpstreamCooldownEstimated {
 		if snapshot.IsExhausted() {
 			staged.clearUpstreamCooldown()
-		} else if manual {
+		} else if manual && p.recoveryChanged == nil {
 			staged.clearUpstreamCooldown()
 			staged.consecutiveFailures = 0
+		} else if manual {
+			staged.UpstreamCooldownUntil = now
 		} else if capUntil := now.Add(30 * time.Second); staged.UpstreamCooldownUntil.After(capUntil) {
 			staged.UpstreamCooldownUntil = capUntil
 			staged.UpstreamCooldownReason = "upstream HTTP 429 (quota, verified available)"
@@ -1384,7 +1434,10 @@ func (p *Pool) CalibrateQuotaIfVersion(id string, expectedVersion uint64, snapsh
 	return p.saveAccountLocked(&staged)
 }
 
-func mergeLiveWindow(previous, update *quota.RateWindow, now time.Time) *quota.RateWindow {
+func mergeLiveWindow(previous, update *quota.RateWindow, now, quotaUntil time.Time) *quota.RateWindow {
+	if previous != nil && previous.ResetAt.IsZero() && previous.UsedPercent >= 100 && !quotaUntil.After(now) {
+		previous = nil
+	}
 	if previous != nil && !previous.ResetAt.IsZero() && !previous.ResetAt.After(now) {
 		previous = nil
 	}
@@ -1417,6 +1470,10 @@ func validLiveWindow(window *quota.RateWindow, now time.Time) bool {
 // account's quota snapshot and updates quota cooldown immediately if a window
 // reaches 100%.
 func (p *Pool) MergeLiveRateLimits(id string, primary, secondary *quota.RateWindow, now time.Time) {
+	p.MergeGenerationLimits(id, primary, secondary, now, "")
+}
+
+func (p *Pool) MergeGenerationLimits(id string, primary, secondary *quota.RateWindow, now time.Time, model string) {
 	if !validLiveWindow(primary, now) {
 		primary = nil
 	}
@@ -1432,29 +1489,43 @@ func (p *Pool) MergeLiveRateLimits(id string, primary, secondary *quota.RateWind
 	if !ok {
 		return
 	}
+	if p.mergeLiveRateLimitsLocked(account, primary, secondary, now) {
+		if model != "" && len(model) <= 128 && !account.CooldownUntil.IsZero() {
+			account.CooldownModel = model
+		}
+		_ = p.saveLocked()
+	}
+}
+
+func (p *Pool) mergeLiveRateLimitsLocked(account *Account, primary, secondary *quota.RateWindow, now time.Time) bool {
 	var snap quota.Snapshot
 	if account.Quota != nil {
 		snap = *cloneQuota(account.Quota)
 	} else {
 		snap.Allowed = true
 	}
-	snap.PrimaryWindow = mergeLiveWindow(snap.PrimaryWindow, primary, now)
-	snap.SecondaryWindow = mergeLiveWindow(snap.SecondaryWindow, secondary, now)
+	snap.PrimaryWindow = mergeLiveWindow(snap.PrimaryWindow, primary, now, account.QuotaCooldownUntil)
+	snap.SecondaryWindow = mergeLiveWindow(snap.SecondaryWindow, secondary, now, account.QuotaCooldownUntil)
 	exhausted := (snap.PrimaryWindow != nil && snap.PrimaryWindow.UsedPercent >= 100) ||
 		(snap.SecondaryWindow != nil && snap.SecondaryWindow.UsedPercent >= 100)
 	snap.LimitReached = exhausted
 	snap.Allowed = !exhausted
 	snap.FetchedAt = now
 
-	wasExhausted := !account.QuotaCooldownUntil.IsZero() && account.QuotaCooldownUntil.After(now)
-	p.updateQuotaLocked(account, snap)
+	wasExhausted := account.QuotaCooldownUntil.After(now)
+	var fallbackUntil time.Time
+	reportedFull := (primary != nil && primary.UsedPercent >= 100) || (secondary != nil && secondary.UsedPercent >= 100)
+	if exhausted && wasExhausted && !reportedFull && account.Quota != nil {
+		if _, timed := account.Quota.BlockingReset(now); !timed {
+			fallbackUntil = account.QuotaCooldownUntil
+		}
+	}
+	p.applyQuotaLocked(account, snap, now, fallbackUntil)
 	if exhausted && account.UpstreamCooldownCategory == "quota" && account.UpstreamCooldownEstimated {
 		account.clearUpstreamCooldown()
 		syncLegacyCooldown(account)
 	}
-	if exhausted || wasExhausted {
-		_ = p.saveLocked()
-	}
+	return exhausted || wasExhausted
 }
 
 // ErrWebTokenChanged means the web credential was edited while a renewal
@@ -1710,6 +1781,7 @@ type PublicAccount struct {
 	CooldownReason         string          `json:"cooldownReason,omitempty"`
 	Quota                  *quota.Snapshot `json:"quota,omitempty"`
 	Stats                  Stats           `json:"stats"`
+	Rotation               RotationSummary `json:"rotation"`
 }
 
 func secretHint(secret string) string {
@@ -1764,6 +1836,7 @@ func Public(account AccountSnapshot, maskedProxy string) PublicAccount {
 		CooldownReason:         account.CooldownReason,
 		Quota:                  cloneQuota(account.Quota),
 		Stats:                  account.Stats,
+		Rotation:               account.RotationSummary(time.Now()),
 	}
 }
 

@@ -258,6 +258,20 @@ func TestServerSuppliedShortRetryAfterOverridesDefaultCooldown(t *testing.T) {
 	}
 }
 
+func TestCooldownPreservesAbsoluteDeadline(test *testing.T) {
+	reset := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
+	body := []byte(`{"error":{"code":"usage_limit_reached","reset_at":"` + reset.Format(time.RFC3339) + `","resets_in_seconds":30}}`)
+	for _, failure := range []*Error{
+		ClassifyHTTP(http.StatusTooManyRequests, nil, http.Header{"Retry-After": {reset.Format(http.TimeFormat)}}),
+		ClassifyHTTP(http.StatusTooManyRequests, body, nil),
+		InBandError("error", body),
+	} {
+		if got := failure.CooldownUntil(time.Now().Add(5 * time.Second)); !got.Equal(reset) {
+			test.Errorf("deadline drifted to %v, want %v", got, reset)
+		}
+	}
+}
+
 func TestUpstreamResetAtAcceptsNumericString(t *testing.T) {
 	reset := time.Now().Add(5 * time.Minute).Unix()
 	body := []byte(`{"error":{"reset_at":"` + strconv.FormatInt(reset, 10) + `"}}`)

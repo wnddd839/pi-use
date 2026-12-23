@@ -95,23 +95,24 @@ func (s *Service) Close() {
 	s.quotaSyncWG.Wait()
 }
 
-func (s *Service) applyRateLimitUpdate(accountID string, update *upstream.RateLimitUpdate) {
+func (s *Service) applyRateLimitUpdate(accountID, model string, update *upstream.RateLimitUpdate) {
 	if update == nil || (update.Primary == nil && update.Secondary == nil) {
 		return
 	}
-	convert := func(src *upstream.RateLimitWindow) *quota.RateWindow {
-		if src == nil {
-			return nil
-		}
-		return &quota.RateWindow{
-			UsedPercent:        src.UsedPercent,
-			UsedPercentMissing: !src.HasUsedPercent,
-			LimitWindowSeconds: src.LimitWindowSeconds,
-			ResetAfterSeconds:  src.ResetAfterSeconds,
-			ResetAt:            src.ResetAt,
-		}
+	s.Pool.MergeGenerationLimits(accountID, quotaWindow(update.Primary), quotaWindow(update.Secondary), s.now(), model)
+}
+
+func quotaWindow(src *upstream.RateLimitWindow) *quota.RateWindow {
+	if src == nil {
+		return nil
 	}
-	s.Pool.MergeLiveRateLimits(accountID, convert(update.Primary), convert(update.Secondary), s.now())
+	return &quota.RateWindow{
+		UsedPercent:        src.UsedPercent,
+		UsedPercentMissing: !src.HasUsedPercent,
+		LimitWindowSeconds: src.LimitWindowSeconds,
+		ResetAfterSeconds:  src.ResetAfterSeconds,
+		ResetAt:            src.ResetAt,
+	}
 }
 
 func (s *Service) triggerQuotaCalibration(accountID string) {
@@ -162,16 +163,24 @@ func progressiveBackoff(steps []time.Duration, failures int) time.Duration {
 	return steps[idx]
 }
 
-func (s *Service) cooldownAndRecord(accountID string, upstreamErr *upstream.Error, latency time.Duration) {
+func (s *Service) cooldownAndRecord(accountID, model string, upstreamErr *upstream.Error, latency time.Duration) {
 	category := string(upstreamErr.Kind)
-	diagnostic := upstreamErr.Diagnostic()
 	now := s.now()
 	if upstreamErr.Kind == upstream.KindQuota && len(upstreamErr.Header) > 0 {
-		s.applyRateLimitUpdate(accountID, upstream.ParseRateLimitHeaders(upstreamErr.Header, now))
+		s.applyRateLimitUpdate(accountID, model, upstream.ParseRateLimitHeaders(upstreamErr.Header, now))
 	}
-	s.Pool.RecordFailure(accountID, category, upstreamErr.StatusCode, latency, diagnostic)
+	s.Pool.RecordFailure(accountID, category, upstreamErr.StatusCode, latency, upstreamErr.Diagnostic())
 	failures := s.Pool.ConsecutiveFailures(accountID)
+	until, diagnostic, estimated := s.failureCooldown(accountID, upstreamErr, now, failures)
+	_ = s.Pool.SetGenerationCooldown(accountID, category, until, diagnostic, estimated, model)
+	log.Printf("pi-codex: account %s %s failure (%s), cooling until %s", accountID, category, diagnostic, until.Format(time.RFC3339))
+	if upstreamErr.Kind == upstream.KindQuota {
+		s.triggerQuotaCalibration(accountID)
+	}
+}
 
+func (s *Service) failureCooldown(accountID string, upstreamErr *upstream.Error, now time.Time, failures int) (time.Time, string, bool) {
+	diagnostic := upstreamErr.Diagnostic()
 	var until time.Time
 	estimated := false
 	switch {
@@ -208,11 +217,7 @@ func (s *Service) cooldownAndRecord(accountID string, upstreamErr *upstream.Erro
 	default:
 		until = upstreamErr.CooldownUntil(now)
 	}
-	_ = s.Pool.SetUpstreamCooldown(accountID, category, until, diagnostic, estimated)
-	log.Printf("pi-codex: account %s %s failure (%s), cooling until %s", accountID, category, diagnostic, until.Format(time.RFC3339))
-	if upstreamErr.Kind == upstream.KindQuota {
-		s.triggerQuotaCalibration(accountID)
-	}
+	return until, diagnostic, estimated
 }
 
 func classifyUnexpected(err error) *upstream.Error {
@@ -313,7 +318,7 @@ func (s *Service) openResponse(ctx context.Context, accountID string, request up
 	}
 }
 
-func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, request upstream.Request, writer *streamWriter, consume func(io.ReadCloser) (StreamOutcome, error)) (StreamOutcome, error) {
+func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, model string, request upstream.Request, writer *streamWriter, consume func(io.ReadCloser) (StreamOutcome, error)) (StreamOutcome, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	request.Proxy = account.Proxy
@@ -322,10 +327,10 @@ func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, 
 		callErr := opened.err
 		var result StreamOutcome
 		if callErr == nil {
-			s.applyRateLimitUpdate(account.ID, upstream.ParseRateLimitHeaders(opened.response.Header, s.now()))
+			s.applyRateLimitUpdate(account.ID, model, upstream.ParseRateLimitHeaders(opened.response.Header, s.now()))
 			result, callErr = consume(opened.response.Body)
 			if result.RateLimit != nil {
-				s.applyRateLimitUpdate(account.ID, result.RateLimit)
+				s.applyRateLimitUpdate(account.ID, model, result.RateLimit)
 			}
 			if result.Failure != nil {
 				callErr = result.Failure
@@ -339,19 +344,36 @@ func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, 
 	}
 }
 
-func waitCooldown(ctx context.Context, writer *streamWriter, delay time.Duration) error {
-	timer := time.NewTimer(delay)
+func (s *Service) waitCooldown(ctx context.Context, writer *streamWriter, allowed []string) (bool, error) {
+	until, changed, cooling := s.Pool.CooldownStatus(allowed...)
+	delay := until.Sub(s.now())
+	if !cooling || delay > s.MaxCooldownWait {
+		return false, nil
+	}
+	deadline := time.Now().Add(s.MaxCooldownWait)
+	if changed == nil {
+		deadline = time.Now().Add(delay + 10*time.Millisecond)
+	}
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for {
 		select {
 		case <-timer.C:
-			return nil
+			return changed == nil, nil
+		case <-changed:
+			until, changed, cooling = s.Pool.CooldownStatus(allowed...)
+			if !cooling {
+				return true, nil
+			}
+			if until.Sub(s.now()) > time.Until(deadline) {
+				return false, nil
+			}
 		case <-writer.heartbeat:
 			if err := writeKeepAlive(writer); err != nil {
-				return err
+				return false, err
 			}
 		case <-ctx.Done():
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 	}
 }
@@ -385,8 +407,10 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 		ErrorBodyTimeout: s.UpstreamIdleTimeout,
 	}
 	pin := input.pin()
+	model, _ := downstream["model"].(string)
 	var lastErr error = pool.ErrNoAvailableAccounts
 	var quotaFailure *upstream.Error
+	var previousAccount string
 	tried := make(map[string]bool)
 	waited := false
 	remaining := s.RetryBudget
@@ -400,14 +424,16 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 			if err != nil {
 				break
 			}
+			s.Pool.RecordSwitch(previousAccount, account.ID)
+			previousAccount = account.ID
 			trace.attempt(account)
 			started := time.Now()
-			result, err := s.tryAccount(ctx, account, request, writer, consume)
+			result, err := s.tryAccount(ctx, account, model, request, writer, consume)
 			release()
 			latency := time.Since(started)
 			if err == nil {
-				recordUsage(s.Pool, account.ID, result.Response)
-				s.Pool.RecordSuccess(account.ID, latency)
+				usage, _ := result.Response["usage"].(map[string]any)
+				s.Pool.RecordGenerationSuccess(account.ID, latency, int64FromAny(usage["input_tokens"]), int64FromAny(usage["output_tokens"]))
 				trace.setStreamOutcome(result, nil)
 				if !stream {
 					writeJSON(sw, http.StatusOK, mode.render(result.Response))
@@ -425,7 +451,7 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 				writer.writeFailure(failure, 0)
 				return
 			}
-			s.cooldownAndRecord(account.ID, failure, latency)
+			s.cooldownAndRecord(account.ID, model, failure, latency)
 			s.Pool.UnpinSession(pin, account.ID)
 			if writer.committed {
 				trace.setStreamOutcome(result, failure)
@@ -442,16 +468,15 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 			lastErr = failure
 		}
 		if remaining > 0 && !waited && s.MaxCooldownWait > 0 && !writer.committed && writer.writeErr == nil && ctx.Err() == nil {
-			if until, ok := s.Pool.EarliestEnabledCooldownEnd(input.Selection.Accounts...); ok {
-				if delay := until.Sub(s.now()); delay > 0 && delay <= s.MaxCooldownWait {
-					if err := waitCooldown(ctx, writer, delay+10*time.Millisecond); err != nil {
-						trace.setOutcomeFromError(err)
-						return
-					}
-					waited = true
-					clear(tried)
-					continue
-				}
+			ready, err := s.waitCooldown(ctx, writer, input.Selection.Accounts)
+			if err != nil {
+				trace.setOutcomeFromError(err)
+				return
+			}
+			if ready {
+				waited = true
+				clear(tried)
+				continue
 			}
 		}
 		break
@@ -626,14 +651,6 @@ func writeVerbatimUpstreamError(w http.ResponseWriter, upstreamErr *upstream.Err
 	}
 	encoded, _ := json.Marshal(map[string]any{"error": map[string]any{"message": upstreamErr.Error(), "type": "upstream_error"}})
 	_, _ = w.Write(encoded)
-}
-
-func recordUsage(accountPool *pool.Pool, accountID string, response map[string]any) {
-	usage, _ := response["usage"].(map[string]any)
-	if usage == nil {
-		return
-	}
-	accountPool.AddTokenUsage(accountID, int64FromAny(usage["input_tokens"]), int64FromAny(usage["output_tokens"]))
 }
 
 // TestAccount performs a live uncached GET /models connectivity probe for one account.

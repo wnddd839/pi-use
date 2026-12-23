@@ -250,6 +250,10 @@ func collectRateLimits(previous *upstream.RateLimitUpdate, event upstream.SSEEve
 	}
 	now := time.Now()
 	update := upstream.ParseRateLimitEvent([]byte(event.Data), now)
+	return mergeRateLimits(previous, update, now)
+}
+
+func mergeRateLimits(previous, update *upstream.RateLimitUpdate, now time.Time) *upstream.RateLimitUpdate {
 	if update == nil {
 		return previous
 	}

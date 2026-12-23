@@ -352,6 +352,130 @@ func TestHealthAwareSelectionAndInFlightBalancing(t *testing.T) {
 	}
 }
 
+func TestCooldownExpiryRestoresSelectionWithoutLosingBackoff(test *testing.T) {
+	for _, strategy := range []string{StrategyFillFirst, StrategyRoundRobin} {
+		test.Run(strategy, func(test *testing.T) {
+			now := time.Now().UTC()
+			accounts, err := OpenWithClock(filepath.Join(test.TempDir(), "state.json"), time.Hour, func() time.Time { return now })
+			if err != nil {
+				test.Fatal(err)
+			}
+			defer func() { _ = accounts.Close() }()
+			primary := addTestAccount(test, accounts, "primary@example.com", now.Add(time.Hour))
+			backup := addTestAccount(test, accounts, "backup@example.com", now.Add(time.Hour))
+			selection := Selection{Accounts: []string{primary, backup}, Strategy: strategy}
+			acquire := func(session string, scope Selection, tried map[string]bool, want string) func() {
+				test.Helper()
+				account, release, err := accounts.AcquireInFlight(session, scope, tried)
+				if err != nil || account.ID != want {
+					test.Fatalf("session %q: got %q, %v, want %q", session, account.ID, err, want)
+				}
+				return release
+			}
+			acquire("existing", Selection{Accounts: []string{primary}}, nil, primary)()
+			accounts.RecordFailure(primary, "quota", 429, time.Second, "quota")
+			if err := accounts.SetUpstreamCooldown(primary, "quota", now.Add(10*time.Second), "quota", false); err != nil {
+				test.Fatal(err)
+			}
+			accounts.RecordFailure(primary, "quota", 429, time.Second, "overlapping quota")
+			if err := accounts.SetUpstreamCooldown(primary, "quota", now.Add(5*time.Second), "quota", false); err != nil {
+				test.Fatal(err)
+			}
+			if account, ok := accounts.Get(primary); !ok || !account.UpstreamCooldownUntil.Equal(now.Add(10*time.Second)) {
+				test.Fatal("shorter concurrent cooldown replaced the longer one")
+			}
+			if err := accounts.UpdateQuota(primary, quota.Snapshot{
+				FetchedAt: now, LimitReached: true,
+				PrimaryWindow: &quota.RateWindow{UsedPercent: 100, ResetAt: now.Add(20 * time.Second)},
+			}); err != nil {
+				test.Fatal(err)
+			}
+			now = now.Add(10 * time.Second)
+			acquire("existing", selection, nil, backup)()
+			if summary := accounts.Summary(); summary.Cooling != 1 || summary.Healthy != 1 {
+				test.Fatalf("shorter cooldown ended too early: %+v", summary)
+			}
+			now = now.Add(10 * time.Second)
+			if summary := accounts.Summary(); summary.Cooling != 0 || summary.Healthy != 2 {
+				test.Fatalf("expired account missing from healthy count: %+v", summary)
+			}
+			acquire("existing", selection, nil, backup)()
+			acquire("", Selection{Accounts: []string{backup}}, nil, backup)()
+			acquire("", selection, map[string]bool{primary: true}, backup)()
+			release := acquire("new", selection, nil, primary)
+			defer release()
+			if got := accounts.ConsecutiveFailures(primary); got != 2 {
+				test.Fatalf("expiry discarded backoff history: %d", got)
+			}
+			acquire("parallel", selection, nil, backup)()
+			acquire("new", selection, nil, primary)()
+			acquire("", Selection{Accounts: []string{primary}}, nil, primary)()
+			release()
+			accounts.RecordSuccess(primary, time.Second)
+			if got := accounts.ConsecutiveFailures(primary); got != 0 {
+				test.Fatalf("success did not reset failures: %d", got)
+			}
+			if strategy == StrategyFillFirst {
+				acquire("", selection, nil, primary)()
+			}
+		})
+	}
+}
+
+func TestUntimedQuotaExpiresWithoutNewSnapshot(test *testing.T) {
+	now := time.Now().UTC()
+	accounts, err := OpenWithClock(filepath.Join(test.TempDir(), "state.json"), time.Hour, func() time.Time { return now })
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer func() { _ = accounts.Close() }()
+	primary := addTestAccount(test, accounts, "primary@example.com", now.Add(time.Hour))
+	backup := addTestAccount(test, accounts, "backup@example.com", now.Add(time.Hour))
+	selection := Selection{Accounts: []string{primary, backup}, Strategy: StrategyFillFirst}
+	accounts.MergeLiveRateLimits(primary, &quota.RateWindow{UsedPercent: 100}, nil, now)
+	if picked, err := accounts.AcquireWith("", selection); err != nil || picked.ID != backup {
+		test.Fatalf("no fallback cooldown: got %q, %v", picked.ID, err)
+	}
+	now = now.Add(9 * time.Minute)
+	accounts.MergeLiveRateLimits(primary, nil, &quota.RateWindow{UsedPercent: 10}, now)
+	if account, ok := accounts.Get(primary); !ok || !account.QuotaCooldownUntil.Equal(now.Add(time.Minute)) {
+		test.Fatal("unrelated partial update extended the fallback cooldown")
+	}
+	now = now.Add(time.Minute)
+	if picked, err := accounts.AcquireWith("new", selection); err != nil || picked.ID != primary {
+		test.Errorf("expired fallback still demoted primary: got %q, %v", picked.ID, err)
+	}
+	accounts.MergeLiveRateLimits(primary, nil, &quota.RateWindow{UsedPercent: 15, ResetAt: now.Add(time.Hour)}, now)
+	if picked, err := accounts.AcquireWith("new", selection); err != nil || picked.ID != primary {
+		test.Fatalf("partial update revived expired quota: got %q, %v", picked.ID, err)
+	}
+	accounts.MergeLiveRateLimits(primary, &quota.RateWindow{UsedPercent: 100}, &quota.RateWindow{UsedPercent: 100, ResetAt: now.Add(24 * time.Hour)}, now)
+	accounts.MergeLiveRateLimits(primary, nil, &quota.RateWindow{UsedPercent: 5}, now)
+	if account, ok := accounts.Get(primary); !ok || !account.QuotaCooldownUntil.Equal(now.Add(10*time.Minute)) {
+		test.Fatal("untimed quota inherited a recovered window's reset")
+	}
+}
+
+func TestFailureWithoutCooldownOnlyTemporarilyDemotesAccount(test *testing.T) {
+	now := time.Now().UTC()
+	accounts, err := OpenWithClock(filepath.Join(test.TempDir(), "state.json"), time.Hour, func() time.Time { return now })
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer func() { _ = accounts.Close() }()
+	primary := addTestAccount(test, accounts, "primary@example.com", now.Add(time.Hour))
+	backup := addTestAccount(test, accounts, "backup@example.com", now.Add(time.Hour))
+	selection := Selection{Accounts: []string{primary, backup}, Strategy: StrategyFillFirst}
+	accounts.RecordFailure(primary, "transient", 503, time.Second, "models probe failed")
+	if picked, err := accounts.AcquireWith("", selection); err != nil || picked.ID != backup {
+		test.Fatalf("recent failure did not demote primary: got %q, %v", picked.ID, err)
+	}
+	now = now.Add(time.Minute)
+	if picked, err := accounts.AcquireWith("", selection); err != nil || picked.ID != primary {
+		test.Fatalf("old failure still demoted primary: got %q, %v", picked.ID, err)
+	}
+}
+
 func TestCalibrateQuotaRefinesEstimatedCooldownAndClearCooldown(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	p, err := OpenWithClock(filepath.Join(t.TempDir(), "state.json"), time.Hour, func() time.Time { return now })

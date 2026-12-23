@@ -636,11 +636,20 @@ func TestFailover429(t *testing.T) {
 	}
 	// the quota account must show a cooldown in admin
 	for _, a := range g.adminAccounts(t) {
+		rotation, ok := a["rotation"].(map[string]any)
+		if !ok || len(asArray(rotation["days"])) != 7 {
+			t.Fatalf("missing daily rotation stats: %v", rotation)
+		}
 		if a["label"] == "quota" {
+			if rotation["rounds"] != float64(1) || rotation["switches"] != float64(1) || rotation["completed"] != float64(0) {
+				t.Fatalf("incorrect quota attribution: %v", rotation)
+			}
 			until, _ := a["upstreamCooldownUntil"].(string)
 			if until == "" || strings.HasPrefix(until, "0001-") {
 				t.Fatalf("quota account not cooling: %v", a)
 			}
+		} else if rotation["rounds"] != float64(0) || rotation["completed"] != float64(3) {
+			t.Fatalf("incorrect successful account stats: %v", rotation)
 		}
 	}
 }
