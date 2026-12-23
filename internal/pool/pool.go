@@ -137,6 +137,7 @@ type SessionPin struct {
 type stateFile struct {
 	Version              int       `json:"version"`
 	HostID               string    `json:"hostId"`
+	RecoveryModel        string    `json:"recoveryModel,omitempty"`
 	CredentialGeneration uint64    `json:"credentialGeneration,omitempty"`
 	Accounts             []Account `json:"accounts"`
 }
@@ -146,6 +147,7 @@ type Pool struct {
 	mu              sync.RWMutex
 	path            string
 	hostID          string
+	recoveryModel   string
 	credGen         uint64
 	accounts        map[string]*Account
 	sessionTTL      time.Duration
@@ -228,6 +230,7 @@ func OpenWithClock(path string, sessionTTL time.Duration, now func() time.Time) 
 		}
 	}
 	p.credGen = state.CredentialGeneration
+	p.recoveryModel = state.RecoveryModel
 	for i := range state.Accounts {
 		account := state.Accounts[i]
 		if account.ID == "" {
@@ -405,7 +408,7 @@ func (p *Pool) saveLockedWithOverrides(overrides map[string]*Account, additions 
 		}
 		return accounts[i].CreatedAt.Before(accounts[j].CreatedAt)
 	})
-	state := stateFile{Version: stateVersion, HostID: p.hostID, CredentialGeneration: p.credGen, Accounts: accounts}
+	state := stateFile{Version: stateVersion, HostID: p.hostID, RecoveryModel: p.recoveryModel, CredentialGeneration: p.credGen, Accounts: accounts}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err

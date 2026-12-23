@@ -1876,6 +1876,16 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
             </div>
           </div>
 
+          <div class="toolbar-group" style="margin-bottom:14px">
+            <label for="recoveryModel">冷却探活模型</label>
+            <select class="select" style="width:auto;max-width:100%" id="recoveryModel" onchange="editRecoveryModel()">
+              <option value="">自动 · 跟随触发冷却的模型</option>
+            </select>
+            <input id="customRecoveryModel" class="input hidden" style="width:200px" maxlength="128" aria-label="自定义探活模型 ID" placeholder="输入模型 ID" oninput="editRecoveryModel()">
+            <button type="button" class="btn xs" id="saveRecoveryModel" onclick="saveRecoveryModel()" disabled>保存</button>
+            <span class="muted" style="font-size:12px" id="recoveryModelHint"></span>
+          </div>
+
           <p class="scope-note">口径：先通过官方 SIWC 完成登录入池，再复用浏览器已登录态顺手复制 chatgpt.com/api/auth/session JSON（或官网设置页抓包 cURL）即可查询 5 小时与 7 天独立额度，全程不走 Codex 授权。</p>
 
           <div class="metric-strip">
@@ -2558,6 +2568,7 @@ const state = {
   proxies: { entries: [], subscriptions: [] },
   clientConfig: null,
   models: [],
+  recoveryModelDirty: false,
   apiKeys: [],
   keyVisible: {},
   generatedSecret: '',
@@ -3415,7 +3426,50 @@ function tableWinCell(win, emptyHtml) {
   '</div>';
 }
 
+function renderRecoveryModel() {
+  const saved = state.overview?.recoveryModel || '';
+  $('recoveryModelHint').textContent = saved ? '全池探活使用 ' + saved + '，不影响正常请求' : '自动模式：无原模型或原模型为 5.4 mini 时用 gpt-5.4';
+  if (state.recoveryModelDirty) return;
+  const select = $('recoveryModel');
+  const models = new Set(state.models.map(model => model.id).filter(id => id && id !== 'gpt-5.4-mini'));
+  if (saved) models.add(saved);
+  const options = '<option value="">自动 · 跟随触发冷却的模型</option>' +
+    [...models].map(id => '<option value="' + esc(id) + '">' + esc(id) + '</option>').join('') +
+    '<option value="!custom">自定义模型…</option>';
+  if (select.innerHTML !== options) select.innerHTML = options;
+  select.value = saved;
+  $('customRecoveryModel').classList.add('hidden');
+  $('saveRecoveryModel').disabled = true;
+}
+function editRecoveryModel() {
+  const value = $('recoveryModel').value;
+  const custom = value === '!custom';
+  $('customRecoveryModel').classList.toggle('hidden', !custom);
+  state.recoveryModelDirty = value !== (state.overview?.recoveryModel || '');
+  $('saveRecoveryModel').disabled = !state.recoveryModelDirty || (custom && !$('customRecoveryModel').value.trim());
+}
+async function saveRecoveryModel() {
+  const select = $('recoveryModel');
+  const custom = $('customRecoveryModel');
+  const model = select.value === '!custom' ? custom.value.trim() : select.value;
+  if ($('saveRecoveryModel').disabled) return;
+  select.disabled = custom.disabled = $('saveRecoveryModel').disabled = true;
+  try {
+    const result = await api('/admin/api/recovery-model', { method: 'PUT', body: JSON.stringify({model}) });
+    state.overview.recoveryModel = result.recoveryModel;
+    state.recoveryModelDirty = false;
+    custom.value = '';
+    renderRecoveryModel();
+    toast('已保存，下次冷却探活生效');
+  } catch (err) {
+    editRecoveryModel();
+    showError(err);
+  } finally {
+    select.disabled = custom.disabled = false;
+  }
+}
 function renderAccounts() {
+  renderRecoveryModel();
   renderPoolSummary();
   if (state.rotationId) renderRotation();
   const container = $('accounts');
@@ -4489,6 +4543,7 @@ async function loadModels(fresh = false) {
     const data = await api('/admin/api/models' + (fresh ? '?fresh=1' : ''));
     const list = Array.isArray(data && data.data) ? data.data : [];
     state.models = list;
+    renderRecoveryModel();
     $('modelsCount').textContent = list.length + ' 个模型';
     $('modelChips').innerHTML = list.map(m =>
       '<button type="button" class="model-chip" title="点击复制模型 ID" onclick="copyText(\'' + esc(m.id) + '\')">' + esc(m.id) + '</button>'

@@ -79,6 +79,33 @@ func adminRequest(h *Handler, method, path, body string, authenticated bool) *ht
 	return recorder
 }
 
+func TestRecoveryModelSettings(test *testing.T) {
+	harness := newAdminHarness(test)
+	const path = "/admin/api/recovery-model"
+	update := func(body string, authenticated bool, expected int) {
+		test.Helper()
+		response := adminRequest(harness.handler, http.MethodPut, path, body, authenticated)
+		if response.Code != expected {
+			test.Fatalf("status=%d, body=%s", response.Code, response.Body.String())
+		}
+	}
+	update(`{"model":"custom"}`, false, http.StatusUnauthorized)
+	update(`{"model":"  custom/fast:1  "}`, true, http.StatusOK)
+	for _, invalid := range []string{`{}`, `{"model":null}`, `{"model":"bad\nmodel"}`, `{"model":"` + strings.Repeat("a", 129) + `"}`} {
+		update(invalid, true, http.StatusBadRequest)
+	}
+	overview := adminRequest(harness.handler, http.MethodGet, "/admin/api/overview", "", true)
+	if !strings.Contains(overview.Body.String(), `"recoveryModel":"custom/fast:1"`) || harness.pool.ProbeModel("original") != "custom/fast:1" {
+		test.Fatalf("missing recovery override: %s", overview.Body.String())
+	}
+	update(`{"model":""}`, true, http.StatusOK)
+	for trigger, want := range map[string]string{"": "gpt-5.4", "gpt-5.4-mini": "gpt-5.4", "original": "original"} {
+		if got := harness.pool.ProbeModel(trigger); got != want {
+			test.Fatalf("trigger=%q, got=%q, want=%q", trigger, got, want)
+		}
+	}
+}
+
 func TestAdminAuthRequiredAndAccountsAreSanitized(t *testing.T) {
 	h := newAdminHarness(t)
 	if got := adminRequest(h.handler, http.MethodGet, "/admin/api/accounts", "", false).Code; got != http.StatusUnauthorized {

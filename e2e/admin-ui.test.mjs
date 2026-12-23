@@ -337,6 +337,38 @@ function rotationPage() {
   return ui;
 }
 
+test('recovery model supports selection, custom IDs and returning to automatic mode', async () => {
+  const requests = [];
+  const ui = browser({api: async (path, options) => {
+    assert.equal(path, '/admin/api/recovery-model');
+    assert.equal(options.method, 'PUT');
+    const {model} = JSON.parse(options.body);
+    requests.push(model);
+    return {recoveryModel: model};
+  }});
+  ui.include('function esc(', 'function safeUrl(');
+  ui.include('function renderRecoveryModel(', 'function renderAccounts(');
+  ui.run('state.overview = {}; state.models = [{id:"live-model"}, {id:"gpt-5.4-mini"}]; renderRecoveryModel()');
+  const select = ui.node('recoveryModel');
+  assert.match(select.innerHTML, /live-model/);
+  assert.doesNotMatch(select.innerHTML, /gpt-5\.4-mini/);
+  select.value = 'live-model';
+  await ui.run('editRecoveryModel(); saveRecoveryModel()');
+  select.value = '!custom';
+  ui.run('editRecoveryModel()');
+  assert.equal(ui.node('saveRecoveryModel').disabled, true);
+  ui.node('customRecoveryModel').value = 'new-model';
+  ui.run('editRecoveryModel(); state.models = []; renderRecoveryModel()');
+  assert.equal(select.value, '!custom');
+  await ui.run('saveRecoveryModel()');
+  assert.equal(select.value, 'new-model');
+  assert.match(select.innerHTML, /new-model/);
+  select.value = '';
+  await ui.run('editRecoveryModel(); saveRecoveryModel()');
+  assert.deepEqual(requests, ['live-model', 'new-model', '']);
+  assert.equal(ui.node('saveRecoveryModel').disabled, true);
+});
+
 test('rotation summary separates limits and switches and excludes disabled or stale quota', () => {
   const ui = rotationPage();
   ui.run('state.filter.sort = "rounds-desc"; renderAccounts()');

@@ -137,7 +137,10 @@ func TestRecoveryRestoresOverdueAccountAfterRestart(test *testing.T) {
 		test.Fatal(err)
 	}
 	id := addGatewayAccount(test, original, "first@example.com", "primary")
-	if err := original.SetGenerationCooldown(id, "quota", past.Add(time.Minute), "quota", false, "gpt-5"); err != nil {
+	if err := original.SetGenerationCooldown(id, "quota", past.Add(time.Minute), "quota", false, "gpt-5.4-mini"); err != nil {
+		test.Fatal(err)
+	}
+	if err := original.SetRecoveryModel("custom-probe"); err != nil {
 		test.Fatal(err)
 	}
 	if err := original.SetEnabled(id, false); err != nil {
@@ -155,8 +158,8 @@ func TestRecoveryRestoresOverdueAccountAfterRestart(test *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		hits.Add(1)
 		body, _ := io.ReadAll(request.Body)
-		if !strings.Contains(string(body), `"model":"gpt-5"`) {
-			test.Error("lost model after restart")
+		if !strings.Contains(string(body), `"model":"custom-probe"`) {
+			test.Error("lost recovery override after restart")
 		}
 		writer.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(writer, finalSSE(simpleResponse("verified", "OK")))

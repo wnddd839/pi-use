@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -182,6 +183,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.oauthComplete(w, r)
 	case path == "/models" && r.Method == http.MethodGet:
 		h.models(w, r)
+	case path == "/recovery-model" && r.Method == http.MethodPut:
+		h.setRecoveryModel(w, r)
 	case path == "/usage" && r.Method == http.MethodGet:
 		h.usage(w, r)
 	case path == "/accounts/import" && r.Method == http.MethodPost:
@@ -274,9 +277,32 @@ func (h *Handler) overview(w http.ResponseWriter, _ *http.Request) {
 		"accounts":          publicAccounts(h.Pool),
 		"config":            h.configPublic(),
 		"hostId":            h.Pool.HostID(),
+		"recoveryModel":     h.Pool.RecoveryModel(),
 		"callbackListening": callbackListening,
 		"time":              time.Now().Format(time.RFC3339Nano),
 	})
+}
+
+var recoveryModelID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
+
+func (h *Handler) setRecoveryModel(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Model *string `json:"model"`
+	}
+	if err := h.decodeBody(w, r, &input); err != nil || input.Model == nil {
+		writeError(w, http.StatusBadRequest, "请提供探活模型 ID，空字符串表示自动选择")
+		return
+	}
+	model := strings.TrimSpace(*input.Model)
+	if model != "" && !recoveryModelID.MatchString(model) {
+		writeError(w, http.StatusBadRequest, "探活模型 ID 格式不正确或超过 128 个字符")
+		return
+	}
+	if err := h.Pool.SetRecoveryModel(model); err != nil {
+		writeError(w, http.StatusInternalServerError, "探活模型保存失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"recoveryModel": model})
 }
 
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {

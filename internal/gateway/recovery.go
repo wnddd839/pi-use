@@ -63,10 +63,7 @@ func (s *Service) runRecovery(ctx context.Context) {
 func (s *Service) probeRecovery(parent context.Context, account pool.AccountSnapshot) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
-	model := account.CooldownModel
-	if model == "" {
-		model = "gpt-5.4-mini"
-	}
+	model := s.Pool.ProbeModel(account.CooldownModel)
 	payload, _ := json.Marshal(map[string]string{"model": model, "input": "Reply OK only."})
 	request := upstream.Request{Proxy: account.Proxy, Payload: payload}
 	var limits *upstream.RateLimitUpdate

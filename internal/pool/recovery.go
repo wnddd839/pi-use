@@ -1,10 +1,43 @@
 package pool
 
 import (
+	"strings"
 	"time"
 
 	"pi-codex/internal/quota"
 )
+
+func (p *Pool) RecoveryModel() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.recoveryModel
+}
+
+func (p *Pool) SetRecoveryModel(model string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	previous := p.recoveryModel
+	if previous == model {
+		return nil
+	}
+	p.recoveryModel = model
+	if err := p.saveLocked(); err != nil {
+		p.recoveryModel = previous
+		return err
+	}
+	return nil
+}
+
+func (p *Pool) ProbeModel(trigger string) string {
+	if model := p.RecoveryModel(); model != "" {
+		return model
+	}
+	trigger = strings.TrimSpace(trigger)
+	if trigger == "" || strings.EqualFold(trigger, "gpt-5.4-mini") {
+		return "gpt-5.4"
+	}
+	return trigger
+}
 
 func (p *Pool) EnableRecovery() bool {
 	p.mu.Lock()
