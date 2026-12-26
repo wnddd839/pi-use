@@ -502,6 +502,11 @@ func TestResponsesStreamAndNonStream(t *testing.T) {
 	if usage["output_tokens"].(float64) != 9 {
 		t.Fatalf("usage wrong: %v", usage)
 	}
+	for _, request := range fake.responsesRequests() {
+		if _, present := request.Body["service_tier"]; present {
+			t.Fatal("gateway forced a service tier on an ordinary request")
+		}
+	}
 }
 
 func TestChatCompletions(t *testing.T) {
@@ -982,7 +987,7 @@ func TestModelsConversionAndFallback(t *testing.T) {
 		t.Fatalf("display_name missing: %v", names)
 	}
 	sol := decoded["data"].([]any)[0].(map[string]any)
-	if sol["context_window"] != float64(500000) || sol["context_length"] != float64(500000) || sol["max_context_window"] != float64(872000) {
+	if sol["context_window"] != float64(512000) || sol["context_length"] != float64(512000) || sol["max_context_window"] != float64(512000) {
 		t.Fatalf("context metadata missing: %v", sol)
 	}
 	if sol["reasoning"] != true || sol["default_reasoning_level"] != "low" {
@@ -1004,7 +1009,7 @@ func TestModelsConversionAndFallback(t *testing.T) {
 	body, _ = io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	var single map[string]any
-	if err := json.Unmarshal(body, &single); err != nil || resp.StatusCode != 200 || single["id"] != "gpt-6.2-sol" || single["context_window"] != float64(500000) {
+	if err := json.Unmarshal(body, &single); err != nil || resp.StatusCode != 200 || single["id"] != "gpt-6.2-sol" || single["context_window"] != float64(512000) {
 		t.Fatalf("single model status=%d body=%s", resp.StatusCode, body)
 	}
 	resp, err = getWithKey(g.base+"/v1/models/nope", g.key)
@@ -1034,7 +1039,11 @@ func TestModelsConversionAndFallback(t *testing.T) {
 	}
 	var fallbackIDs []string
 	for _, entry := range fallback["data"].([]any) {
-		fallbackIDs = append(fallbackIDs, entry.(map[string]any)["id"].(string))
+		model := entry.(map[string]any)
+		if model["context_window"] != 512000.0 {
+			t.Fatalf("incorrect fallback window: %v", model)
+		}
+		fallbackIDs = append(fallbackIDs, model["id"].(string))
 	}
 	if len(fallbackIDs) == 0 || fallbackIDs[0] != "gpt-6.2-sol" {
 		t.Fatalf("fallback list wrong: %v", fallbackIDs)

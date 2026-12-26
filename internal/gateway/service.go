@@ -20,6 +20,7 @@ import (
 
 const (
 	defaultMaxCooldownWait = 15 * time.Second
+	defaultContextWindow   = 512_000
 	quotaCalibrationMinGap = 30 * time.Second
 	quotaCalibrationTime   = 20 * time.Second
 )
@@ -758,15 +759,35 @@ func (s *Service) loadModels(ctx context.Context, selection pool.Selection) ([]b
 // ConvertModelsList converts the SIWC model inventory shape
 // {"models":[{"slug":..,"display_name":..,"visibility":..}]} into the OpenAI
 // list shape. Entries with an explicit visibility other than "list" are
-// hidden; server order is preserved. Bodies already carrying a "data" array
-// pass through unchanged.
+// hidden; server order is preserved.
 func ConvertModelsList(body []byte) []byte {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(body, &root); err != nil {
 		return body
 	}
-	if _, hasData := root["data"]; hasData {
-		return body
+	if rawData, hasData := root["data"]; hasData {
+		var entries []map[string]json.RawMessage
+		if json.Unmarshal(rawData, &entries) != nil || len(entries) == 0 {
+			return body
+		}
+		for _, entry := range entries {
+			if entry == nil {
+				continue
+			}
+			for key, value := range modelContextFields(entry) {
+				entry[key] = value
+			}
+		}
+		updated, err := json.Marshal(entries)
+		if err != nil {
+			return body
+		}
+		root["data"] = updated
+		encoded, err := json.Marshal(root)
+		if err != nil {
+			return body
+		}
+		return encoded
 	}
 	rawModels, hasModels := root["models"]
 	if !hasModels {
@@ -819,21 +840,56 @@ func decodeModelField(entry map[string]json.RawMessage, key string, dst any) {
 	}
 }
 
+func modelContextFields(entry map[string]json.RawMessage) map[string]json.RawMessage {
+	var limit map[string]json.RawMessage
+	decodeModelField(entry, "limit", &limit)
+	if limit == nil {
+		limit = make(map[string]json.RawMessage)
+	}
+	var window, inputLimit int64
+	decodeModelField(entry, "max_context_window", &window)
+	if window <= 0 {
+		decodeModelField(entry, "context_window", &window)
+	}
+	if window <= 0 {
+		decodeModelField(entry, "context_length", &window)
+	}
+	if window <= 0 {
+		decodeModelField(limit, "context", &window)
+	}
+	decodeModelField(entry, "max_input_tokens", &inputLimit)
+	if window <= 0 {
+		window = inputLimit
+	}
+	if window <= 0 || window > defaultContextWindow {
+		window = defaultContextWindow
+	}
+	rawWindow, _ := json.Marshal(window)
+	fields := map[string]json.RawMessage{
+		"context_window":     rawWindow,
+		"max_context_window": rawWindow,
+		"context_length":     rawWindow,
+		"max_input_tokens":   rawWindow,
+	}
+	if inputLimit > 0 && inputLimit < window {
+		fields["max_input_tokens"] = entry["max_input_tokens"]
+	}
+	limit["context"] = rawWindow
+	fields["limit"], _ = json.Marshal(limit)
+	return fields
+}
+
 // addModelMetadata exposes the SIWC context window, reasoning levels, and input
 // modalities in the field names common OpenAI-compatible clients read
 // (OpenAI/LiteLLM style, OpenCode/models.dev style, and Codex style).
 func addModelMetadata(model map[string]any, entry map[string]json.RawMessage, defaultLevel string) {
-	var contextWindow, maxContextWindow int64
-	decodeModelField(entry, "context_window", &contextWindow)
-	decodeModelField(entry, "max_context_window", &maxContextWindow)
-	if contextWindow > 0 {
-		model["context_window"] = contextWindow
-		model["context_length"] = contextWindow
-		model["max_input_tokens"] = contextWindow
-		model["limit"] = map[string]any{"context": contextWindow}
+	for key, value := range modelContextFields(entry) {
+		model[key] = value
 	}
-	if maxContextWindow > 0 {
-		model["max_context_window"] = maxContextWindow
+	for _, key := range []string{"service_tiers", "additional_speed_tiers", "supported_service_tiers"} {
+		if value, present := entry[key]; present {
+			model[key] = value
+		}
 	}
 	var levels []struct {
 		Effort      string `json:"effort"`
@@ -904,8 +960,13 @@ func FallbackModels() []byte {
 	now := int64(1_700_000_000)
 	ids := []string{"gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.3-codex"}
 	data := make([]any, 0, len(ids))
+	contextFields := modelContextFields(nil)
 	for _, id := range ids {
-		data = append(data, map[string]any{"id": id, "object": "model", "created": now, "owned_by": "openai"})
+		model := map[string]any{"id": id, "object": "model", "created": now, "owned_by": "openai"}
+		for key, value := range contextFields {
+			model[key] = value
+		}
+		data = append(data, model)
 	}
 	encoded, _ := json.Marshal(map[string]any{"object": "list", "data": data})
 	return encoded

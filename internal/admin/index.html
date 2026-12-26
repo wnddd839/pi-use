@@ -4510,12 +4510,19 @@ function setSnippetTab(id) {
   renderSnippet();
 }
 function clientBaseURL() { return window.location.origin.replace(/\/$/, '') + '/v1'; }
+function modelContextWindow(model) {
+  const reported = [model?.max_context_window, model?.context_window, model?.context_length, model?.limit?.context, model?.max_input_tokens]
+    .find(value => Number.isSafeInteger(value) && value > 0);
+  return Math.min(reported ?? 512000, 512000);
+}
 function buildSnippet(id) {
   const base = clientBaseURL();
   const key = (state.apiKeys && state.apiKeys[0] && state.apiKeys[0].preview) || '你的网关APIKey';
   const model = (state.models && state.models[0] && state.models[0].id) || 'gpt-5.4';
   if (id === 'codex') {
-    return '# ~/.codex/config.toml\nmodel_provider = "pi-codex"\nmodel = "' + model + '"\n\n[model_providers.pi-codex]\nname = "pi-codex"\nbase_url = "' + base + '"\nwire_api = "responses"\nenv_key = "PI_CODEX_API_KEY"\n\n# 终端执行：\n# export PI_CODEX_API_KEY="' + key + '"\n# codex "检查当前项目结构"';
+    const context = 'model_context_window = ' + modelContextWindow(state.models?.[0]) + '\n';
+    return '# ~/.codex/config.toml\nmodel_provider = "pi-codex"\nmodel = ' + JSON.stringify(model) + '\n' +
+      context + '# service_tier = "fast"  # 需要 Fast 时取消本行注释\n\n[model_providers.pi-codex]\nname = "pi-codex"\nbase_url = "' + base + '"\nwire_api = "responses"\nenv_key = "PI_CODEX_API_KEY"\n\n# 终端执行：\n# export PI_CODEX_API_KEY="' + key + '"\n# codex "检查当前项目结构"';
   }
   if (id === 'opencode') {
     return '// ~/.config/opencode/opencode.json\n{\n  "provider": {\n    "pi-codex": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "pi-codex",\n      "options": {\n        "baseURL": "' + base + '",\n        "apiKey": "{env:PI_CODEX_API_KEY}"\n      },\n      "models": {\n        "' + model + '": { "name": "' + model + '" }\n      }\n    }\n  },\n  "model": "pi-codex/' + model + '"\n}';
@@ -4545,9 +4552,11 @@ async function loadModels(fresh = false) {
     state.models = list;
     renderRecoveryModel();
     $('modelsCount').textContent = list.length + ' 个模型';
-    $('modelChips').innerHTML = list.map(m =>
-      '<button type="button" class="model-chip" title="点击复制模型 ID" onclick="copyText(\'' + esc(m.id) + '\')">' + esc(m.id) + '</button>'
-    ).join('') || '<span class="muted">暂无可用模型</span>';
+    $('modelChips').innerHTML = list.map(model => {
+      const context = ' · ' + fmtNum(modelContextWindow(model)) + ' tokens';
+      return '<button type="button" class="model-chip" title="点击复制模型 ID" data-model="' + esc(model.id) +
+        '" onclick="copyText(this.dataset.model)">' + esc(model.id) + context + '</button>';
+    }).join('') || '<span class="muted">暂无可用模型</span>';
     renderSnippet();
     if (fresh) toast('已从上游刷新模型列表');
   } catch (err) {

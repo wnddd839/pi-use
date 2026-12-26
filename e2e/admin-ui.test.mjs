@@ -308,6 +308,15 @@ test('generated client snippets use the browser origin behind an HTTPS proxy', (
   const snippet = ui.run('buildSnippet("codex")');
   assert.match(snippet, /base_url = "https:\/\/gateway\.example\.com\/v1"/);
   assert.ok(!snippet.includes('http://gateway.example.com'));
+  assert.match(snippet, /^model_context_window = 512000$/m);
+  assert.doesNotMatch(snippet, /^service_tier/m);
+  ui.run('state.models = [{id:"test-model", context_window:256000, max_context_window:872000}]');
+  const extended = ui.run('buildSnippet("codex")').split('[model_providers.pi-codex]')[0];
+  assert.match(extended, /^model_context_window = 512000$/m);
+  assert.match(extended, /^# service_tier = "fast"/m);
+  assert.doesNotMatch(extended, /^service_tier/m);
+  ui.run('state.models = [{id:"small", max_context_window:128000}]');
+  assert.match(ui.run('buildSnippet("codex")'), /^model_context_window = 128000$/m);
 });
 
 test('webTokenStatus reports auto-renewal when a login cookie is bound', async () => {

@@ -71,6 +71,10 @@ func simpleResponse(id, text string) map[string]any {
 func TestProxyResponsesFailsOverQuotaBeforeCommit(t *testing.T) {
 	var hits atomic.Int32
 	service, accountPool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload["service_tier"] != "priority" {
+			t.Errorf("requested priority lost on attempt: %v, %v", payload, err)
+		}
 		hit := hits.Add(1)
 		if hit == 1 {
 			w.Header().Set("Content-Type", "application/json")
@@ -84,7 +88,7 @@ func TestProxyResponsesFailsOverQuotaBeforeCommit(t *testing.T) {
 	firstID := addGatewayAccount(t, accountPool, "a@example.com", "access-a")
 	addGatewayAccount(t, accountPool, "b@example.com", "access-b")
 	recorder := httptest.NewRecorder()
-	service.ProxyResponses(context.Background(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello"}`), SessionID: "conversation"})
+	service.ProxyResponses(t.Context(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","input":"hello","service_tier":"priority"}`), SessionID: "conversation"})
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -173,6 +177,40 @@ func TestAuthErrorForcesOneRefreshAndRetriesSameAccount(t *testing.T) {
 	}
 }
 
+func TestModelContextAndFastMetadata(test *testing.T) {
+	list := ConvertModelsList([]byte(`{"models":[
+		{"slug":"large","context_window":256000,"max_context_window":1000000,"additional_speed_tiers":["fast"]},
+		{"slug":"limited","context_window":256000},
+		{"slug":"unknown"}
+	]}`))
+	large, _ := FindModel(list, "large")
+	if large["context_window"] != 512000.0 || large["context_length"] != 512000.0 || large["max_input_tokens"] != 512000.0 ||
+		large["limit"].(map[string]any)["context"] != 512000.0 || large["additional_speed_tiers"].([]any)[0] != "fast" {
+		test.Fatalf("missing extended model metadata: %v", large)
+	}
+	limited, _ := FindModel(list, "limited")
+	unknown, _ := FindModel(list, "unknown")
+	if limited["context_window"] != 256000.0 || limited["additional_speed_tiers"] != nil || unknown["context_window"] != 512000.0 {
+		test.Fatalf("incorrect smaller or default model window: %s", list)
+	}
+	openAI := ConvertModelsList([]byte(`{"object":"list","data":[
+		{"id":"max-only","max_context_window":872000,"max_input_tokens":480000,"limit":{"output":72000},"custom":true},
+		{"id":"nested","limit":{"context":128000}},
+		{"id":"no-window"}
+	]}`))
+	model, _ := FindModel(openAI, "max-only")
+	limit, _ := model["limit"].(map[string]any)
+	if model["context_window"] != 512000.0 || model["max_input_tokens"] != 480000.0 || limit["context"] != 512000.0 ||
+		limit["output"] != 72000.0 || model["custom"] != true {
+		test.Fatalf("corrupted OpenAI-shaped model metadata: %s", openAI)
+	}
+	nested, _ := FindModel(openAI, "nested")
+	noWindow, _ := FindModel(openAI, "no-window")
+	if nested["context_window"] != 128000.0 || noWindow["context_window"] != 512000.0 {
+		test.Fatalf("incorrect OpenAI-shaped model window: %s", openAI)
+	}
+}
+
 func TestModelsSingleflightCachesConcurrentCalls(t *testing.T) {
 	var hits atomic.Int32
 	service, accountPool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -221,6 +259,9 @@ func TestProxyChatCompletionsNonStreamEndToEnd(t *testing.T) {
 		if input, ok := payload["input"].([]any); ok && len(input) == 2 {
 			sawTranslatedInput.Store(true)
 		}
+		if payload["service_tier"] != "fast" {
+			t.Errorf("lost requested Fast tier: %v", payload["service_tier"])
+		}
 		if payload["stream"] != true || payload["store"] != false {
 			t.Errorf("upstream stream/store not forced: %+v", payload)
 		}
@@ -229,7 +270,7 @@ func TestProxyChatCompletionsNonStreamEndToEnd(t *testing.T) {
 	})
 	addGatewayAccount(t, accountPool, "chat@example.com", "access-chat")
 	recorder := httptest.NewRecorder()
-	service.ProxyChatCompletions(context.Background(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hello"}]}`)})
+	service.ProxyChatCompletions(t.Context(), recorder, ProxyInput{Body: []byte(`{"model":"gpt-5","service_tier":"fast","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hello"}]}`)})
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 	}

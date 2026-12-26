@@ -148,6 +148,7 @@ Reference verified from installed official `@earendil-works/pi-ai`:
 - `GET /health` — liveness probe (`{"status":"ok"}`)
 - `GET /readyz` — readiness probe (reports enabled/healthy account counts)
 - `GET /v1/models` (and alias `GET /models`) — OpenAI model list (fetched from upstream via an active account, 60s cache + singleflight, fallback to curated OpenAI models)
+  - Model discovery advertises at most 512,000 tokens. Prefer the upstream maximum, then the reported window, defaulting to 512,000 for missing metadata and fallback models. Keep `context_window`, `max_context_window`, `context_length` and `limit.context` consistent, respect smaller `max_input_tokens`, and retain other limit fields. This is a client hint, not request truncation. Forward the caller's `service_tier` unchanged on both generation endpoints, including retries.
 - `POST /v1/responses` (and alias `POST /responses`) — **Primary OpenAI Responses API**:
   - `stream: true`: pass through named SSE events with immediate flush + keep-alive pings (`: keep-alive\n\n`).
   - `stream: false` (or omitted): call upstream with `stream: true`, aggregate until `response.completed` / `response.incomplete` / `response.failed`, and return standard OpenAI `response` JSON object.
