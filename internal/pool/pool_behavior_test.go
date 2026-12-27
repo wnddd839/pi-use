@@ -353,7 +353,7 @@ func TestHealthAwareSelectionAndInFlightBalancing(t *testing.T) {
 }
 
 func TestCooldownExpiryRestoresSelectionWithoutLosingBackoff(test *testing.T) {
-	for _, strategy := range []string{StrategyFillFirst, StrategyRoundRobin} {
+	for _, strategy := range []string{StrategyFillFirst, StrategyRoundRobin, StrategyLeastUsage} {
 		test.Run(strategy, func(test *testing.T) {
 			now := time.Now().UTC()
 			accounts, err := OpenWithClock(filepath.Join(test.TempDir(), "state.json"), time.Hour, func() time.Time { return now })

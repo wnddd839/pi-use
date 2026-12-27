@@ -1151,8 +1151,6 @@ func TestIneligibleAccountFailsOver(t *testing.T) {
 func TestEdgeBlockedAccountFailsOver(t *testing.T) {
 	fake := newFakeUpstream(t)
 	g := startGateway(t, fake)
-	// fill_first prefers the earliest-created account, so the edge-blocked
-	// account imported first is tried before the healthy one.
 	g.importAccounts(t, account("edge", "tok-edge"), account("ok", "tok-ok"))
 	headers := map[string]string{"Session-Id": "edge-failover-test"}
 	for i := 0; i < 2; i++ {

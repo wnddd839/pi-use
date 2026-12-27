@@ -52,7 +52,7 @@ func (g *gateway) accountIDs(t *testing.T) map[string]string {
 	return ids
 }
 
-func TestFillFirstAndSessionCacheHints(t *testing.T) {
+func TestLeastUsageAndSessionCacheHints(t *testing.T) {
 	fake := newFakeUpstream(t)
 	g := startGateway(t, fake)
 	first := account("first", "tok-first")
@@ -93,15 +93,17 @@ func TestFillFirstAndSessionCacheHints(t *testing.T) {
 		t.Fatalf("client prompt_cache_key was replaced: %+v", explicit)
 	}
 
-	chat := func(messages ...map[string]string) recordedRequest {
-		return post("/v1/chat/completions", map[string]any{"model": "gpt-5.1", "messages": messages}, nil, "tok-first")
+	chat := func(token string, messages ...map[string]string) recordedRequest {
+		return post("/v1/chat/completions", map[string]any{"model": "gpt-5.1", "messages": messages}, nil, token)
 	}
 	system := map[string]string{"role": "system", "content": "answer briefly"}
 	user := map[string]string{"role": "user", "content": "first turn"}
 	next := map[string]string{"role": "user", "content": "another turn"}
-	a, b, c := chat(system, user), chat(system, user, map[string]string{"role": "assistant", "content": "done"}, next), chat(system, next)
-	if key := a.Body["prompt_cache_key"]; key == nil || key != b.Body["prompt_cache_key"] || key == c.Body["prompt_cache_key"] {
-		t.Fatalf("chat prefix affinity wrong: %v, %v, %v", a.Body, b.Body, c.Body)
+	start := chat("tok-first", system, user)
+	followup := chat("tok-first", system, user, map[string]string{"role": "assistant", "content": "done"}, next)
+	independent := chat("tok-second", system, next)
+	if key := start.Body["prompt_cache_key"]; key == nil || key != followup.Body["prompt_cache_key"] || key == independent.Body["prompt_cache_key"] {
+		t.Fatalf("chat prefix affinity wrong: %v, %v, %v", start.Body, followup.Body, independent.Body)
 	}
 }
 
@@ -149,10 +151,11 @@ func TestScopedSubKeys(t *testing.T) {
 		Key          struct{ ID, Strategy string }
 		GeneratedKey string
 	}
-	if err := json.Unmarshal(raw, &created); err != nil || created.Key.Strategy != "fill_first" || created.GeneratedKey == "" {
+	if err := json.Unmarshal(raw, &created); err != nil || created.Key.Strategy != "least_usage" || created.GeneratedKey == "" {
 		t.Fatalf("create result invalid: %v", err)
 	}
 	key, path := created.GeneratedKey, keysPath+"/"+created.Key.ID
+	g.call(t, "PATCH", path, "", map[string]any{"strategy": "fill_first"}, 200)
 	list, _ := g.call(t, "GET", keysPath, "", nil, 200)
 	if bytes.Contains(list, []byte(key)) {
 		t.Fatal("list leaked the child secret")

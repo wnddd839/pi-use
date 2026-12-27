@@ -17,9 +17,11 @@ func TestNonStreamSSEErrorFailsOverBeforeCommitForChatAndResponses(t *testing.T)
 	for name, chat := range map[string]bool{"chat": true, "responses": false} {
 		t.Run(name, func(t *testing.T) {
 			var hits atomic.Int32
+			var firstWasB atomic.Bool
 			service, pool, _ := newGatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				if hits.Add(1) == 1 {
+					firstWasB.Store(r.Header.Get("Authorization") == "Bearer sse-error-b")
 					_, _ = w.Write([]byte(errorSSE("temporary upstream failure")))
 					return
 				}
@@ -27,10 +29,6 @@ func TestNonStreamSSEErrorFailsOverBeforeCommitForChatAndResponses(t *testing.T)
 			})
 			idA := addGatewayAccount(t, pool, "sse-error-a@example.com", "sse-error-a")
 			idB := addGatewayAccount(t, pool, "sse-error-b@example.com", "sse-error-b")
-			firstID, secondID := idA, idB
-			if secondID < firstID {
-				firstID, secondID = secondID, firstID
-			}
 
 			recorder := httptest.NewRecorder()
 			if chat {
@@ -43,6 +41,10 @@ func TestNonStreamSSEErrorFailsOverBeforeCommitForChatAndResponses(t *testing.T)
 			}
 			if hits.Load() != 2 {
 				t.Fatalf("hits=%d, want exactly injected error plus failover success", hits.Load())
+			}
+			firstID, secondID := idA, idB
+			if firstWasB.Load() {
+				firstID, secondID = secondID, firstID
 			}
 			first, ok := pool.Get(firstID)
 			if !ok {

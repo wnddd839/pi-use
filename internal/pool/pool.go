@@ -4,6 +4,7 @@
 package pool
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -109,6 +110,7 @@ type Account struct {
 	Quota            *quota.Snapshot `json:"quota,omitempty"`
 	Stats            Stats           `json:"stats"`
 	RotationDays     []RotationDay   `json:"rotationDays,omitempty"`
+	UsageBuckets     []usageBucket   `json:"usageBuckets,omitempty"`
 	QuotaRoundActive bool            `json:"quotaRoundActive,omitempty"`
 
 	// pendingRotation is intentionally unexported and therefore never present
@@ -374,6 +376,7 @@ func copyAccount(account *Account) AccountSnapshot {
 	copy := *account
 	copy.Quota = cloneQuota(account.Quota)
 	copy.RotationDays = slices.Clone(account.RotationDays)
+	copy.UsageBuckets = slices.Clone(account.UsageBuckets)
 	return AccountSnapshot{Account: copy}
 }
 
@@ -537,6 +540,7 @@ func (p *Pool) upsertOAuthLocked(completion oauth.Completion, targetID, prospect
 	}
 	if conflict && completion.AllowIdentityReplace {
 		staged.RotationDays = nil
+		staged.UsageBuckets = nil
 		staged.QuotaRoundActive = false
 		staged.WebSessionToken = ""
 		staged.WebSessionCookie = ""
@@ -903,12 +907,13 @@ const StrategyFillFirst = "fill_first"
 // StrategyRoundRobin spreads requests by least-recent use.
 const StrategyRoundRobin = "round_robin"
 
+const StrategyLeastUsage = "least_usage"
+
 // Selection restricts and orders account choice for one API key.
 type Selection struct {
 	// Accounts is an ordered allow-list. Nil is unrestricted; an empty
 	// non-nil list does not allow any account.
 	Accounts []string
-	// Strategy is StrategyFillFirst or StrategyRoundRobin (the default).
 	Strategy string
 }
 
@@ -982,40 +987,7 @@ func (p *Pool) acquire(sessionKey string, sel Selection, tried map[string]bool, 
 		if len(candidates) == 0 {
 			return AccountSnapshot{}, nil, ErrNoAvailableAccounts
 		}
-		fillFirst := sel.Strategy == StrategyFillFirst
-		sort.SliceStable(candidates, func(i, j int) bool {
-			iFails, jFails := candidates[i].selectionPenalty(now), candidates[j].selectionPenalty(now)
-			if iFails != jFails {
-				return iFails < jFails
-			}
-			if fillFirst {
-				if sel.Accounts != nil {
-					return false // Keep precedence from the allow-list.
-				}
-				if !candidates[i].CreatedAt.Equal(candidates[j].CreatedAt) {
-					return candidates[i].CreatedAt.Before(candidates[j].CreatedAt)
-				}
-				return candidates[i].ID < candidates[j].ID
-			}
-			if candidates[i].inFlight != candidates[j].inFlight {
-				return candidates[i].inFlight < candidates[j].inFlight
-			}
-			iLast, jLast := candidates[i].LastUsedAt, candidates[j].LastUsedAt
-			if !iLast.Equal(jLast) {
-				if iLast.IsZero() {
-					return true
-				}
-				if jLast.IsZero() {
-					return false
-				}
-				return iLast.Before(jLast)
-			}
-			if candidates[i].lastPick != candidates[j].lastPick {
-				return candidates[i].lastPick < candidates[j].lastPick
-			}
-			return candidates[i].ID < candidates[j].ID
-		})
-		chosen = candidates[0]
+		chosen = selectCandidate(candidates, sel, now)
 	}
 	p.pickSequence++
 	chosen.lastPick = p.pickSequence
@@ -1043,6 +1015,67 @@ func (p *Pool) acquire(sessionKey string, sel Selection, tried map[string]bool, 
 		p.sessions[sessionKey] = SessionPin{AccountID: chosen.ID, ExpiresAt: now.Add(p.sessionTTL)}
 	}
 	return copyAccount(chosen), release, nil
+}
+
+func selectCandidate(candidates []*Account, sel Selection, now time.Time) *Account {
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	fillFirst := sel.Strategy == StrategyFillFirst
+	best := candidates[0]
+	eligible := candidates[:1]
+	for _, candidate := range candidates[1:] {
+		order := cmp.Compare(candidate.selectionPenalty(now), best.selectionPenalty(now))
+		if order == 0 && !fillFirst {
+			order = cmp.Compare(candidate.inFlight, best.inFlight)
+		}
+		if order < 0 {
+			best = candidate
+			eligible = eligible[:0]
+		}
+		if order <= 0 {
+			eligible = append(eligible, candidate)
+		}
+	}
+	if len(eligible) == 1 {
+		return eligible[0]
+	}
+	leastUsage := sel.Strategy == "" || sel.Strategy == StrategyLeastUsage
+	var usage []RecentUsage
+	compareTokens := true
+	if leastUsage {
+		slot := usageSlot(now)
+		usage = make([]RecentUsage, len(eligible))
+		for index, account := range eligible {
+			usage[index] = account.recentUsage(slot)
+			if usage[index].Completed > 0 && usage[index].Tokens == 0 {
+				compareTokens = false
+			}
+		}
+	}
+	winner := 0
+	for index := 1; index < len(eligible); index++ {
+		candidate, current := eligible[index], eligible[winner]
+		order := 0
+		if leastUsage {
+			if compareTokens {
+				order = cmp.Compare(usage[index].Tokens, usage[winner].Tokens)
+			}
+			order = cmp.Or(order, cmp.Compare(usage[index].Completed, usage[winner].Completed))
+		}
+		if !fillFirst {
+			order = cmp.Or(order, candidate.LastUsedAt.Compare(current.LastUsedAt), cmp.Compare(candidate.lastPick, current.lastPick))
+		}
+		if !fillFirst && !leastUsage {
+			order = cmp.Or(order, cmp.Compare(candidate.ID, current.ID))
+		} else if sel.Accounts == nil {
+			order = cmp.Or(order, candidate.CreatedAt.Compare(current.CreatedAt), cmp.Compare(candidate.ID, current.ID))
+		}
+		if order < 0 {
+			winner = index
+		}
+	}
+	return eligible[winner]
 }
 
 func (p *Pool) unpinAccountLocked(accountID string) {
@@ -1214,7 +1247,9 @@ func (p *Pool) RecordGenerationSuccess(id string, latency time.Duration, inputTo
 		account.recordSuccess(latency)
 		account.Stats.InputTokens += inputTokens
 		account.Stats.OutputTokens += outputTokens
-		day := account.rotationToday(p.now())
+		now := p.now()
+		account.recordRecentUsage(now, inputTokens, outputTokens)
+		day := account.rotationToday(now)
 		day.Completed++
 		day.InputTokens += inputTokens
 		day.OutputTokens += outputTokens

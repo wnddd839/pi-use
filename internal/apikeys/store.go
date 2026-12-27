@@ -82,15 +82,16 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// NormalizeStrategy validates a strategy, defaulting to fill-first.
 func NormalizeStrategy(strategy string) (string, error) {
 	switch strings.TrimSpace(strategy) {
-	case "", pool.StrategyFillFirst:
+	case "", pool.StrategyLeastUsage:
+		return pool.StrategyLeastUsage, nil
+	case pool.StrategyFillFirst:
 		return pool.StrategyFillFirst, nil
 	case pool.StrategyRoundRobin:
 		return pool.StrategyRoundRobin, nil
 	default:
-		return "", fmt.Errorf("%w: strategy must be %s or %s", ErrInvalid, pool.StrategyFillFirst, pool.StrategyRoundRobin)
+		return "", fmt.Errorf("%w: strategy must be %s, %s or %s", ErrInvalid, pool.StrategyLeastUsage, pool.StrategyFillFirst, pool.StrategyRoundRobin)
 	}
 }
 

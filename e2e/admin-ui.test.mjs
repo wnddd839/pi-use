@@ -338,7 +338,7 @@ function rotationPage() {
   ui.run(`state.accounts = [
     { id: "idle", enabled: true, quota: { primary_window: {used_percent: 100, reset_at: "2001-01-01T00:00:00Z"} } },
     { id: "limited", enabled: true, label: "Primary", stats: {lastError: "<script>"},
-      rotation: {rounds: 2, switches: 3, completed: 10, inputTokens: 200, outputTokens: 100,
+      rotation: {rounds: 2, switches: 3, completed: 10, inputTokens: 200, outputTokens: 100, recent5h: {tokens: 180, completed: 6},
         days: Array.from({length: 7}, (_, index) => ({date: "2026-12-1" + index, rounds: index >= 5 ? 1 : 0, switches: 3, completed: 10}))},
       quota: {primary_window: {used_percent: 30}, secondary_window: {used_percent: 80}} },
     { id: "disabled", enabled: false, quota: {primary_window: {used_percent: 90}} }
@@ -378,6 +378,17 @@ test('recovery model supports selection, custom IDs and returning to automatic m
   assert.equal(ui.node('saveRecoveryModel').disabled, true);
 });
 
+test('sub keys default to least usage without changing existing strategies', () => {
+  const ui = browser();
+  ui.include('function esc(', 'function safeUrl(');
+  ui.include('let subKeys =', 'function addSubKeyAccount(');
+  ui.run('subKeys = [{id:"old", strategy:"fill_first", accounts:[]}, {id:"new", strategy:"least_usage", accounts:[]}]; editSubKey(0)');
+  assert.equal(ui.node('subKeyStrategy').value, 'fill_first');
+  assert.match(ui.node('subKeyList').innerHTML, /近期用量最少/);
+  ui.run('editSubKey()');
+  assert.equal(ui.node('subKeyStrategy').value, 'least_usage');
+});
+
 test('rotation summary separates limits and switches and excludes disabled or stale quota', () => {
   const ui = rotationPage();
   ui.run('state.filter.sort = "rounds-desc"; renderAccounts()');
@@ -407,6 +418,7 @@ test('rotation details update on refresh, escape diagnostics and close on remova
   assert.match(detail, /今天用完<\/span><strong>1 份/);
   assert.doesNotMatch(detail, /命中次数|429 轮数/);
   assert.match(detail, /200 \/ 100 tokens/);
+  assert.match(detail, /180 tokens · 6 次/);
   assert.match(detail, /&lt;script&gt;/);
   assert.doesNotMatch(detail, /<script>/);
   ui.run('state.accounts[1].rotation.completed = 42; renderAccounts()');

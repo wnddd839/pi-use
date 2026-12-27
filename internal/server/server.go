@@ -152,7 +152,7 @@ func (s *Server) authorizeAPI(r *http.Request) (apiAccess, bool) {
 	if s.Runtime != nil {
 		keys = s.Runtime.APIKeys()
 	}
-	root := apiAccess{selection: pool.Selection{Strategy: pool.StrategyFillFirst}}
+	root := apiAccess{selection: pool.Selection{Strategy: pool.StrategyLeastUsage}}
 	if len(keys) == 0 && s.Admin.SubKeys == nil {
 		return root, true
 	}

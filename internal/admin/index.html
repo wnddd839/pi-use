@@ -2118,7 +2118,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
                 <div class="row-between">
                   <div>
                     <h2 class="card-title">子 API Keys</h2>
-                    <div class="muted" style="margin-top:3px">只调度所选账号；填充优先按添加顺序选号，有效会话优先跟随原账号。</div>
+                    <div class="muted" style="margin-top:3px">主 Key 和新建子 Key 默认优先使用近 5 小时消耗 Token 较少的空闲账号。子 Key 只调度所选账号，有效会话继续使用原账号。</div>
                   </div>
                   <span id="subKeyCountBadge" class="badge neutral">0 个</span>
                 </div>
@@ -2126,7 +2126,7 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
                 <form class="subkey-form-box" onsubmit="saveSubKey(event)">
                   <div class="row-between">
                     <strong id="subKeyFormTitle" style="font-size:12.5px;color:var(--fg)">新建子 API Key</strong>
-                    <span class="muted" style="font-size:11px">按顺序决定填充优先级</span>
+                    <span class="muted" style="font-size:11px">仅填充优先策略按添加顺序使用账号</span>
                   </div>
                   <div class="form-2">
                     <div class="field">
@@ -2135,7 +2135,8 @@ details.subtle-details[open] summary { margin-bottom: 10px; color: var(--fg); }
                     </div>
                     <div class="field">
                       <label class="field-label" for="subKeyStrategy">调度策略</label>
-                      <select id="subKeyStrategy" class="select">
+                      <select id="subKeyStrategy" class="select" onchange="renderSubKeyAccounts()">
+                        <option value="least_usage">近期用量最少（近 5 小时）</option>
                         <option value="fill_first">填充优先</option>
                         <option value="round_robin">轮换</option>
                       </select>
@@ -3330,6 +3331,7 @@ function renderRotation() {
     ['当前状态', status],
     ['最近用完时间（近 7 天）', fmtTime(rotation.lastLimitAt)],
     ['下次自动验证', account.enabled && accountIsCooling(account) ? fmtTime(account.cooldownUntil) : '—'],
+    ['近 5 小时生成用量', fmtNum(rotation.recent5h?.tokens) + ' tokens · ' + fmtNum(rotation.recent5h?.completed) + ' 次'],
     ['近 7 天生成成功', fmtNum(rotation.completed) + ' 次'],
     ['近 7 天输入 / 输出', fmtNum(rotation.inputTokens) + ' / ' + fmtNum(rotation.outputTokens) + ' tokens'],
     ['最近调用', fmtTime(account.lastUsedAt)],
@@ -4358,7 +4360,7 @@ function renderSubKeyAccounts() {
   if ($('subKeyOrderHint')) {
     $('subKeyOrderHint').textContent = hasMissing
       ? '包含已删除账号，请移除后再保存'
-      : (subKeyOrder.length ? ('已选 ' + subKeyOrder.length + ' 个账号，按编号顺序调度') : '请先从上方添加至少 1 个允许账号');
+      : (subKeyOrder.length ? ('已选 ' + subKeyOrder.length + ' 个账号' + ($('subKeyStrategy').value === 'fill_first' ? '，按编号顺序调度' : '')) : '请先从上方添加至少 1 个允许账号');
   }
   $('subKeyOrder').innerHTML = subKeyOrder.map((id, i) =>
     '<li class="subkey-order-item">' +
@@ -4373,7 +4375,7 @@ function renderSubKeyAccounts() {
         '<div class="subkey-head">' +
           '<strong style="font-size:13px">' + esc(key.name) + '</strong>' +
           '<span class="badge ' + (key.enabled ? 'ok' : 'neutral') + '" style="padding:0 6px;font-size:10px">' + (key.enabled ? '启用' : '停用') + '</span>' +
-          '<span class="badge info" style="padding:0 6px;font-size:10px">' + (key.strategy === 'round_robin' ? '轮换' : '填充优先') + '</span>' +
+          '<span class="badge info" style="padding:0 6px;font-size:10px">' + (key.strategy === 'least_usage' ? '近期用量最少' : key.strategy === 'round_robin' ? '轮换' : '填充优先') + '</span>' +
           '<span class="muted mono" style="font-size:11px">' + esc(key.preview) + '</span>' +
         '</div>' +
         '<div class="subkey-chain">' + esc((key.accounts || []).map(subKeyAccountName).join(' → ') || '无可用授权账号') + '</div>' +
@@ -4395,7 +4397,7 @@ function editSubKey(i) {
   subKeyEditing = key ? key.id : '';
   subKeyOrder = key ? [...(key.accounts || [])] : [];
   $('subKeyName').value = key ? key.name : '';
-  $('subKeyStrategy').value = key ? key.strategy : 'fill_first';
+  $('subKeyStrategy').value = key ? key.strategy : 'least_usage';
   if ($('subKeyFormTitle')) $('subKeyFormTitle').textContent = key ? ('编辑子 API Key · ' + key.name) : '新建子 API Key';
   $('subKeySave').textContent = key ? '保存修改' : '创建子 Key';
   $('subKeyCancel').classList.toggle('hidden', !key);

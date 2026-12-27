@@ -5,6 +5,49 @@ import (
 	"time"
 )
 
+const usageBucketWidth = 5 * time.Minute
+const usageBucketCount = int64(5 * time.Hour / usageBucketWidth)
+
+type RecentUsage struct {
+	Tokens    int64 `json:"tokens"`
+	Completed int64 `json:"completed"`
+}
+
+type usageBucket struct {
+	Slot int64 `json:"slot"`
+	RecentUsage
+}
+
+func usageSlot(now time.Time) int64 {
+	return now.Unix() / int64(usageBucketWidth/time.Second)
+}
+
+func (account *Account) recordRecentUsage(now time.Time, inputTokens, outputTokens int64) {
+	slot := usageSlot(now)
+	last := len(account.UsageBuckets) - 1
+	if last < 0 || account.UsageBuckets[last].Slot != slot {
+		account.UsageBuckets = slices.DeleteFunc(account.UsageBuckets, func(bucket usageBucket) bool {
+			return bucket.Slot <= slot-usageBucketCount || bucket.Slot >= slot
+		})
+		account.UsageBuckets = append(account.UsageBuckets, usageBucket{Slot: slot})
+		last = len(account.UsageBuckets) - 1
+	}
+	bucket := &account.UsageBuckets[last]
+	bucket.Completed++
+	bucket.Tokens += max(inputTokens, 0) + max(outputTokens, 0)
+}
+
+func (account *Account) recentUsage(slot int64) RecentUsage {
+	var usage RecentUsage
+	for _, bucket := range account.UsageBuckets {
+		if bucket.Slot > slot-usageBucketCount && bucket.Slot <= slot {
+			usage.Tokens += bucket.Tokens
+			usage.Completed += bucket.Completed
+		}
+	}
+	return usage
+}
+
 type RotationCounts struct {
 	Rounds       int64     `json:"rounds"`
 	Switches     int64     `json:"switches"`
@@ -21,7 +64,8 @@ type RotationDay struct {
 
 type RotationSummary struct {
 	RotationCounts
-	Days [7]RotationDay `json:"days"`
+	Days     [7]RotationDay `json:"days"`
+	Recent5h RecentUsage    `json:"recent5h"`
 }
 
 func (account *Account) rotationToday(now time.Time) *RotationCounts {
@@ -41,6 +85,7 @@ func (account *Account) rotationToday(now time.Time) *RotationCounts {
 
 func (account AccountSnapshot) RotationSummary(now time.Time) RotationSummary {
 	var summary RotationSummary
+	summary.Recent5h = account.recentUsage(usageSlot(now))
 	for index := range summary.Days {
 		date := now.AddDate(0, 0, index-6).Format(time.DateOnly)
 		summary.Days[index].Date = date

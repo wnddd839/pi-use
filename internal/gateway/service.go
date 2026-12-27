@@ -430,17 +430,18 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 			trace.attempt(account)
 			started := time.Now()
 			result, err := s.tryAccount(ctx, account, model, request, writer, consume)
-			release()
 			latency := time.Since(started)
 			if err == nil {
 				usage, _ := result.Response["usage"].(map[string]any)
 				s.Pool.RecordGenerationSuccess(account.ID, latency, int64FromAny(usage["input_tokens"]), int64FromAny(usage["output_tokens"]))
+				release()
 				trace.setStreamOutcome(result, nil)
 				if !stream {
 					writeJSON(sw, http.StatusOK, mode.render(result.Response))
 				}
 				return
 			}
+			release()
 			if writer.writeErr != nil || callerCancellation(ctx, err) {
 				trace.setOutcomeFromError(err)
 				return
@@ -723,6 +724,7 @@ func (s *Service) ScopedModels(ctx context.Context, selection pool.Selection) ([
 }
 
 func (s *Service) loadModels(ctx context.Context, selection pool.Selection) ([]byte, error) {
+	selection.Strategy = pool.StrategyRoundRobin
 	for attempt := 0; attempt < s.RetryBudget; attempt++ {
 		account, err := s.Pool.AcquireWith("", selection)
 		if err != nil {
