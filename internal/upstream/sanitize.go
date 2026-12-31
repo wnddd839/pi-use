@@ -104,6 +104,27 @@ func SanitizeResponsesPayloadWithCacheKey(body []byte, cacheKey string) ([]byte,
 	return out, report, err
 }
 
+// SetPromptCacheKey sets or replaces prompt_cache_key on a Responses payload
+// without decoding arbitrary numbers through float64.
+func SetPromptCacheKey(body []byte, cacheKey string) ([]byte, error) {
+	if cacheKey == "" {
+		return body, nil
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	if payload == nil {
+		return nil, errors.New("upstream: Responses payload must be a JSON object")
+	}
+	encodedKey, err := json.Marshal(cacheKey)
+	if err != nil {
+		return nil, err
+	}
+	payload["prompt_cache_key"] = encodedKey
+	return json.Marshal(payload)
+}
+
 func sanitizeInputItems(raw json.RawMessage, report *SanitizeReport) (json.RawMessage, bool, error) {
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {

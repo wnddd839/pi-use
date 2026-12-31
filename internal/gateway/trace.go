@@ -204,10 +204,11 @@ func newRequestID() string {
 	return "req_" + hex.EncodeToString(raw[:])
 }
 
-// beginTrace sanitizes the upstream payload once, describes exactly what will
-// be pushed upstream, and attaches the trace to the request context. It
-// returns the payload to send (sanitized when possible).
-func (s *Service) beginTrace(ctx context.Context, endpoint string, stream bool, input ProxyInput, downstream map[string]any, payload []byte) (context.Context, *requestTrace, []byte) {
+// beginTrace sanitizes the upstream payload once, describes what will be sent
+// upstream, and attaches the trace to the request context. Account-scoped
+// prompt_cache_key derivation happens per attempt so failovers never link two
+// accounts with the same cache key.
+func (s *Service) beginTrace(ctx context.Context, endpoint string, stream bool, input ProxyInput, downstream map[string]any, payload []byte) (context.Context, *requestTrace, []byte, string) {
 	trace := &requestTrace{started: time.Now()}
 	trace.entry = usage.Entry{
 		ID:              newRequestID(),
@@ -220,23 +221,36 @@ func (s *Service) beginTrace(ctx context.Context, endpoint string, stream bool, 
 		KeyName:         input.KeyName,
 		KeyStrategy:     input.Selection.Strategy,
 	}
-	var cacheKey string
 	if input.SessionID != "" {
 		sum := sha256.Sum256([]byte(input.KeyID + "\x00" + input.SessionID))
-		cacheKey = hex.EncodeToString(sum[:])
-		trace.entry.Session = cacheKey[:8]
+		trace.entry.Session = hex.EncodeToString(sum[:4])
 	}
-	sanitized, report, err := upstream.SanitizeResponsesPayloadWithCacheKey(payload, cacheKey)
+	sanitized, report, err := upstream.SanitizeResponsesPayloadReport(payload)
 	if err != nil {
 		sanitized = payload
 	}
 	trace.entry.StrippedFields = report.StrippedFields
 	trace.entry.DroppedTools = report.DroppedTools
 	describePayload(&trace.entry, sanitized)
+	baseCacheKey := basePromptCacheKey(sanitized, input.KeyID, input.SessionID)
+	trace.entry.PromptCacheKey = baseCacheKey != ""
 	if trace.entry.SentEffort == "" {
 		trace.entry.DefaultEffort = s.cachedDefaultEffort(trace.entry.Model)
 	}
-	return context.WithValue(ctx, traceKey{}, trace), trace, sanitized
+	return context.WithValue(ctx, traceKey{}, trace), trace, sanitized, baseCacheKey
+}
+
+func basePromptCacheKey(payload []byte, keyID, sessionID string) string {
+	var parsed struct {
+		PromptCacheKey string `json:"prompt_cache_key"`
+	}
+	if json.Unmarshal(payload, &parsed) == nil && parsed.PromptCacheKey != "" {
+		return "explicit\x00" + keyID + "\x00" + parsed.PromptCacheKey
+	}
+	if sessionID != "" {
+		return "session\x00" + keyID + "\x00" + sessionID
+	}
+	return ""
 }
 
 func (s *Service) finishTrace(trace *requestTrace, httpStatus int) {

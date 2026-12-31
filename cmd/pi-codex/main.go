@@ -76,7 +76,6 @@ func run() error {
 		Resource:     cfg.OAuthResource,
 		RedirectURI:  cfg.OAuthRedirectURI,
 		AgentName:    cfg.AgentNameHint,
-		HostID:       accountPool.HostID(),
 		AdminURL:     adminBaseURL(cfg.ListenAddr),
 		Tokens:       tokenClient,
 	})
@@ -132,8 +131,6 @@ func run() error {
 			return callbackActive.Load()
 		},
 	}
-	gatewayService.RefreshQuota = adminHandler.CalibrateAccountQuota
-
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           server.NewHandlerWithRuntime(runtimeCfg, gatewayService, adminHandler),
@@ -161,7 +158,6 @@ func run() error {
 		_ = accountPool.Close()
 		return fmt.Errorf("bind %s: %w", cfg.ListenAddr, err)
 	}
-	gatewayService.StartCooldownRecovery()
 	fmt.Printf("pi-codex ready\n  Admin:     http://%s/admin/\n  API base:  http://%s/v1\n  State:     %s\n  Proxies:   %s\n  Env file:  %s\n", cfg.ListenAddr, cfg.ListenAddr, cfg.StatePath, proxyStore.Path(), cfg.EnvFilePath())
 	if generatedKey {
 		fmt.Printf("  First-run API key generated and saved; view/copy it in Admin > Access & Security.\n")

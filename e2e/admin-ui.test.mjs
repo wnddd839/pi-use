@@ -428,10 +428,12 @@ test('rotation details update on refresh, escape diagnostics and close on remova
   assert.equal(ui.node('rotationBody').innerHTML, '');
 });
 
-test('expired cooldown waits for automatic verification before showing ready', () => {
+test('expired cooldown shows ready by default and waits only when automatic verification is enabled', () => {
   const ui = browser({});
   ui.include('function accountIsCooling(', 'function webTokenStatus(');
   ui.run('state.accounts = [{ enabled: true, cooldownSource: "quota", cooldownUntil: "2020-01-01T00:00:00Z" }]');
+  assert.equal(ui.run('accountIsCooling(state.accounts[0])'), false);
+  ui.run('state.overview = { recoveryEnabled: true }');
   assert.equal(ui.run('accountIsCooling(state.accounts[0])'), true);
   assert.equal(ui.run('cooldownLabel(state.accounts[0])'), '等待自动验证');
   assert.equal(ui.run('accountIsCooling({ enabled: true, cooldownUntil: "0001-01-01T00:00:00Z" })'), false);

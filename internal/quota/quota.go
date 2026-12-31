@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 
 // WebToken is the parsed result of a raw accessToken JWT, a Bearer header /
 // DevTools cURL snippet from chatgpt.com/settings/usage, or the full JSON

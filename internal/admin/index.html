@@ -2782,9 +2782,12 @@ function selectTab(tab, pushHash = true) {
 function openMobileMenu() { $('mobileBackdrop').classList.add('open'); }
 function closeMobileMenu() { $('mobileBackdrop').classList.remove('open'); }
 
-function accountIsCooling(a) { return !!a.cooldownSource || !!(a.cooldownUntil && new Date(a.cooldownUntil) > new Date()); }
+function accountIsCooling(a) {
+  const future = !!(a.cooldownUntil && new Date(a.cooldownUntil) > new Date());
+  return future || !!(state.overview?.recoveryEnabled && a.cooldownSource);
+}
 function cooldownLabel(a) {
-  return a.enabled && a.cooldownSource && new Date(a.cooldownUntil) <= new Date() ? '等待自动验证' : (a.cooldownSource || 'cooldown');
+  return state.overview?.recoveryEnabled && a.enabled && a.cooldownSource && new Date(a.cooldownUntil) <= new Date() ? '等待自动验证' : (a.cooldownSource || 'cooldown');
 }
 function webTokenStatus(a) {
   if (a && a.hasWebSessionCookie) {
@@ -3330,7 +3333,7 @@ function renderRotation() {
   const rows = [
     ['当前状态', status],
     ['最近用完时间（近 7 天）', fmtTime(rotation.lastLimitAt)],
-    ['下次自动验证', account.enabled && accountIsCooling(account) ? fmtTime(account.cooldownUntil) : '—'],
+    [state.overview?.recoveryEnabled ? '下次自动验证' : '冷却结束', account.enabled && accountIsCooling(account) ? fmtTime(account.cooldownUntil) : '—'],
     ['近 5 小时生成用量', fmtNum(rotation.recent5h?.tokens) + ' tokens · ' + fmtNum(rotation.recent5h?.completed) + ' 次'],
     ['近 7 天生成成功', fmtNum(rotation.completed) + ' 次'],
     ['近 7 天输入 / 输出', fmtNum(rotation.inputTokens) + ' / ' + fmtNum(rotation.outputTokens) + ' tokens'],
@@ -3430,7 +3433,9 @@ function tableWinCell(win, emptyHtml) {
 
 function renderRecoveryModel() {
   const saved = state.overview?.recoveryModel || '';
-  $('recoveryModelHint').textContent = saved ? '全池探活使用 ' + saved + '，不影响正常请求' : '自动模式：无原模型或原模型为 5.4 mini 时用 gpt-5.4';
+  $('recoveryModelHint').textContent = state.overview?.recoveryEnabled
+    ? (saved ? '全池探活使用 ' + saved + '，不影响正常请求' : '自动模式：无原模型或原模型为 5.4 mini 时用 gpt-5.4')
+    : '已默认关闭自动冷却探活（到期随真实请求回池），以下设置仅在启用探活时生效';
   if (state.recoveryModelDirty) return;
   const select = $('recoveryModel');
   const models = new Set(state.models.map(model => model.id).filter(id => id && id !== 'gpt-5.4-mini'));

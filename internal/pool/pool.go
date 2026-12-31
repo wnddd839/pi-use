@@ -76,6 +76,7 @@ type Account struct {
 	Subject              string    `json:"sub,omitempty"`
 	Name                 string    `json:"name,omitempty"`
 	ChatGPTAccountID     string    `json:"chatgptAccountId,omitempty"`
+	HostID               string    `json:"hostId,omitempty"`
 	ClientID             string    `json:"clientId,omitempty"`
 	AccessToken          string    `json:"accessToken,omitempty"`
 	RefreshToken         string    `json:"refreshToken,omitempty"`
@@ -567,6 +568,9 @@ func (p *Pool) upsertOAuthLocked(completion oauth.Completion, targetID, prospect
 	staged.Subject = completion.Token.Subject
 	staged.Name = completion.Token.Name
 	staged.ChatGPTAccountID = completion.Token.ChatGPTAccountID
+	if hostID := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(completion.HostID)), "urn:uuid:"); hostID != "" {
+		staged.HostID = hostID
+	}
 	staged.ClientID = completion.ClientID
 	staged.AccessToken = completion.Token.AccessToken
 	staged.RefreshToken = completion.Token.RefreshToken
@@ -1244,15 +1248,28 @@ func (p *Pool) RecordGenerationSuccess(id string, latency time.Duration, inputTo
 	defer p.mu.Unlock()
 	account, ok := p.accounts[id]
 	if ok {
+		now := p.now()
 		account.recordSuccess(latency)
 		account.Stats.InputTokens += inputTokens
 		account.Stats.OutputTokens += outputTokens
-		now := p.now()
 		account.recordRecentUsage(now, inputTokens, outputTokens)
 		day := account.rotationToday(now)
 		day.Completed++
 		day.InputTokens += inputTokens
 		day.OutputTokens += outputTokens
+		changed := false
+		if !account.UpstreamCooldownUntil.IsZero() && !account.UpstreamCooldownUntil.After(now) {
+			account.clearUpstreamCooldown()
+			changed = true
+		}
+		if !account.QuotaCooldownUntil.IsZero() && !account.QuotaCooldownUntil.After(now) {
+			account.QuotaCooldownUntil = time.Time{}
+			account.QuotaCooldownReason = ""
+			changed = true
+		}
+		if changed {
+			syncLegacyCooldown(account)
+		}
 	}
 }
 
@@ -2090,6 +2107,9 @@ func (p *Pool) mergeImportedLocked(imported Account, presence map[string]any, ta
 	}
 	if imported.ChatGPTAccountID != "" {
 		staged.ChatGPTAccountID = imported.ChatGPTAccountID
+	}
+	if hostID := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(imported.HostID)), "urn:uuid:"); hostID != "" {
+		staged.HostID = hostID
 	}
 	credentialMutated := false
 	if imported.ClientID != "" && staged.ClientID != imported.ClientID {

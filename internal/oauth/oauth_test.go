@@ -81,6 +81,9 @@ func TestStartAuthorizeURLContainsOfficialPKCEParameters(t *testing.T) {
 func tokenServer(t *testing.T, expectedGrant string, scope string) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ua := r.Header.Get("User-Agent"); ua != UserAgent {
+			t.Errorf("User-Agent = %q, want %q", ua, UserAgent)
+		}
 		if err := r.ParseForm(); err != nil {
 			t.Errorf("parse form: %v", err)
 		}
@@ -346,5 +349,46 @@ func TestCallbackPageIncludesBindWebLinkAndSessionShortcut(t *testing.T) {
 		if !strings.Contains(body, needle) {
 			t.Fatalf("callback page missing %q", needle)
 		}
+	}
+}
+
+func TestReconnectReusesIssuedClientIDWithoutCallbackEcho(t *testing.T) {
+	server := tokenServer(t, "authorization_code", Scope)
+	defer server.Close()
+	client := NewHTTPTokenClient(server.URL)
+	client.ClientForProxy = testHTTPClient
+	manager := NewManager(ManagerConfig{
+		AuthorizeURL: "https://auth.test/authorize",
+		Resource:     "https://api.openai.com/v1",
+		RedirectURI:  "http://127.0.0.1:1455/auth/callback",
+		AgentName:    "Pi",
+		Tokens:       client,
+	})
+	var got Completion
+	manager.OnComplete = func(ctx context.Context, completion Completion) (string, error) {
+		got = completion
+		return "acct_reconn", nil
+	}
+	session, authURL, err := manager.StartWithOptions(StartOptions{
+		AccountID: "acct_reconn",
+		HostID:    "11111111-2222-4333-8444-555555555555",
+		ClientID:  "oaiapp_existing",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(authURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Query().Get("client_id") != "oaiapp_existing" || parsed.Query().Get("ext_agent_host_id") != "urn:uuid:11111111-2222-4333-8444-555555555555" {
+		t.Fatalf("unexpected reconnect authorize query: %s", parsed.RawQuery)
+	}
+	callback := "http://127.0.0.1:1455/auth/callback?code=code-reconn&state=" + url.QueryEscape(session.State)
+	if _, err := manager.CompleteCallbackURL(t.Context(), session.ID, callback); err != nil {
+		t.Fatal(err)
+	}
+	if got.ClientID != "oaiapp_existing" || got.HostID != "11111111-2222-4333-8444-555555555555" {
+		t.Fatalf("completion lost reused client/host id: %+v", got)
 	}
 }

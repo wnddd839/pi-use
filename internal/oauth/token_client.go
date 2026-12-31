@@ -14,6 +14,10 @@ import (
 	"pi-codex/internal/egress"
 )
 
+// UserAgent aligns token endpoint requests with the official OpenAI JS SDK
+// instead of leaking Go's default Go-http-client header.
+const UserAgent = "OpenAI/JS 6.16.0"
+
 type tokenEndpointResponse struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
@@ -119,6 +123,7 @@ func (c *HTTPTokenClient) do(ctx context.Context, proxy string, form url.Values,
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Accept", "application/json")
+	request.Header.Set("User-Agent", UserAgent)
 	response, err := client.Do(request)
 	if err != nil {
 		return TokenSet{}, fmt.Errorf("oauth: token endpoint request failed: %w", err)

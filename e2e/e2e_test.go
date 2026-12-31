@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -62,6 +63,7 @@ type fakeUpstream struct {
 	modelsBody         string
 	lastSessionCookie  string
 	expireRenewedToken bool
+	webHits            atomic.Int32
 }
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {
@@ -101,10 +103,16 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>`)
 			return
+		case strings.Contains(auth, "tok-short-429"):
+			w.Header().Set("Retry-After-Ms", "150")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = fmt.Fprint(w, `{"error":{"code":"rate_limit_exceeded","message":"brief limit"}}`)
+			return
 		}
 		serveResponsesStream(w, body)
 	})
 	mux.HandleFunc("/backend-api/wham/usage", func(w http.ResponseWriter, r *http.Request) {
+		f.webHits.Add(1)
 		auth := r.Header.Get("Authorization")
 		if strings.Contains(auth, "web-cf") {
 			w.Header().Set("Cf-Mitigated", "challenge")
@@ -127,6 +135,7 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 		_, _ = fmt.Fprint(w, `{"plan_type":"plus","email":"web@example.com","account_id":"acct-web","rate_limit":{"allowed":true,"limit_reached":false},"credits":{"has_credits":false}}`)
 	})
 	mux.HandleFunc("/api/auth/session", func(w http.ResponseWriter, r *http.Request) {
+		f.webHits.Add(1)
 		cookie := ""
 		if c, err := r.Cookie("__Secure-next-auth.session-token"); err == nil {
 			cookie = c.Value
@@ -161,6 +170,7 @@ func (f *fakeUpstream) record(r *http.Request, body map[string]any, raw string) 
 		Path:   r.URL.Path,
 		Auth:   r.Header.Get("Authorization"),
 		Headers: map[string]string{
+			"User-Agent":          r.Header.Get("User-Agent"),
 			"session-id":          r.Header.Get("session-id"),
 			"x-client-request-id": r.Header.Get("x-client-request-id"),
 			"OpenAI-Organization": r.Header.Get("OpenAI-Organization"),
@@ -704,6 +714,12 @@ func TestUpstreamHygiene(t *testing.T) {
 	}
 	if upstream.Headers["session-id"] == "" || upstream.Headers["x-client-request-id"] == "" {
 		t.Fatalf("affinity headers missing: %v", upstream.Headers)
+	}
+	if strings.Contains(strings.ToLower(upstream.Headers["User-Agent"]), "pi-codex") || strings.Contains(upstream.Headers["User-Agent"], "Go-http-client") {
+		t.Fatalf("leaked proxy or Go default User-Agent: %q", upstream.Headers["User-Agent"])
+	}
+	if strings.HasPrefix(upstream.Headers["session-id"], "prefix:") || upstream.Headers["session-id"] == "sess-1" {
+		t.Fatalf("raw or prefix session-id leaked upstream: %q", upstream.Headers["session-id"])
 	}
 
 	// system role rewritten to developer for array input

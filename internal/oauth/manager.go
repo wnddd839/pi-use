@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -35,6 +36,8 @@ type Session struct {
 	Label                string
 	Proxy                string
 	AccountID            string
+	HostID               string
+	ClientID             string
 	AllowIdentityReplace bool
 	State                string
 	Nonce                string
@@ -48,12 +51,26 @@ type Session struct {
 	consumed             bool
 }
 
+// StartOptions configures one OAuth sign-in session. Leaving HostID empty
+// generates a unique per-account ext_agent_host_id unless ManagerConfig.HostID
+// is explicitly pinned; setting ClientID reuses an existing oaiapp_ client on
+// reconnect instead of repeating dynamic_agent_client registration.
+type StartOptions struct {
+	Label                string
+	Proxy                string
+	AccountID            string
+	HostID               string
+	ClientID             string
+	AllowIdentityReplace bool
+}
+
 // Completion is passed to OnComplete after a successful code exchange.
 type Completion struct {
 	SessionID            string
 	Label                string
 	AccountID            string
 	Proxy                string
+	HostID               string
 	AllowIdentityReplace bool
 	ClientID             string
 	Token                TokenSet
@@ -142,6 +159,17 @@ func RedirectURIForAddr(addr string) string {
 
 // Start creates a new pending session and its PKCE authorize URL.
 func (m *Manager) Start(label, proxy, accountID string, allowIdentityReplace ...bool) (*Session, string, error) {
+	return m.StartWithOptions(StartOptions{
+		Label:                label,
+		Proxy:                proxy,
+		AccountID:            accountID,
+		AllowIdentityReplace: len(allowIdentityReplace) > 0 && allowIdentityReplace[0],
+	})
+}
+
+// StartWithOptions creates a new pending session with explicit per-account host
+// and client-ID overrides.
+func (m *Manager) StartWithOptions(opts StartOptions) (*Session, string, error) {
 	if strings.TrimSpace(m.authorizeURL) == "" || strings.TrimSpace(m.redirectURI) == "" || strings.TrimSpace(m.resource) == "" {
 		return nil, "", errors.New("oauth: authorize URL, redirect URI, and resource must be configured")
 	}
@@ -164,14 +192,29 @@ func (m *Manager) Start(label, proxy, accountID string, allowIdentityReplace ...
 	if err != nil {
 		return nil, "", err
 	}
+	hostID := normalizeHostID(cmp.Or(strings.TrimSpace(opts.HostID), m.hostID))
+	if hostID == "" {
+		generated, genErr := RandomHostID()
+		if genErr != nil {
+			return nil, "", genErr
+		}
+		hostID = normalizeHostID(generated)
+	}
+	reusedClientID := strings.TrimSpace(opts.ClientID)
+	if reusedClientID == DynamicClientID {
+		reusedClientID = ""
+	}
+	clientID := cmp.Or(reusedClientID, DynamicClientID)
+	rawHostID, _ := strings.CutPrefix(hostID, "urn:uuid:")
 	now := m.now()
-	allowReplace := len(allowIdentityReplace) > 0 && allowIdentityReplace[0]
 	session := &Session{
 		ID:                   id,
-		Label:                strings.TrimSpace(label),
-		Proxy:                strings.TrimSpace(proxy),
-		AccountID:            strings.TrimSpace(accountID),
-		AllowIdentityReplace: allowReplace,
+		Label:                strings.TrimSpace(opts.Label),
+		Proxy:                strings.TrimSpace(opts.Proxy),
+		AccountID:            strings.TrimSpace(opts.AccountID),
+		HostID:               rawHostID,
+		ClientID:             reusedClientID,
+		AllowIdentityReplace: opts.AllowIdentityReplace,
 		State:                state,
 		Nonce:                nonce,
 		Verifier:             verifier,
@@ -182,9 +225,9 @@ func (m *Manager) Start(label, proxy, accountID string, allowIdentityReplace ...
 	}
 	challengeBytes := sha256.Sum256([]byte(verifier))
 	values := url.Values{}
-	values.Set("client_id", DynamicClientID)
+	values.Set("client_id", clientID)
 	values.Set("agent_name_hint", m.agentHint)
-	values.Set("ext_agent_host_id", m.hostID)
+	values.Set("ext_agent_host_id", hostID)
 	values.Set("response_type", "code")
 	values.Set("redirect_uri", m.redirectURI)
 	values.Set("resource", m.resource)
@@ -378,7 +421,7 @@ func (m *Manager) CompleteCallbackURL(ctx context.Context, sessionID, rawCallbac
 	}
 
 	code := query.Get("code")
-	issuedClientID := query.Get("client_id")
+	issuedClientID := cmp.Or(query.Get("client_id"), target.ClientID)
 	if code == "" || issuedClientID == "" {
 		m.mu.Unlock()
 		return SessionSnapshot{}, errors.New("oauth: callback requires non-empty code and client_id")
@@ -393,6 +436,7 @@ func (m *Manager) CompleteCallbackURL(ctx context.Context, sessionID, rawCallbac
 		Label:                target.Label,
 		AccountID:            target.AccountID,
 		Proxy:                target.Proxy,
+		HostID:               target.HostID,
 		AllowIdentityReplace: target.AllowIdentityReplace,
 		ClientID:             issuedClientID,
 	}

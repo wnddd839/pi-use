@@ -2,6 +2,9 @@ package gateway
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -319,11 +322,47 @@ func (s *Service) openResponse(ctx context.Context, accountID string, request up
 	}
 }
 
+func formatUUIDv4(buf [16]byte) string {
+	buf[6] = (buf[6] & 0x0f) | 0x40
+	buf[8] = (buf[8] & 0x3f) | 0x80
+	text := hex.EncodeToString(buf[:])
+	return text[0:8] + "-" + text[8:12] + "-" + text[12:16] + "-" + text[16:20] + "-" + text[20:32]
+}
+
+func newRequestUUID() string {
+	var buf [16]byte
+	_, _ = rand.Read(buf[:])
+	return formatUUIDv4(buf)
+}
+
+// accountScopedSessionID derives a stable, RFC 4122-shaped UUID per
+// (account, key, session) so multi-turn conversations keep session affinity on
+// the same account without leaking raw client/prefix strings or linking two
+// accounts during failover.
+func accountScopedSessionID(accountID, keyID, sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("session\x00" + accountID + "\x00" + keyID + "\x00" + sessionID))
+	var buf [16]byte
+	copy(buf[:], sum[:16])
+	return formatUUIDv4(buf)
+}
+
+func accountScopedCacheKey(accountID, baseKey string) string {
+	if baseKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("cache\x00" + accountID + "\x00" + baseKey))
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Service) tryAccount(ctx context.Context, account pool.AccountSnapshot, model string, request upstream.Request, writer *streamWriter, consume func(io.ReadCloser) (StreamOutcome, error)) (StreamOutcome, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	request.Proxy = account.Proxy
 	for {
+		request.ClientRequestID = newRequestUUID()
 		opened := s.openResponse(ctx, account.ID, request, writer)
 		callErr := opened.err
 		var result StreamOutcome
@@ -382,7 +421,7 @@ func (s *Service) waitCooldown(ctx context.Context, writer *streamWriter, allowe
 // proxy runs one downstream request through account selection, failover, and
 // streaming or aggregation, and records it in the request journal.
 func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyInput, downstream map[string]any, payload []byte, stream bool, mode proxyMode) {
-	ctx, trace, payload := s.beginTrace(ctx, mode.endpoint, stream, input, downstream, payload)
+	ctx, trace, payload, baseCacheKey := s.beginTrace(ctx, mode.endpoint, stream, input, downstream, payload)
 	sw := &statusWriter{ResponseWriter: w}
 	defer func() { s.finishTrace(trace, sw.status) }()
 	writer := &streamWriter{statusWriter: sw}
@@ -403,8 +442,8 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 		}
 		return StreamOutcome(result), err
 	}
-	request := upstream.Request{
-		Payload: payload, SessionID: input.SessionID, ClientRequestID: input.ClientRequestID,
+	baseRequest := upstream.Request{
+		Payload:          payload,
 		ErrorBodyTimeout: s.UpstreamIdleTimeout,
 	}
 	pin := input.pin()
@@ -428,8 +467,15 @@ func (s *Service) proxy(ctx context.Context, w http.ResponseWriter, input ProxyI
 			s.Pool.RecordSwitch(previousAccount, account.ID)
 			previousAccount = account.ID
 			trace.attempt(account)
+			attemptReq := baseRequest
+			attemptReq.SessionID = accountScopedSessionID(account.ID, input.KeyID, input.SessionID)
+			if baseCacheKey != "" {
+				if scoped, scopeErr := upstream.SetPromptCacheKey(payload, accountScopedCacheKey(account.ID, baseCacheKey)); scopeErr == nil {
+					attemptReq.Payload = scoped
+				}
+			}
 			started := time.Now()
-			result, err := s.tryAccount(ctx, account, model, request, writer, consume)
+			result, err := s.tryAccount(ctx, account, model, attemptReq, writer, consume)
 			latency := time.Since(started)
 			if err == nil {
 				usage, _ := result.Response["usage"].(map[string]any)

@@ -49,6 +49,13 @@ func (p *Pool) EnableRecovery() bool {
 	return true
 }
 
+// RecoveryEnabled reports whether background cooldown probing is active.
+func (p *Pool) RecoveryEnabled() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.recoveryChanged != nil
+}
+
 func (p *Pool) signalRecoveryLocked() {
 	if p.recoveryChanged != nil {
 		close(p.recoveryChanged)

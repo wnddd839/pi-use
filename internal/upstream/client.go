@@ -15,7 +15,7 @@ import (
 	"pi-codex/internal/egress"
 )
 
-const UserAgent = "pi-codex/0.1.0"
+const UserAgent = "OpenAI/JS 6.16.0"
 
 const modelsRequestTimeout = 15 * time.Second
 const maxErrorBodyTimeout = 15 * time.Second
@@ -128,8 +128,6 @@ func (c *Client) Responses(ctx context.Context, input Request) (*http.Response, 
 			return nil, fmt.Errorf("upstream: client request id is invalid")
 		}
 		request.Header.Set("x-client-request-id", input.ClientRequestID)
-	} else if input.SessionID != "" {
-		request.Header.Set("x-client-request-id", input.SessionID)
 	}
 	response, err := (&http.Client{Transport: transport, CheckRedirect: egress.RejectRedirect}).Do(request)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -79,7 +80,10 @@ func TestLeastUsageAndSessionCacheHints(t *testing.T) {
 
 	continued := post("/v1/responses", responses, map[string]string{"X-Session-Id": "project-convo", "X-Client-Request-Id": "this-turn"}, "tok-second")
 	if key, _ := initial.Body["prompt_cache_key"].(string); len(key) != 64 || key != continued.Body["prompt_cache_key"] ||
-		continued.Headers["session-id"] != "project-convo" || continued.Headers["x-client-request-id"] != "this-turn" {
+		initial.Headers["session-id"] == "" || initial.Headers["session-id"] != continued.Headers["session-id"] ||
+		strings.HasPrefix(continued.Headers["session-id"], "prefix:") ||
+		continued.Headers["x-client-request-id"] == "" || continued.Headers["x-client-request-id"] == initial.Headers["x-client-request-id"] ||
+		continued.Headers["x-client-request-id"] == "this-turn" {
 		t.Fatalf("session/cache routing hint drifted: %+v %+v", initial, continued)
 	}
 	for range 2 {
@@ -89,8 +93,11 @@ func TestLeastUsageAndSessionCacheHints(t *testing.T) {
 		}
 	}
 	responses["prompt_cache_key"] = "client-cache"
-	if explicit := post("/v1/responses", responses, map[string]string{"X-Session-Id": "project-convo"}, "tok-second"); explicit.Body["prompt_cache_key"] != "client-cache" {
-		t.Fatalf("client prompt_cache_key was replaced: %+v", explicit)
+	explicit1 := post("/v1/responses", responses, map[string]string{"X-Session-Id": "project-convo"}, "tok-second")
+	explicit2 := post("/v1/responses", responses, map[string]string{"X-Session-Id": "project-convo"}, "tok-second")
+	explicitKey, _ := explicit1.Body["prompt_cache_key"].(string)
+	if len(explicitKey) != 64 || explicitKey != explicit2.Body["prompt_cache_key"] || explicitKey == initial.Body["prompt_cache_key"] || explicitKey == "client-cache" {
+		t.Fatalf("explicit prompt_cache_key was not stably account-scoped: %+v %+v", explicit1, explicit2)
 	}
 
 	chat := func(token string, messages ...map[string]string) recordedRequest {
@@ -104,6 +111,9 @@ func TestLeastUsageAndSessionCacheHints(t *testing.T) {
 	independent := chat("tok-second", system, next)
 	if key := start.Body["prompt_cache_key"]; key == nil || key != followup.Body["prompt_cache_key"] || key == independent.Body["prompt_cache_key"] {
 		t.Fatalf("chat prefix affinity wrong: %v, %v, %v", start.Body, followup.Body, independent.Body)
+	}
+	if start.Headers["session-id"] == "" || start.Headers["session-id"] != followup.Headers["session-id"] || strings.HasPrefix(start.Headers["session-id"], "prefix:") {
+		t.Fatalf("chat session-id not normalized per account: %+v %+v", start.Headers, followup.Headers)
 	}
 }
 
@@ -129,10 +139,20 @@ func TestQuotaFailoverBeyondDefaultRetryBudget(test *testing.T) {
 	if len(requests) != len(tokens) {
 		test.Fatalf("got %d attempts, want %d", len(requests), len(tokens))
 	}
+	seenSessions := make(map[string]bool, len(requests))
+	seenReqIDs := make(map[string]bool, len(requests))
+	seenCacheKeys := make(map[string]bool, len(requests))
 	for index, request := range requests {
-		if request.Auth != "Bearer "+tokens[index] || request.Raw != requests[0].Raw || request.Headers["session-id"] != "quota-session" {
-			test.Fatalf("wrong account, payload or session on attempt %d", index+1)
+		if request.Auth != "Bearer "+tokens[index] {
+			test.Fatalf("wrong account on attempt %d: %s", index+1, request.Auth)
 		}
+		sid := request.Headers["session-id"]
+		rid := request.Headers["x-client-request-id"]
+		ck, _ := request.Body["prompt_cache_key"].(string)
+		if sid == "" || rid == "" || ck == "" || seenSessions[sid] || seenReqIDs[rid] || seenCacheKeys[ck] {
+			test.Fatalf("failover leaked correlation identifiers on attempt %d: sid=%q rid=%q ck=%q", index+1, sid, rid, ck)
+		}
+		seenSessions[sid], seenReqIDs[rid], seenCacheKeys[ck] = true, true, true
 	}
 }
 
@@ -174,8 +194,11 @@ func TestScopedSubKeys(t *testing.T) {
 	}
 	reqs := fake.since(mark)
 	if len(reqs) != 2 || reqs[0].Auth != "Bearer tok-quota" || reqs[1].Auth != "Bearer tok-allowed" ||
-		reqs[0].Body["prompt_cache_key"] == nil || reqs[0].Body["prompt_cache_key"] != reqs[1].Body["prompt_cache_key"] {
-		t.Fatalf("scoped failover or fill order wrong: %+v", reqs)
+		reqs[0].Body["prompt_cache_key"] == nil || reqs[1].Body["prompt_cache_key"] == nil ||
+		reqs[0].Body["prompt_cache_key"] == reqs[1].Body["prompt_cache_key"] ||
+		reqs[0].Headers["session-id"] == reqs[1].Headers["session-id"] ||
+		reqs[0].Headers["x-client-request-id"] == reqs[1].Headers["x-client-request-id"] {
+		t.Fatalf("scoped failover or account isolation wrong: %+v", reqs)
 	}
 	rootReq := fake.responsesRequests()[0]
 	if rootReq.Auth != "Bearer tok-outside" || rootReq.Body["prompt_cache_key"] == reqs[1].Body["prompt_cache_key"] {
@@ -230,4 +253,75 @@ func TestScopedSubKeys(t *testing.T) {
 	g.call(t, "POST", "/v1/responses", key, responses, 401)
 	g.call(t, "DELETE", path, "", nil, 204)
 	g.call(t, "PATCH", path, "", map[string]any{"enabled": true}, 404)
+}
+
+func TestPerAccountHostIDReconnectAndQuietCooldown(t *testing.T) {
+	fake := newFakeUpstream(t)
+	g := startGateway(t, fake)
+
+	startOAuth := func(payload map[string]any) *url.URL {
+		t.Helper()
+		raw, _ := g.call(t, "POST", "/admin/api/oauth/start", "", payload, 200)
+		var out struct {
+			AuthorizeURL string `json:"authorizeUrl"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := url.Parse(out.AuthorizeURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
+
+	firstAuth := startOAuth(map[string]any{"label": "acct-1"})
+	secondAuth := startOAuth(map[string]any{"label": "acct-2"})
+	host1 := firstAuth.Query().Get("ext_agent_host_id")
+	host2 := secondAuth.Query().Get("ext_agent_host_id")
+	if !strings.HasPrefix(host1, "urn:uuid:") || !strings.HasPrefix(host2, "urn:uuid:") || host1 == host2 {
+		t.Fatalf("new accounts did not receive distinct per-account host IDs: %q vs %q", host1, host2)
+	}
+	if firstAuth.Query().Get("client_id") != "dynamic_agent_client" {
+		t.Fatalf("new account client_id=%q, want dynamic_agent_client", firstAuth.Query().Get("client_id"))
+	}
+
+	existing := account("reconnect", "tok-reconnect")
+	existing["clientId"] = "oaiapp_existing_123"
+	existing["hostId"] = "11111111-2222-4333-8444-555555555555"
+	legacy := account("legacy", "tok-legacy")
+	legacy["clientId"] = "oaiapp_legacy_456"
+	short429 := account("short429", "tok-short-429")
+	short429["webSessionCookie"] = "st-good"
+	g.importAccounts(t, existing, legacy, short429)
+	ids := g.accountIDs(t)
+
+	reconnectAuth := startOAuth(map[string]any{"accountId": ids["reconnect"]})
+	if reconnectAuth.Query().Get("client_id") != "oaiapp_existing_123" ||
+		reconnectAuth.Query().Get("ext_agent_host_id") != "urn:uuid:11111111-2222-4333-8444-555555555555" {
+		t.Fatalf("reconnect did not reuse account client_id/host_id: %s", reconnectAuth.RawQuery)
+	}
+	legacyAuth := startOAuth(map[string]any{"accountId": ids["legacy"]})
+	if legacyAuth.Query().Get("client_id") != "oaiapp_legacy_456" || !strings.HasPrefix(legacyAuth.Query().Get("ext_agent_host_id"), "urn:uuid:") {
+		t.Fatalf("legacy reconnect did not reuse client_id with a fresh host_id: %s", legacyAuth.RawQuery)
+	}
+
+	// Disable the other accounts so short429 hits 429; verify zero background
+	// web-quota calls and zero automatic "Reply OK only." probes after cooldown.
+	g.call(t, "POST", "/admin/api/accounts/"+ids["reconnect"]+"/disable", "", nil, 200)
+	g.call(t, "POST", "/admin/api/accounts/"+ids["legacy"]+"/disable", "", nil, 200)
+	beforeResponses := len(fake.responsesRequests())
+	status, _, _ := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "hi"}, nil)
+	if status != http.StatusTooManyRequests {
+		t.Fatalf("short429 status=%d, want 429", status)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if fake.webHits.Load() != 0 {
+		t.Fatalf("429 triggered %d automatic chatgpt.com web requests, want 0", fake.webHits.Load())
+	}
+	for _, req := range fake.responsesRequests()[beforeResponses:] {
+		if strings.Contains(req.Raw, "Reply OK only.") {
+			t.Fatalf("unexpected synthetic recovery probe sent: %s", req.Raw)
+		}
+	}
 }

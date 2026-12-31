@@ -278,6 +278,7 @@ func (h *Handler) overview(w http.ResponseWriter, _ *http.Request) {
 		"config":            h.configPublic(),
 		"hostId":            h.Pool.HostID(),
 		"recoveryModel":     h.Pool.RecoveryModel(),
+		"recoveryEnabled":   h.Pool.RecoveryEnabled(),
 		"callbackListening": callbackListening,
 		"time":              time.Now().Format(time.RFC3339Nano),
 	})
@@ -345,12 +346,36 @@ func (h *Handler) oauthStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if resolvedProxy == "" && input.AccountID != "" {
+	var hostID, clientID string
+	if input.AccountID != "" {
 		if existing, found := h.Pool.Get(input.AccountID); found {
-			resolvedProxy = existing.Proxy
+			if resolvedProxy == "" {
+				resolvedProxy = existing.Proxy
+			}
+			if !input.AllowIdentityReplace {
+				hostID = existing.HostID
+				if existing.ClientID != "" && existing.ClientID != oauth.DynamicClientID {
+					clientID = existing.ClientID
+				}
+			}
 		}
 	}
-	session, authorizeURL, err := h.OAuth.Start(input.Label, resolvedProxy, input.AccountID, input.AllowIdentityReplace)
+	if hostID == "" {
+		generated, genErr := oauth.RandomHostID()
+		if genErr != nil {
+			writeError(w, http.StatusInternalServerError, genErr.Error())
+			return
+		}
+		hostID = generated
+	}
+	session, authorizeURL, err := h.OAuth.StartWithOptions(oauth.StartOptions{
+		Label:                input.Label,
+		Proxy:                resolvedProxy,
+		AccountID:            input.AccountID,
+		HostID:               hostID,
+		ClientID:             clientID,
+		AllowIdentityReplace: input.AllowIdentityReplace,
+	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
