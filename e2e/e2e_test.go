@@ -97,6 +97,10 @@ func newFakeUpstream(t *testing.T) *fakeUpstream {
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = fmt.Fprint(w, `{"error":{"code":"subscription_sharing_user_not_eligible","message":"not eligible"}}`)
 			return
+		case strings.Contains(auth, "tok-deactivated"):
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `{"error":{"code":"account_deactivated","message":"private details"}}`)
+			return
 		case strings.Contains(auth, "tok-edge"):
 			w.Header().Set("Content-Type", "text/html")
 			w.Header().Set("Cf-Mitigated", "challenge")
@@ -1123,6 +1127,34 @@ func TestSessionAffinity(t *testing.T) {
 	}
 	if count < 2 || len(distinct) != 1 {
 		t.Fatalf("session not pinned: distinct=%v count=%d", distinct, count)
+	}
+}
+
+func TestAccountFailureReasons(t *testing.T) {
+	g := startGateway(t, newFakeUpstream(t))
+	g.importAccounts(t, account("closed", "tok-deactivated"), account("plan", "tok-ineligible"), account("edge", "tok-edge"))
+	status, _, _ := g.post(t, "/v1/responses", map[string]any{"model": "gpt-5.1", "input": "x"}, nil)
+	if status != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d", status)
+	}
+	want := map[string]string{"closed": "account_deactivated", "plan": "subscription_sharing_user_not_eligible", "edge": "edge_challenge"}
+	journal, _ := g.call(t, http.MethodGet, "/admin/api/usage?range=today", "", nil, 200)
+	if bytes.Contains(journal, []byte("private details")) {
+		t.Fatal("account error message leaked into usage")
+	}
+	for _, a := range g.adminAccounts(t) {
+		label := a["label"].(string)
+		reason := fmt.Sprint(a["upstreamCooldownReason"])
+		if !strings.Contains(reason, strings.ReplaceAll(want[label], "_", " ")) || strings.Contains(reason, "private details") {
+			t.Errorf("%s cooldown reason = %q", label, reason)
+		}
+		if !bytes.Contains(journal, []byte(`"reason":"`+want[label]+`"`)) {
+			t.Errorf("missing %s reason in usage", label)
+		}
+		delete(want, label)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing accounts: %v", want)
 	}
 }
 

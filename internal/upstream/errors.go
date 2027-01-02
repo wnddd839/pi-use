@@ -40,6 +40,7 @@ type Error struct {
 	ResetAt    time.Time
 	HintSource string
 	UsageLimit bool
+	Reason     string
 }
 
 // HasServerCooldownHint reports whether upstream supplied an explicit retry
@@ -105,8 +106,12 @@ func (e *Error) Diagnostic() string {
 		return "upstream transport error"
 	}
 	suffix := ""
+	if e.Reason != "" {
+		// Render words so long codes aren't mistaken for opaque credentials by the pool.
+		suffix = ", " + strings.ReplaceAll(e.Reason, "_", " ")
+	}
 	if e.HintSource != "" {
-		suffix = ", " + e.HintSource
+		suffix += ", " + e.HintSource
 	}
 	if e.StatusCode != 0 {
 		return fmt.Sprintf("upstream HTTP %d (%s%s)", e.StatusCode, e.Kind, suffix)
@@ -211,17 +216,41 @@ func ClassifyHTTP(status int, body []byte, header http.Header) *Error {
 		ResetAt:    reset,
 		HintSource: hintSource,
 		UsageLimit: kind == KindQuota && isExplicitUsageLimit(lower, object),
+		Reason:     accountReason(kind, object, header, body),
 	}
 }
 
-func hasAccountErrorCode(lower string, object map[string]any) bool {
+// Only fixed diagnostics may enter account state. Never copy a free-form
+// message or infer a suspension from a generic 403 or an HTML response.
+func accountReason(kind ErrorKind, object map[string]any, header http.Header, body []byte) string {
+	if kind != KindAccount {
+		return ""
+	}
+	if header.Get("Cf-Mitigated") == "challenge" {
+		return "edge_challenge"
+	}
+	if IsHTMLResponse(header, body) {
+		return "html_response"
+	}
+	return knownAccountCode(object)
+}
+
+func knownAccountCode(object map[string]any) string {
 	for _, key := range []string{"code", "type"} {
-		switch strings.ToLower(firstString(object, key)) {
-		case "account_deactivated", "account_disabled", "account_suspended", "account_banned", "organization_deactivated", "permission_denied", "permission_denied_error", "insufficient_permissions":
-			return true
+		switch code := strings.ToLower(firstString(object, key)); code {
+		case "account_deactivated", "account_disabled", "account_suspended", "account_banned", "organization_deactivated",
+			"permission_denied", "permission_denied_error", "insufficient_permissions",
+			"subscription_sharing_user_not_eligible", "subscription_sharing_user_unavailable",
+			"chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context", "unsupported_country_region_territory":
+			return code
 		}
 	}
-	return strings.Contains(lower, "subscription_sharing_user_not_eligible") ||
+	return ""
+}
+
+func hasAccountErrorCode(lower string, object map[string]any) bool {
+	return knownAccountCode(object) != "" ||
+		strings.Contains(lower, "subscription_sharing_user_not_eligible") ||
 		strings.Contains(lower, "subscription_sharing_user_unavailable") ||
 		strings.Contains(lower, "chatpass_v2_scope_not_authorized") ||
 		strings.Contains(lower, "chatpass_v2_invalid_authorization_context") ||
@@ -763,6 +792,7 @@ func inBandError(eventType string, data []byte, header http.Header) *Error {
 		RetryAfter: delay,
 		HintSource: hintSource,
 		UsageLimit: kind == KindQuota && isExplicitUsageLimit(classification, errorObject),
+		Reason:     accountReason(kind, errorObject, header, data),
 	}
 }
 

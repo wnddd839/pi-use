@@ -57,6 +57,7 @@ func (t *requestTrace) failover(account pool.AccountSnapshot, failure *upstream.
 		AccountLabel: accountLabel(account),
 		Kind:         string(failure.Kind),
 		Status:       failure.StatusCode,
+		Reason:       failure.Reason,
 	})
 }
 
@@ -164,6 +165,9 @@ func journalErrorMessage(err error) string {
 	var upstreamErr *upstream.Error
 	if errors.As(err, &upstreamErr) && upstreamErr.Transport == nil {
 		message = upstreamErr.Diagnostic()
+		if upstreamErr.Kind == upstream.KindAccount {
+			return message
+		}
 		var body struct {
 			Error struct {
 				Message string `json:"message"`

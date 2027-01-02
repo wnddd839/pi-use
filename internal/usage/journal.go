@@ -31,6 +31,7 @@ type Failover struct {
 	AccountLabel string `json:"accountLabel,omitempty"`
 	Kind         string `json:"kind"`
 	Status       int    `json:"status,omitempty"`
+	Reason       string `json:"reason,omitempty"`
 }
 
 // Entry is one downstream request and what was sent upstream for it.
